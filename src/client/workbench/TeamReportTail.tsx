@@ -5,7 +5,7 @@ import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { useEffect, useState } from 'react'
 import type { Ui } from '../ui.js'
-import { teamMessage } from './TeamTrigger.js'
+import { teamMessage } from './team-report-folding.js'
 
 type TailProps = PropsRuntime<'conversation.chat.turnTail'>
 type Receipt = { time: number; text: string }

@@ -5,6 +5,7 @@ import { createContext, useContext, useState, type ComponentType, type Component
 import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import en from '../locales/en-US.json' with { type: 'json' }
+import zh from '../locales/zh-CN.json' with { type: 'json' }
 import { Client, type Seat, type Ui } from '../src/client/ui.js'
 import { SchedulePanel } from '../src/client/workbench/SchedulePanel.js'
 import type { ScheduleRow } from '../src/shared/schedules.js'
@@ -1716,26 +1717,31 @@ it('renders team turn triggers expanded with Markdown, sender and timestamp, and
 })
 
 const processNotice = (seq: number, kind: string, body: string, senderSessionId: string | null = 'member', stopReason?: string) => ({
-  seq, time: seq, source: { kind, senderSessionId, stopReason }, content: [{ type: 'text', text: body }],
+  seq, time: seq, source: { kind, senderSessionId, stopReason }, content: [{ type: 'text' as const, text: body }],
 })
 const completionPrefix = 'Background subagent editor finished and will do no further work unless you send it more.'
 const omittedClosing = ' It sent you a message just before finishing, so its closing message is omitted.'
 
-async function renderProcessReports(initialRows: ReturnType<typeof processNotice>[]) {
+async function renderProcessReports(initialRows: ReturnType<typeof processNotice>[], initialTriggers: typeof initialRows = [],
+  locale = en, memberName = 'Editor') {
   const { registerTeamTrigger } = await import('../src/client/workbench/TeamTrigger.js')
   let rows = initialRows
   const listeners = new Set<() => void>()
-  const source = { getSnapshot: () => rows, subscribe: (f: () => void) => { listeners.add(f); return () => { listeners.delete(f) } } }
+  let triggers = initialTriggers
+  const subscribe = (f: () => void) => { listeners.add(f); return () => { listeners.delete(f) } }
+  const contextSource = { getSnapshot: () => rows, subscribe }
+  const triggerSource = { getSnapshot: () => triggers, subscribe }
   const snapshot = { nodes: { turnDataSource: (turn: number, kind: string) => {
-    expect([turn, kind]).toEqual([1, 'context'])
-    return source
+    expect(turn).toBe(1)
+    expect(['context', 'turn-trigger']).toContain(kind)
+    return kind === 'context' ? contextSource : triggerSource
   } } }
   const turnProcess = { spec: { processStartSeq: 2, answerAnchorSeq: 80 }, open: false }
   const props = {
     sessionId: 'rt-child-reader', turnProcess,
     useChat: (select: (snap: typeof snapshot) => unknown) => select(snapshot),
   }
-  const location = { kind: 'step', turn: { status: 'closed', end: {} } }
+  const location = { kind: 'step', turn: { turn: 1, status: 'closed', end: {} } }
   type TestProps = typeof props & { node: { kind: string; location: typeof location; data: unknown } }
   const routes = new Map<string, React.ComponentType<TestProps>>()
   const native = ['turn-process', 'context', 'turn-trigger'].map(key => ({
@@ -1747,20 +1753,111 @@ async function renderProcessReports(initialRows: ReturnType<typeof processNotice
     register: (opts: { key: string }, component: React.ComponentType<TestProps>) => routes.set(opts.key, component),
     entries: () => native,
   } }
-  const lookup = vi.fn(async (_method: string, {sessionId}: {sessionId: string}) => sessionId === 'rt-child-reader' ? {name:'Editor'} : null)
-  registerTeamTrigger(ctx as unknown as Context, lookup as Ui['call'], k => en.ui[k])
+  const lookup = vi.fn(async (_method: string, {sessionId}: {sessionId: string}) => sessionId === 'rt-child-reader' ? {name:memberName} : null)
+  registerTeamTrigger(ctx as unknown as Context, lookup as Ui['call'], k => locale.ui[k])
   const Process = routes.get('turn-process')!, ContextRow = routes.get('context')!
-  function flow(sessionId: string, open: boolean) {
-    const common = { ...props, sessionId, turnProcess: {...turnProcess, open} }
-    return <><Process {...common} node={{kind:'turn-process', location, data:{turn:1}}} />
+  const Wake = routes.get('turn-trigger')!
+  function flow(sessionId: string, open: boolean, controller = true) {
+    const common = { ...props, sessionId, turnProcess: {...turnProcess, open, foldable: controller} }
+    return <>{triggers.map(data => <Wake key={data.seq} {...common} node={{kind:'turn-trigger', location, data}} />)}
+      {controller && <Process {...common} node={{kind:'turn-process', location, data:{turn:1}}} />}
       {rows.map(data => <ContextRow key={data.seq} {...common} node={{kind:'context', location, data}} />)}</>
   }
   const view = render(flow(props.sessionId, false))
   return {
-    update(next: typeof rows) { act(() => { rows = next; listeners.forEach(f => f()) }) },
-    show(sessionId: string, open: boolean) { view.rerender(flow(sessionId, open)) },
+    update(next: typeof rows, nextTriggers = triggers) { act(() => { rows = next; triggers = nextTriggers; listeners.forEach(f => f()) }) },
+    show(sessionId: string, open: boolean, controller = true) { view.rerender(flow(sessionId, open, controller)) },
   }
 }
+
+it('folds immutable source rows in sequence order and keeps independent senders and non-text notes', async () => {
+  const { foldTurnReports } = await import('../src/client/workbench/team-report-folding.js')
+  const first = processNotice(2, 'team-message', 'First')
+  const latest = processNotice(4, 'agent-message', 'Second')
+  const peer = processNotice(3, 'agent-message', 'Agent member sent a message: Peer', null)
+  const finish = processNotice(7, 'subagent-settled', completionPrefix + omittedClosing)
+  const attachment = { type: 'image', attachment: { attachmentId: 'image-1' as import('@deepseek-ai/dsh-attachment').AttachmentId,
+    mediaType: 'image/png', bytes: 1024, width: 32, height: 32 } } as const
+  const peerFinish = { ...processNotice(6, 'subagent-settled', '', null),
+    source: { kind: 'subagent-settled', senderName: 'member' }, content: [attachment] }
+  const wakes = Object.freeze([peerFinish, Object.freeze(first)])
+  const history = Object.freeze([finish, latest, processNotice(5, 'team-brief', 'brief'), peer])
+  const before = foldTurnReports(wakes, [])
+  const result = foldTurnReports(wakes, history)
+  expect([...result.keys()]).toEqual([2, 3, 4, 6, 7])
+  expect(result.get(2)?.message.settled).toBe(false)
+  expect(result.get(4)?.message).toMatchObject({ status: 'completed', parts: [{text:'Second'}] })
+  expect(result.get(4)?.message.closingNote).toBeUndefined()
+  expect(result.get(3)?.message.closingNote?.parts).toEqual([{block:attachment}])
+  expect([6,7].map(seq => result.get(seq)?.consumed)).toEqual([true,true])
+  expect(before.get(6)?.consumed).toBeUndefined()
+  expect(before.get(2)?.message).not.toBe(result.get(2)?.message)
+  expect(first.content[0].text).toBe('First')
+})
+
+it.each(['error', 'aborted', 'interrupted', 'failed', 'max-tokens', 'refusal'])(
+  'keeps a cross-slot %s receipt visible and clears its sender’s pending report', async reason => {
+    const { foldTurnReports } = await import('../src/client/workbench/team-report-folding.js')
+    const wake = processNotice(1, 'agent-message', 'First report')
+    const abnormal = processNotice(3, 'subagent-settled', 'Diagnostic', 'member', reason)
+    const orphan = processNotice(4, 'subagent-settled', completionPrefix + ' Its closing message: Independent')
+    const folded = foldTurnReports([wake], [abnormal, orphan])
+    expect([...folded.values()].some(entry => entry.consumed)).toBe(false)
+    await renderProcessReports([abnormal, orphan], [wake])
+    await waitFor(() => expect(screen.getAllByRole('button', {name:/From Editor/})).toHaveLength(3))
+    expect(screen.getByText('Diagnostic').closest('section')?.dataset.alert).toBe('true')
+    expect(screen.getByText('First report').closest('section')?.dataset.status).toBeUndefined()
+    expect(screen.getByText('Independent').closest('section')?.dataset.status).toBe('completed')
+  },
+)
+
+it('completes the opening report in place when an omitted receipt arrives, with or without the process controller', async () => {
+  const wake = processNotice(3, 'agent-message', '截图里的汇报\n\n完整正文')
+  const receipt = processNotice(4, 'subagent-settled', completionPrefix + omittedClosing)
+  const view = await renderProcessReports([], [wake], zh, '程序员1')
+  const header = await screen.findByRole('button', {name:/来自 程序员1/})
+  fireEvent.click(header)
+  view.update([receipt])
+  for (const [open, controller] of [[false,true], [true,true], [true,false]]) {
+    view.show('rt-child-reader', open, controller)
+    await waitFor(() => expect(screen.getAllByRole('button')).toEqual([header]))
+    expect(header.textContent).toContain('来自 程序员1 · 已完成任务')
+    expect(screen.getByTestId('native-markdown').textContent).toBe(wake.content[0].text)
+    expect(screen.queryByText(zh.ui.reportAlreadySent)).toBeNull()
+    expect(screen.queryByTestId('native-context')).toBeNull()
+  }
+})
+
+it('moves a visible orphan’s closing note to the opening report when earlier history loads', async () => {
+  const wake = processNotice(1, 'team-message', 'Original report')
+  const receipt = processNotice(90, 'subagent-settled', completionPrefix + ' Its closing message: Closing details')
+  const view = await renderProcessReports([receipt])
+  expect(await screen.findByText('Closing details')).toBeTruthy()
+  view.update([receipt], [wake])
+  view.show('rt-child-reader', true, false)
+  const toggle = await screen.findByRole('button', {name:en.ui.reportShowClosingNote})
+  expect(screen.getAllByRole('button', {name:/From Editor/})).toHaveLength(1)
+  expect(screen.getByText('Original report').closest('section')?.dataset.status).toBe('completed')
+  expect(screen.queryByText('Closing details')).toBeNull()
+  fireEvent.click(toggle)
+  expect(screen.getByText('Closing details')).toBeTruthy()
+})
+
+it('settles only the latest report for each interleaved member across both slots', async () => {
+  const first = processNotice(1, 'agent-message', 'First')
+  const peer = processNotice(2, 'agent-message', 'Peer', 'peer')
+  const second = processNotice(3, 'agent-message', 'Second')
+  const receipt = processNotice(4, 'subagent-settled', completionPrefix + omittedClosing)
+  const peerReceipt = processNotice(5, 'subagent-settled', 'Peer follow-up', 'peer')
+  await renderProcessReports([second, receipt, peerReceipt], [first, peer])
+  await waitFor(() => expect(screen.getAllByRole('button', {name:/From Editor/})).toHaveLength(3))
+  expect(screen.getByText('First').closest('section')?.dataset.status).toBeUndefined()
+  expect(screen.getByText('Second').closest('section')?.dataset.status).toBe('completed')
+  const peerCard = screen.getByText('Peer').closest('section')!
+  expect(peerCard.dataset.status).toBe('completed')
+  fireEvent.click(within(peerCard).getByRole('button', {name:en.ui.reportShowClosingNote}))
+  expect(within(peerCard).getByText('Peer follow-up')).toBeTruthy()
+})
 
 it('shows mid-turn team reports beside the native disclosure and keeps ordinary process rows native', async () => {
   const sent = processNotice(3, 'agent-message', 'Agent editor sent a message: **Reviewed**')
@@ -2299,7 +2396,7 @@ it.each([
     register:({ key }:{key:string}, c:Route)=>routes.set(key,c) } } as unknown as Context, vi.fn() as Ui['call'], k=>en.ui[k])
   const data = { source:fixture.source, seq:5, time:0, content:[{ type:'text', text:fixture.text }] }
   const Wake = routes.get('turn-trigger')!, Row = routes.get('context')!, Process = routes.get('turn-process')!
-  const location = { kind:'turn',turn:{start:1,end:9,status:'closed'} }
+  const location = { kind:'turn',turn:{turn:1,start:1,end:9,status:'closed'} }
   const shared = { sessionId:'rt-child-test',turnProcess:{spec:{processStartSeq:2,answerAnchorSeq:8}} }
   const rows = [data], source = { subscribe:()=>()=>{},getSnapshot:()=>rows }
   const view = render(<Wake {...shared} node={{data}}/>)
