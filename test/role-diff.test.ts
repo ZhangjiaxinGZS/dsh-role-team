@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { roleDiff } from '../src/shared/role-diff.js'
+import { experienceDiff, roleDiff } from '../src/shared/role-diff.js'
 
 const meta = { id: 'editor', name: 'Editor' }
 
@@ -28,4 +28,24 @@ it('recognizes setext headings and skips headings inside fenced examples', () =>
   const role = { meta, body: 'Before' }
   const after = { meta, body: 'Before\n\nGuidelines\n==========\n~~~md\n## Example only\n~~~' }
   expect(roleDiff(role, after).addedSections).toEqual(['Guidelines'])
+})
+
+it('counts changed body lines independently of title edits and keeps context', () => {
+  const diff = experienceDiff({ title: 'Old', body: 'context\nobsolete\ntail' },
+    { title: 'New', body: 'context\nreplacement\nextra\ntail' })
+  expect(diff.summary).toEqual({ en: 'Revised experience (+2/-1 lines)', zh: '修订经验 (+2/-1 行)' })
+  expect(diff.changes[0]).toMatchObject({ field: 'revisedExperience',
+    titleHunks: [{ lines: ['-Old', '+New'] }],
+    hunks: [{ lines: [' context', '-obsolete', '+replacement', '+extra', ' tail'] }] })
+})
+
+it('distinguishes title-only edits and all-added experiences', () => {
+  const note = { title: 'Title', body: 'one\ntwo' }
+  const rename = experienceDiff({ ...note, title: 'Before' }, note)
+  expect(rename.changes[0]).toMatchObject({ hunks: [], titleHunks: [{ lines: ['-Before', '+Title'] }] })
+  expect(rename.summary.zh).toBe('修订经验标题（正文 +0/-0 行）')
+  const added = experienceDiff(undefined, note)
+  expect(added.changes[0]).toMatchObject({ field: 'newExperience', hunks: [{ lines: ['+one', '+two'] }] })
+  expect(added.summary.en).toBe('Added experience (+2/-0 lines)')
+  expect(experienceDiff(note, { ...note, body: note.body + '\nthree' }).summary.en).toContain('+1/-0')
 })

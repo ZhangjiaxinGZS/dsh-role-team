@@ -3,7 +3,7 @@ import { mkdtemp, rmdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { directory } from '../role-store/files.js'
 import { z } from 'zod'
-import { roleDiff, trainingReceipt, type TrainingReceipt } from '../../shared/role-diff.js'
+import { experienceDiff, roleDiff, trainingReceipt, type TrainingReceipt } from '../../shared/role-diff.js'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { fileId, roleMeta, memoryMeta, type EditResult, type IndexRecord } from '../../shared/index.js'
@@ -209,7 +209,7 @@ export class TrainingRuntime {
     const revision = saved(result).status.publishedRevision!
     if (result.unchanged) return { id: ref.memoryId, receipt: undefined }
     const receipt: TrainingReceipt = { kind: 'role-team-change', revision,
-      summary: { en: 'Added experience', zh: '新增经验' }, changes: [{ field: 'newExperience', title: meta.title, body: content }] }
+      ...experienceDiff(undefined, { title: meta.title, body: content }) }
     return { id: ref.memoryId, receipt }
   }
   async install(agent: Agent, row: Training) {
@@ -329,8 +329,7 @@ export class TrainingRuntime {
             })
             const { status } = saved(result)
             if (!result.unchanged) receipt = { kind: 'role-team-change',
-              revision: status.publishedRevision!, summary: { en: 'Revised experience', zh: '修订经验' },
-              changes: [{ field: 'revisedExperience', title, body }] }
+              revision: status.publishedRevision!, ...experienceDiff({ title: current.meta.title, body: current.body }, { title, body }) }
           } else {
             const { body } = inputs[1].parse(args)
             receipt = (await this.saveExperience(row.roleId, body, undefined, locale)).receipt

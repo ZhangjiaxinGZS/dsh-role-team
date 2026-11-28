@@ -8,7 +8,10 @@ const field = z.enum(['name', 'summary', 'body', 'defaultModel', 'defaultPermiss
 const hunk = z.strictObject({ start: z.number(), lines: z.array(z.string()) })
 const fieldChange = z.strictObject({ field, hunks: z.array(hunk) })
 export type FieldChange = z.infer<typeof fieldChange>
-const memoryChange = z.strictObject({ field: z.enum(['newExperience', 'revisedExperience']), title: z.string(), body: z.string() })
+const memoryChange = z.strictObject({
+  field: z.enum(['newExperience', 'revisedExperience']),
+  title: z.string(), body: z.string(), hunks: z.array(hunk).optional(), titleHunks: z.array(hunk).optional(),
+})
 export const trainingReceipt = z.strictObject({
   kind: z.literal('role-team-change'), revision: z.number().int().positive(),
   summary: bilingual, changes: z.array(z.union([fieldChange, memoryChange])),
@@ -47,6 +50,35 @@ function sections(text: string) {
   })
 }
 
+function linePatch(before: string, after: string) {
+  return structuredPatch('', '', before, after, undefined, undefined, { context: 1 }).hunks.map(h => ({
+    oldStart: h.oldStart, start: h.newStart, lines: h.lines.filter(line => !line.startsWith('\\')),
+  }))
+}
+
+type Experience = { title: string; body: string }
+export function experienceDiff(before: Experience | undefined, after: Experience) {
+  const hunksFor = (from: string, to: string) => {
+    // Compare visible lines. Appending to a note without a final newline still leaves its last line intact.
+    const terminated = (s: string) => s && !s.endsWith('\n') ? s + '\n' : s
+    return linePatch(terminated(from), terminated(to)).map(({ start, lines }) => ({ start, lines }))
+  }
+  const hunks = hunksFor(before?.body ?? '', after.body)
+  const titleHunks = before && before.title !== after.title ? hunksFor(before.title, after.title) : undefined
+  let added = 0, removed = 0
+  for (const { lines } of hunks) for (const line of lines) {
+    if (line.startsWith('+')) added++
+    if (line.startsWith('-')) removed++
+  }
+  const count = ' (+' + added + '/-' + removed
+  const summary = titleHunks && !hunks.length
+    ? { en: 'Revised experience title (body +0/-0 lines)', zh: '修订经验标题（正文 +0/-0 行）' }
+    : { en: (before ? 'Revised experience' : 'Added experience') + count + ' lines)',
+        zh: (before ? '修订经验' : '新增经验') + count + ' 行)' }
+  return { summary, changes: [{ field: before ? 'revisedExperience' : 'newExperience', ...after,
+    hunks, ...(titleHunks && { titleHunks }) }] } satisfies Pick<TrainingReceipt, 'summary' | 'changes'>
+}
+
 export function roleDiff(before: Role | undefined, after: Role) {
   const previous = fields(before), next = fields(after), changes: FieldChange[] = []
   const oldSections = sections(previous.body), newSections = sections(next.body)
@@ -54,17 +86,15 @@ export function roleDiff(before: Role | undefined, after: Role) {
   let added = 0, removed = 0
   for (const key of field.options) {
     if (previous[key] === next[key]) continue
-    const patch = structuredPatch('', '', previous[key], next[key], undefined, undefined, { context: 1 })
-    const hunks = patch.hunks.map(h => {
-      let oldLine = h.oldStart - 1, newLine = h.newStart - 1
-      const lines = h.lines.filter(line => !line.startsWith('\\'))
+    const hunks = linePatch(previous[key], next[key]).map(({ oldStart, start, lines }) => {
+      let oldLine = oldStart - 1, newLine = start - 1
       for (const line of lines) {
         if (key === 'body' && line[0] === '+') { added++; touched.add(newSections[newLine]) }
         if (key === 'body' && line[0] === '-') { removed++; touched.add(oldSections[oldLine]) }
         if (line[0] !== '+') oldLine++
         if (line[0] !== '-') newLine++
       }
-      return { start: h.newStart, lines }
+      return { start, lines }
     })
     changes.push({ field: key, hunks })
   }

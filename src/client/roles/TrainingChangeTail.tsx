@@ -15,8 +15,12 @@ export function TrainingChangeCard({ receipts, t, language = 'en' }: Pick<Ui, 't
     {receipts.flatMap(r => r.changes.map((change, index) =>
       <details key={r.callId + '/' + index}>
         <summary><b>{t(fieldLabels[change.field])}</b>{'title' in change && <span>{change.title}</span>}</summary>
-        {'hunks' in change ? <DiffLines hunks={change.hunks} /> :
-          <div className="rt-saved-text">{'savedText' in change ? change.savedText || '—' : change.body}</div>}
+        {'titleHunks' in change && change.titleHunks?.length ? <div>
+          <b>{t('memoryTitle')}</b><DiffLines hunks={change.titleHunks} />
+        </div> : null}
+        {'savedText' in change ? <div className="rt-saved-text">{change.savedText || '—'}</div>
+          : 'body' in change && !change.hunks ? <div className="rt-saved-text">{change.body}</div>
+          : <DiffLines hunks={change.hunks ?? []} />}
       </details>))}
   </section>
 }

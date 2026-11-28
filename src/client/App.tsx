@@ -1,11 +1,13 @@
 import { UpdateNotice } from './UpdateNotice.js'
 import { useNavigation } from './navigation.js'
 import { Button, IconPanelLeftOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
-import { useState, useRef, useSyncExternalStore } from 'react'
+import { useState, useRef, useEffect, useSyncExternalStore } from 'react'
 import { type WorkspacePreview, Notice, useAction, useLoad, useUi } from './ui.js'
 import { RoleLibrary, type LibraryRole } from './roles/RoleLibrary.js'
 import { EditorBuffers } from './roles/DocumentEditor.js'
 import { Workbench } from './workbench/Workbench.js'
+import { SessionCache, WorkspaceSessions } from './workbench/session-cache.js'
+
 export function PreviewToggle({ preview }: { preview: WorkspacePreview }) {
   const { t } = useUi()
   const state = useSyncExternalStore(preview.subscribe, preview.state)
@@ -28,6 +30,8 @@ export function App() {
     [view, open] = useNavigation('page')
   const [buffers] = useState(() => new Map()),
     names = useRef(new Map<string, { name: string; revision: number; empty: boolean }>())
+  const [sessions] = useState(() => new WorkspaceSessions())
+  useEffect(() => () => sessions.clear(), [sessions])
   const catalog = useLoad(
     'library',
     async () => {
@@ -59,18 +63,34 @@ export function App() {
       const catalog = new Map<string, LibraryRole & { trainingSessionIds: string[] }>(
         rows.map(row => [row.id, { ...row, trainingSessionIds: [] }]),
       )
-      for (const { roleId, sessionId } of trainings) {
+      for (const training of trainings) {
+        const { roleId, sessionId } = training
         let row = catalog.get(roleId)
         if (!row) {
           row = { id: roleId, name: roleId, revision: null, trainingSessionIds: [] }
           catalog.set(roleId, row)
         }
         row.trainingSessionIds.push(sessionId)
+        row.latestTraining = training
       }
       return Array.from(catalog.values())
     },
     6000,
   )
+  // Catalog refresh also catches deletions and replacements from another window.
+  const previousCatalog = useRef(catalog.data)
+  useEffect(() => {
+    if (!catalog.data) return
+    const current = new Map(catalog.data.map(role => [role.id, role.trainingSessionIds]))
+    for (const role of previousCatalog.current ?? []) {
+      const ids = current.get(role.id)
+      if (!ids) sessions.forget('role/' + role.id)
+      else for (const id of role.trainingSessionIds) {
+        if (!ids.includes(id)) sessions.forget('role/' + role.id, id)
+      }
+    }
+    previousCatalog.current = catalog.data
+  }, [catalog.data, sessions])
   return (
     <main className="rt-app">
       <header className="rt-top" data-window-drag>
@@ -86,13 +106,15 @@ export function App() {
         {preview && <PreviewToggle preview={preview} />}
       </header>
       <Notice>{catalog.error}</Notice>
-      {view === 'teams' ? (
-        <Workbench roles={catalog.data ?? []} />
-      ) : (
-        <EditorBuffers.Provider value={buffers}>
-          <RoleLibrary roles={catalog.data ?? []} changed={catalog.refresh} />
-        </EditorBuffers.Provider>
-      )}
+      <SessionCache.Provider value={sessions}>
+        {view === 'teams' ? (
+          <Workbench roles={catalog.data ?? []} />
+        ) : (
+          <EditorBuffers.Provider value={buffers}>
+            <RoleLibrary roles={catalog.data ?? []} changed={catalog.refresh} />
+          </EditorBuffers.Provider>
+        )}
+      </SessionCache.Provider>
     </main>
   )
 }

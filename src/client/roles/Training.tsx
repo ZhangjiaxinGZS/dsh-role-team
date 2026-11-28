@@ -43,6 +43,7 @@ export function TrainingDetail({
     <>
       <Notice>{a.error}</Notice>
       <SessionPane
+        draftOwner={'role/' + row.roleId}
         toolbarActions={toolbarActions}
         chatHint={chatHint}
         focusOnOpen

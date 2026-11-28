@@ -1,17 +1,18 @@
 import { PaneDivider, paneStyle, usePaneWidths } from '../PaneDivider.js'
 import { rememberRoleView, useNavigation, useRoleView } from '../navigation.js'
 import { duplicateRoleName, roleNameKey, type ModelChoice, type PermissionPresetId } from '../../shared/index.js'
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
 import type { Diagnostic } from '../../shared/index.js'
 import { Button, IconPlusOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import { MoreMenu, Modal, Notice, useAction, useLoad, useUi } from '../ui.js'
+import { MoreMenu, Modal, Notice, useAction, useLoad, useUi, type Training } from '../ui.js'
 import type { RoleChoice } from '../team-setup/TeamSetup.js'
 import { Documents, leaveProfile, type ProfileGuard } from './DocumentEditor.js'
 import { RoleDefaultsFields, useRoleDefaultCatalogs } from './RoleDefaults.js'
 import { TrainingDetail } from './Training.js'
 import { useReadReceipt } from '../workbench/activity.js'
 import { ActivityLabel } from '../workbench/ActivityLabel.js'
-export type LibraryRole = RoleChoice & { error?: Diagnostic | null; empty?: boolean; trainingSessionIds?: string[] }
+import { SessionCache } from '../workbench/session-cache.js'
+export type LibraryRole = RoleChoice & { error?: Diagnostic | null; empty?: boolean; trainingSessionIds?: string[]; latestTraining?: Training }
 export function RoleLibrary({ roles: catalog, changed }: { roles: LibraryRole[]; changed: () => void }) {
   const { t, call } = useUi(),
     [role, setRole] = useNavigation('role'),
@@ -24,6 +25,7 @@ export function RoleLibrary({ roles: catalog, changed }: { roles: LibraryRole[];
     ).filter((r) => !deleted.includes(r.id)),
     active = roles.find((r) => r.id === role) ?? roles[0],
     id = active?.id
+  const sessions = useContext(SessionCache)
   const guard = useRef<ProfileGuard['current']>(null)
   const listSize = usePaneWidths('roles.list')
   const nameTaken = (name: string, except?: string) =>
@@ -81,6 +83,7 @@ export function RoleLibrary({ roles: catalog, changed }: { roles: LibraryRole[];
           role={deleting}
           close={() => setDeleting(undefined)}
           done={() => {
+            sessions?.forget('role/' + deleting.id)
             setDeleted((previous) => [...previous, deleting.id])
             if (deleting.id === id) {
               setRole(roles.find((r) => r.id !== deleting.id)?.id ?? '')
@@ -131,10 +134,13 @@ function RoleDetail({
   changed: () => void
 }) {
   const { t, call } = useUi()
+  const sessions = useContext(SessionCache)
   const [view, setView] = useRoleView(id)
   const profileSize = usePaneWidths('roles.settings')
   const training = useLoad(id, () => call('openTraining', { roleId: id }), 2400)
-  const sessionId = training.data?.sessionId
+  const listed = active?.latestTraining
+  const displayed = training.data ?? (!training.error && listed && sessions?.isReady('role/' + id, listed.sessionId) ? listed : undefined)
+  const sessionId = displayed?.sessionId
   useReadReceipt(sessionId)
   const knownSessions = active?.trainingSessionIds
   const observed = useRef(new Set<string>())
@@ -181,6 +187,7 @@ function RoleDetail({
                   mode: active?.revision == null && active ? 'create' : 'coach',
                   expectedTrainingId: replacing,
                 })
+                if (sessionId && sessionId !== fresh.sessionId) sessions?.forget('role/' + id, sessionId)
                 observed.current.add(fresh.sessionId)
                 changed()
                 training.refresh()
@@ -201,12 +208,12 @@ function RoleDetail({
         <section className="rt-training">
           <Notice>{training.error}</Notice>
           {training.error && <button onClick={training.refresh}>{t('retry')}</button>}
-          {training.data?.trainingId ? (
+          {displayed?.trainingId ? (
             <TrainingDetail
-              key={training.data.trainingId}
+              key={displayed.trainingId}
               toolbarActions={chatActions}
               chatHint={active?.empty ? t('firstTopic') : undefined}
-              row={training.data}
+              row={displayed}
               refresh={training.refresh}
               changed={changed}
             />

@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import {
   Menu,
   Tooltip,
@@ -26,7 +26,10 @@ import type {} from '@deepseek-ai/dsh-subagent/client'
 import { SubagentPanel } from './SubagentPanel.js'
 import { useActivity } from './activity.js'
 
+import { SessionCache } from './session-cache.js'
+
 export type Pane = {
+  draftOwner?: string
   formalSessionIds?: readonly string[]
   target: SessionTarget
   toolbarActions?: ReactNode
@@ -49,7 +52,8 @@ export const sessionTarget = (id: string, parent?: string | null, mode: Exclude<
 export function SessionPane(props: Pane) {
   return <BoundPane key={targetId(props.target)} {...props} />
 }
-export function useRetainedSession(target: SessionTarget) {
+export function useRetainedSession(target: SessionTarget, draftOwner?: string) {
+  const cache = useContext(SessionCache)
   const { retain, sessionList } = useUi()
   const [reference, setReference] = useState<SessionReference>(),
     [error, setError] = useState(''),
@@ -57,16 +61,19 @@ export function useRetainedSession(target: SessionTarget) {
   const id = targetId(target),
     parent = typeof target === 'string' ? null : target.parentSessionId,
     mode = typeof target === 'string' ? undefined : target.mode
-  useEffect(() => {
-    let live = true,
-      ref: SessionReference | undefined
+  useLayoutEffect(() => {
+    let live = true
+    let release: (() => void) | undefined
     let unsubscribe: (() => void) | undefined
     setReference(undefined)
     setError('')
     try {
-      ref = retain(sessionTarget(id, parent, mode))
-      const acquired = ref
-      void acquired.ready.then(
+      const target = sessionTarget(id, parent, mode)
+      const lease = draftOwner && cache ? cache.acquire(draftOwner, target, retain) : undefined
+      const acquired = lease?.reference ?? retain(target)
+      release = lease?.release ?? (() => acquired.release())
+      if (lease?.ready) setReference(acquired)
+      else void acquired.ready.then(
         () => {
           if (live) setReference(acquired)
         },
@@ -93,13 +100,14 @@ export function useRetainedSession(target: SessionTarget) {
     return () => {
       live = false
       unsubscribe?.()
-      ref?.release()
+      release?.()
     }
-  }, [id, parent, mode, retain, sessionList, attempt])
+  }, [id, parent, mode, retain, sessionList, attempt, cache, draftOwner])
   return { reference, error, retry: () => retry((v) => v + 1) }
 }
 function BoundPane({
   target,
+  draftOwner,
   seat,
   leaderSessionId,
   readOnly = false,
@@ -112,7 +120,7 @@ function BoundPane({
   defaultPreview = true,
 }: Pane) {
   const { SessionProvider, chat, t, preview } = useUi()
-  const { reference, error, retry } = useRetainedSession(target)
+  const { reference, error, retry } = useRetainedSession(target, readOnly ? undefined : draftOwner)
   const id = targetId(target)
   const parent = typeof target === 'string' ? null : target.parentSessionId,
     mode = typeof target === 'string' ? undefined : target.mode

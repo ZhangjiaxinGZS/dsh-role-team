@@ -1261,8 +1261,13 @@ it('executes all coaching tools in the native PTC Node runtime and records succe
     ['update_role', true],
   ])
   expect(calls[0].meta).toMatchObject({ revision: 2, changes: [{ field: 'body', hunks: [{ lines: ['-rule-one', '+Check the evidence.'] }] }] })
-  expect(calls[1].meta).toMatchObject({ revision: 3, changes: [{ field: 'newExperience', body: 'Verify every source.' }] })
-  expect(calls[2].meta).toMatchObject({ revision: 4, changes: [{ field: 'revisedExperience', title: 'Sources', body: 'Prefer original sources.' }] })
+  expect(calls[1].meta).toMatchObject({ revision: 3, changes: [{ field: 'newExperience', body: 'Verify every source.',
+    hunks: [{ lines: ['+Verify every source.'] }] }] })
+  expect(calls[2].meta).toMatchObject({ revision: 4,
+    summary: { zh: '修订经验 (+1/-1 行)', en: 'Revised experience (+1/-1 lines)' },
+    changes: [{ field: 'revisedExperience', title: 'Sources', body: 'Prefer original sources.',
+      titleHunks: [{ lines: ['-Verify every source.', '+Sources'] }],
+      hunks: [{ lines: ['-Verify every source.', '+Prefer original sources.'] }] }] })
   expect(calls.at(-1)?.arguments).toMatchObject({ name: 'lead' })
   expect(JSON.stringify(calls.at(-1)?.content)).toContain('系统名称')
 })

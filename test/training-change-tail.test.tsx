@@ -182,3 +182,26 @@ it('recovers a self-contained historical settlement and ignores unfinished calls
   expect(screen.getByRole('region').querySelectorAll('details')).toHaveLength(1)
   expect(screen.getByRole('region').textContent).toContain('Archived note')
 })
+
+it('renders signed body and title edits, all-added lines, and verbatim historical receipts', () => {
+  const change = (callId: string, field: string, data: object) => result(
+    field === 'newExperience' ? 'remember_experience' : 'revise_experience', {}, '', {
+      callId, meta: { kind: 'role-team-change', revision: 4, summary: { en: 'Saved', zh: '已保存' },
+        changes: [{ field, title: callId, body: 'Archived body', ...data }] },
+    })
+  render(<TrainingChangeCard t={t} receipts={trainingChanges([
+    change('edit', 'revisedExperience', { titleHunks: [{ start: 1, lines: ['-Old title', '+edit'] }],
+      hunks: [{ start: 1, lines: [' context', '-old', '+updated'] }] }),
+    change('rename', 'revisedExperience', { titleHunks: [{ start: 1, lines: ['-Before', '+rename'] }], hunks: [] }),
+    change('new', 'newExperience', { hunks: [{ start: 1, lines: ['+Whole note'] }] }),
+    change('historic', 'revisedExperience', {}), oldMemory,
+  ])} />)
+  const item = (name: string) => within(screen.getByText(name, { selector: 'summary span' }).closest('details')!)
+  for (const [which, text, sign] of [['edit', '-old', '-'], ['edit', '+updated', '+'], ['edit', '-Old title', '-'],
+    ['edit', '+edit', '+'], ['edit', 'context', ' '], ['rename', '+rename', '+'], ['new', '+Whole note', '+']]) {
+    expect(item(which).getByText(text).dataset.sign).toBe(sign)
+  }
+  expect(item('rename').queryByText('Archived body')).toBeNull()
+  expect(item('historic').getByText('Archived body')).toBeTruthy()
+  expect(item('Use primary sources.').getByText('Use primary sources.', { selector: '.rt-saved-text' })).toBeTruthy()
+})

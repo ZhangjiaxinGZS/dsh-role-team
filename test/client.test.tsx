@@ -20,6 +20,7 @@ import {
   sessionTarget,
   targetId,
 } from '../src/client/workbench/SessionPane.js'
+import { WorkspaceSessions } from '../src/client/workbench/session-cache.js'
 import { registerPreviewWorkspace } from '../src/client/preview.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { UpdateNotice } from '../src/client/UpdateNotice.js'
@@ -553,7 +554,7 @@ it('saves an experience with no status to choose', async () => {
   })
   expect(call.mock.calls[0][1].text).not.toContain('status:')
 })
-it('switches teams and releases the old root', async () => {
+it('keeps team seat sessions alive across workspace switches and releases them on exit', async () => {
   const runs = ['alpha', 'beta'].map((id) => ({
     runId: id,
     title: id,
@@ -567,17 +568,35 @@ it('switches teams and releases the old root', async () => {
         return runs
       case 'getTeam':
         return { run: runs.find((r) => r.runId === input.runId), seats: [seat(input.runId, null)] }
+      case 'listRoles':
+      case 'listTrainings':
+        return []
       default:
         throw new Error(method)
     }
   })
   const h = harness(call)
-  h.mount(<Workbench roles={[]} />)
+  const rendered = new Map<string, SessionReference>()
+  const Provider = h.ui.SessionProvider
+  h.ui.SessionProvider = props => {
+    const ref = props.session as SessionReference
+    rendered.set(ref.sessionId, ref)
+    return <Provider {...props} />
+  }
+  const view = h.mount(<App />)
+  fireEvent.click(screen.getByRole('button', { name: en.ui.teams }))
   fireEvent.click(await screen.findByRole('button', { name: 'alpha' }))
   await screen.findByText('stream:alpha-session')
   fireEvent.click(within(screen.getByLabelText(en.ui.teamsList)).getByRole('button', { name: 'beta' }))
   await screen.findByText('stream:beta-session')
-  expect(h.releases.get('alpha-session')).toHaveBeenCalledOnce()
+  const original = rendered.get('alpha-session')!
+  expect(original.release).not.toHaveBeenCalled()
+  fireEvent.click(within(screen.getByLabelText(en.ui.teamsList)).getByRole('button', { name: 'alpha' }))
+  await screen.findByText('stream:alpha-session')
+  expect(rendered.get('alpha-session')).toBe(original)
+  view.unmount()
+  expect(original.release).toHaveBeenCalledOnce()
+  expect(rendered.get('beta-session')!.release).toHaveBeenCalledOnce()
 })
 it('shows the effective library and writes the next path against the native settings revision', async () => {
   let configured = '/roles'
@@ -696,6 +715,107 @@ it('shows native activity for library roles and acknowledges only the open train
   focus.mockRestore()
 })
 
+it('preserves a pasted image on A → B → A and releases a deleted background role and the open role on exit', async () => {
+  const reopen = Promise.withResolvers<void>()
+  let delayOpen = false
+  let ids = ['draft-a', 'draft-b']
+  const row = (roleId: string) => ({ roleId, trainingId: 't-' + roleId, sessionId: 's-' + roleId })
+  const call = vi.fn(async (method: string, args: { roleId: string }) => {
+    if (method === 'listRoles') return ids.map(roleId => ({ roleId, publishedRevision: null }))
+    if (method === 'listTrainings') return ids.map(row)
+    if (method === 'openTraining') {
+      if (delayOpen && args.roleId === 'draft-a') await reopen.promise
+      return row(args.roleId)
+    }
+    if (method === 'deleteRole') { ids = ids.filter(id => id !== args.roleId); return { ok: true } }
+    return method === 'readDocument' ? null : []
+  })
+  const h = harness(call)
+  const shells = new Map<string, File[]>()
+  const retain = h.ui.retain
+  h.ui.retain = vi.fn(target => {
+    const ref = retain(target)
+    shells.set(ref.sessionId, [])
+    const drop = ref.release
+    ref.release = () => { shells.delete(ref.sessionId); drop() }
+    return ref
+  })
+  function Composer() {
+    const id = useContext(Scope)
+    const files = shells.get(id)!
+    const [, refresh] = useState(0)
+    return <div aria-label={id} onPaste={e => {
+      files.push(...Array.from(e.clipboardData.files))
+      refresh(n => n + 1)
+    }}>{files.map(f => f.name).join(', ')}</div>
+  }
+  h.ui.chat = () => <Composer />
+  const view = h.mount(<App />)
+  fireEvent.click(screen.getByRole('button', { name: en.ui.library }))
+  const image = new File(['image'], 'pending.png', { type: 'image/png' })
+  fireEvent.paste(await screen.findByLabelText('s-draft-a'), { clipboardData: { files: [image] } })
+  fireEvent.click(screen.getByTitle('draft-b'))
+  await screen.findByLabelText('s-draft-b')
+  expect(h.releases.get('s-draft-a')).not.toHaveBeenCalled()
+  delayOpen = true
+  fireEvent.click(screen.getByTitle('draft-a'))
+  expect(screen.getByLabelText('s-draft-a').textContent).toBe('pending.png')
+  await act(async () => reopen.resolve())
+  expect(shells.get('s-draft-a')?.[0]).toBe(image)
+  expect(h.ui.retain).toHaveBeenCalledTimes(2)
+  fireEvent.click(screen.getByTitle('draft-b'))
+  await screen.findByLabelText('s-draft-b')
+  fireEvent.click(within(screen.getByTitle('draft-a').parentElement!).getByRole('button', { name: /More actions/ }))
+  fireEvent.click(screen.getByRole('menuitem', { name: en.ui.deleteRole }))
+  const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: en.ui.deleteRole }) as HTMLButtonElement
+  await waitFor(() => expect(confirm.disabled).toBe(false))
+  fireEvent.click(confirm)
+  await waitFor(() => expect(h.releases.get('s-draft-a')).toHaveBeenCalledOnce())
+  expect(shells.size).toBe(1)
+  view.unmount()
+  expect(shells.size).toBe(0)
+  expect(h.releases.get('s-draft-b')).toHaveBeenCalledOnce()
+})
+
+it.each([true, false])('evicts the least recently visited idle pane, protecting attachments when observable (%s)', (hasInput) => {
+  const sessions = new WorkspaceSessions()
+  const h = harness(vi.fn())
+  for (let i = 0; i < 9; i++) {
+    const id = 'session-' + i
+    const lease = sessions.acquire('seat/' + i, sessionTarget(id), t => {
+      const ref = h.ui.retain(t)
+      if (hasInput) Object.assign(ref.binding, { ctx: { get: () => ({ input: { for: () => ({
+        state: { getSnapshot: () => ({ attachmentIds: i === 0 ? ['image'] : [] }) },
+      }) } }) } })
+      return ref
+    })
+    lease.release()
+  }
+  expect(h.releases.get('session-' + (hasInput ? 1 : 0))).toHaveBeenCalledOnce()
+  expect(h.releases.get('session-' + (hasInput ? 0 : 1))).not.toHaveBeenCalled()
+  sessions.clear()
+  for (const release of h.releases.values()) expect(release).toHaveBeenCalledOnce()
+})
+
+it('discards failed acquisitions and lets an active pane finish before releasing its replaced binding', async () => {
+  const sessions = new WorkspaceSessions(), h = harness(vi.fn())
+  const target = sessionTarget('first')
+  const failure = Promise.withResolvers<SessionReference['binding']>()
+  const lease = sessions.acquire('seat/a', target, t => Object.assign(h.ui.retain(t), { ready: failure.promise }))
+  failure.reject(new Error('failed to open'))
+  await expect(lease.reference.ready).rejects.toThrow('failed to open')
+  lease.release()
+  expect(lease.reference.release).toHaveBeenCalledOnce()
+  const retry = sessions.acquire('seat/a', target, h.ui.retain)
+  const replacement = sessions.acquire('seat/a', sessionTarget('second'), h.ui.retain)
+  expect(retry.reference.release).not.toHaveBeenCalled()
+  retry.release()
+  expect(retry.reference.release).toHaveBeenCalledOnce()
+  sessions.clear()
+  replacement.release()
+  expect(replacement.reference.release).toHaveBeenCalledOnce()
+})
+
 it('refreshes the role indicator after opening the first training and replacing it', async () => {
   let sessionId = ''
   const reopened = Promise.withResolvers<void>()
@@ -724,6 +844,7 @@ it('refreshes the role indicator after opening the first training and replacing 
   expect(await dot.findByRole('img', { name: en.ui.seatApproval })).toBeTruthy()
   reopened.resolve()
   await screen.findByText('stream:replacement')
+  expect(h.releases.get('first')).toHaveBeenCalledOnce()
   update('replacement', {})
   expect(dot.queryByRole('img')).toBeNull()
   expect(call.mock.calls.filter(([method]) => method === 'listTrainings')).toHaveLength(3)

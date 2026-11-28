@@ -514,6 +514,7 @@ function MemberColumn({
         </div>
       ) : (
         <SessionPane
+          draftOwner={'seat/' + s.seatId}
           target={sessionTarget(s.currentSessionId, parent?.currentSessionId)}
           defaultPreview={single || s.seatId === team.run.leaderSeatId}
           leaderSessionId={team.run.rootSessionId}
