@@ -13,6 +13,8 @@ import { RoleStore } from '../role-store/index.js'
 import { digest, parseMarkdown, serializeMarkdown } from '../role-store/markdown.js'
 import type { Index } from '../storage/index.js'
 import { trainingTools, workspacePath, installRolePrompt } from '../isolation/index.js'
+import { installTeamReview } from './team-review.js'
+import type { TeamRuntime } from '../team-runtime/index.js'
 import type { NativeTeam } from '../team-runtime/native.js'
 
 type Training = IndexRecord<'training_sessions'>
@@ -212,7 +214,7 @@ export class TrainingRuntime {
       ...experienceDiff(undefined, { title: meta.title, body: content }) }
     return { id: ref.memoryId, receipt }
   }
-  async install(agent: Agent, row: Training) {
+  async install(agent: Agent, row: Training, team: TeamRuntime) {
     const ref = { roleId: row.roleId }
     let base = await this.roles.readDocument(ref)
     const loadSnapshot = async () => {
@@ -232,11 +234,13 @@ export class TrainingRuntime {
     }
     const locale = row.locale ?? 'zh'
     const guidance = coachingGuidance[locale]
+    const reviewPrompt = await installTeamReview(team, agent, row)
     installRolePrompt(agent, () =>
       [
         row.locale === 'en'
           ? 'Reply in English. In this private coaching chat, update your own role with update_role when learning a lasting responsibility or preference. Preserve unrelated settings. Keep the current role name unless the user explicitly requests a rename. Use remember_experience for reusable lessons and revise_experience to correct a saved lesson. Confirm saved changes in one or two short sentences. Keep one-off requests and team-specific details out of the role profile.'
           : '请用中文回复。在这次一对一培养中，学到持久的职责或偏好时，用 update_role 直接更新自己的角色设定，保留其他设定。只有用户明确要求改名才传 name，不要使用 lead、root 等系统名称。值得复用的经验用 remember_experience 记住，纠正已有经验用 revise_experience。保存成功后用一两句话确认即可。临时要求和团队专属细节留在本次对话或关联团队。',
+        reviewPrompt(),
         guidance.origin,
         guidance.memory,
         snapshot?.role.meta.name ?? row.roleId,

@@ -42,10 +42,12 @@ export function generationKey(seatId: string, generation: number) {
 }
 
 export function repository(domain: Domain<typeof teamDomain>) {
+  const runs = records(domain.table('team_runs'), indexRecords.team_runs, r => r.runId)
   return {
     schedules: records(domain.table('team_schedules'), indexRecords.team_schedules, r => r.scheduleId),
     models: records(domain.table('role_models'), indexRecords.role_models, (r) => r.roleId),
-    runs: records(domain.table('team_runs'), indexRecords.team_runs, (r) => r.runId),
+    runs: { ...runs, update: (key: string, change: Parameters<typeof runs.update>[1]) =>
+      runs.update(key, row => ({ ...change(row), updatedAt: new Date().toISOString() })) },
     seats: records(domain.table('team_seats'), indexRecords.team_seats, (r) => r.seatId),
     generations: records(domain.table('seat_generations'), indexRecords.seat_generations, (r) =>
       generationKey(r.seatId, r.generation),

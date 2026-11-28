@@ -67,6 +67,10 @@ export const runtimeMethods = {
   getTeamBrief: [run, teamBrief.nullable()],
   saveTeamBrief: [run.extend({ text: z.string().max(4000), expectedHash: hash.nullable() }), briefSaveResult],
   getTeam: [run, team.extend({ capabilities: z.strictObject({ schedules: z.boolean() }).optional(), formalSessionIds: z.array(id).optional() })],
+  trainingReviewTeams: [z.strictObject({ sessionId: id }), z.array(z.strictObject({
+    runId: id, title: z.string(), status: z.enum(['active', 'archived']), memberCount: z.int().nonnegative(),
+    includesRole: z.boolean(), memberNames: z.array(z.string()),
+  }))],
   teamMentionRoster: [
     z.strictObject({ sessionId: id }),
     z.strictObject({

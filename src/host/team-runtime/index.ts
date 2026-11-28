@@ -512,7 +512,7 @@ export class TeamRuntime {
         training.locale,
       )
       agent.ctx.systemPrompt.suppressRuntimeContext()
-      await this.training.install(agent, training)
+      await this.training.install(agent, training, this)
       await this.restoreModel(agent, training.roleId, this.roles.published(training.roleId)?.role.meta.defaultModel)
       return
     }

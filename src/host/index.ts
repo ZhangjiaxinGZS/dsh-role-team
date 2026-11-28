@@ -4,6 +4,8 @@ import schema from '@deepseek-ai/schemastery'
 import { ReleaseCheck } from './release-check.js'
 import { TeamRuntime } from './team-runtime/index.js'
 import { NativeTeam } from './team-runtime/native.js'
+import { reviewTeams } from './training/team-review.js'
+import { principalOf } from '@deepseek-ai/dsh-typert-protocol'
 import { runtimeMethods, type Input } from '../shared/runtime.js'
 import { defaultRoleDir, RoleStore } from './role-store/index.js'
 import { repository, teamDomain } from './storage/index.js'
@@ -122,6 +124,10 @@ export default class RoleTeamService extends TypertRemoteService implements Role
     }
     return runs.map(run => ({ ...run, memberCount: members.get(run.runId)?.length ?? 0,
       memberSessionIds: run.status === 'active' ? members.get(run.runId) : undefined }))
+  }
+
+  @Remote async trainingReviewTeams({ sessionId }: Input<'trainingReviewTeams'>) {
+    return reviewTeams(this.runtime, sessionId, principalOf(this.ctx.invocation))
   }
 
   @Remote async teamMentionRoster({ sessionId }: Input<'teamMentionRoster'>) {

@@ -127,6 +127,7 @@ export const indexRecords = {
     workspaceCwd: key,
     status: z.enum(['creating', 'active', 'archived', 'deleting', 'failed']),
     createdAt: timestamp,
+    updatedAt: timestamp.optional(),
   }),
   team_seats: z.strictObject({
     seatId: key,

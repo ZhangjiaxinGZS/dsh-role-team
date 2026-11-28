@@ -29,6 +29,7 @@ import css from './ui.css'
 import { TYPERT_REMOTE } from '../shared/remote.js'
 import { Client, unwrap, type Labels, type Ui } from './ui.js'
 import { observeCompletions } from './workbench/activity.js'
+import { registerReviewMentions } from './roles/ReviewMentions.js'
 import { registerTeamMentions } from './workbench/TeamMentions.js'
 import { registerTeamTrigger } from './workbench/TeamTrigger.js'
 import { registerTeamReportTail } from './workbench/TeamReportTail.js'
@@ -118,7 +119,10 @@ function mount(ctx: Context) {
         ? () => workspace.pickDirectory!()
         : undefined,
   }
-  ctx.inject(['inputTriggers', 'uiConversation'], scope => registerTeamMentions(scope, shared.call, t))
+  ctx.inject(['inputTriggers', 'uiConversation'], scope => {
+    registerTeamMentions(scope, shared.call, t)
+    registerReviewMentions(scope, shared.call, t)
+  })
   ctx.inject(['uiSession'], scope => scope.effect(() => observeCompletions(scope.uiSession.sessionStatus)))
   registerTeamTrigger(ctx, shared.call, t)
   registerTeamReportTail(ctx, shared)
