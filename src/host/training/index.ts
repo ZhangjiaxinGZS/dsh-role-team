@@ -8,7 +8,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { fileId, roleMeta, memoryMeta, type EditResult, type IndexRecord } from '../../shared/index.js'
 import type { Input } from '../../shared/runtime.js'
-import { checkCoachingEdit, coachingGuidance } from './write-boundary.js'
+import { checkBodyPreservation, checkCoachingEdit, coachingGuidance } from './write-boundary.js'
 import { RoleStore } from '../role-store/index.js'
 import { digest, parseMarkdown, serializeMarkdown } from '../role-store/markdown.js'
 import type { Index } from '../storage/index.js'
@@ -24,6 +24,7 @@ const inputs = [
     name: z.string().trim().min(1).max(160).optional(),
     summary: roleMeta.shape.summary,
     body: text,
+    replaceAll: z.boolean().optional(),
   }),
   z.strictObject({ body: text }),
   z.strictObject({ memoryId: fileId, title: z.string().trim().min(1).max(160), body: text }),
@@ -241,6 +242,7 @@ export class TrainingRuntime {
           ? 'Reply in English. In this private coaching chat, update your own role with update_role when learning a lasting responsibility or preference. Preserve unrelated settings. Keep the current role name unless the user explicitly requests a rename. Use remember_experience for reusable lessons and revise_experience to correct a saved lesson. Confirm saved changes in one or two short sentences. Keep one-off requests and team-specific details out of the role profile.'
           : '请用中文回复。在这次一对一培养中，学到持久的职责或偏好时，用 update_role 直接更新自己的角色设定，保留其他设定。只有用户明确要求改名才传 name，不要使用 lead、root 等系统名称。值得复用的经验用 remember_experience 记住，纠正已有经验用 revise_experience。保存成功后用一两句话确认即可。临时要求和团队专属细节留在本次对话或关联团队。',
         reviewPrompt(),
+        guidance.preservation,
         guidance.origin,
         guidance.memory,
         snapshot?.role.meta.name ?? row.roleId,
@@ -255,7 +257,7 @@ export class TrainingRuntime {
     trainingTools.forEach((name, i) =>
       agent.ctx.tools.register({
         name,
-        description: [guidance[name], guidance.origin, name === 'update_role' ? '' : guidance.memory]
+        description: [guidance[name], guidance.origin, name === 'update_role' ? guidance.preservation : guidance.memory]
           .filter(Boolean).join(' '),
         // Zod also attaches a non-enumerable ~standard validator. PTC accepts only JSON data.
         parameters: { ...z.toJSONSchema(inputs[i]) },
@@ -278,7 +280,7 @@ export class TrainingRuntime {
             throw new Error('Training session mismatch')
           let receipt: TrainingReceipt | undefined
           if (name === 'update_role') {
-            const { name: displayName, summary, body } = inputs[0].parse(args)
+            const { name: displayName, summary, body, replaceAll } = inputs[0].parse(args)
             const previous = base ? parseMarkdown(base.text, roleMeta, row.roleId, 'role.md') : undefined
             const meta = previous?.meta ?? { id: row.roleId, name: row.roleId }
             if (displayName && displayName !== meta.name && /^(lead|root)$/i.test(displayName))
@@ -298,7 +300,7 @@ export class TrainingRuntime {
               ...ref,
               text: next,
               expectedHash: base?.hash ?? null,
-            })
+            }, () => checkBodyPreservation(previous?.body, body, replaceAll, locale))
             if (!result.ok && result.code === 'conflict') {
               base = result.current
               snapshot = await loadSnapshot()

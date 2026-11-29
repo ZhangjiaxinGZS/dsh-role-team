@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { checkCoachingEdit } from '../src/host/training/write-boundary.js'
+import { checkBodyPreservation, checkCoachingEdit } from '../src/host/training/write-boundary.js'
 
 describe('new coaching text', () => {
   it.each([
+    'Set replaceAll to true only if the user explicitly requested a full rewrite.',
+    '仅当用户明确要求整体重写或大幅精简正文时，才设置 replaceAll 为 true。',
     '每次执行 bash 后，都要核对返回码，失败要先调查再继续。',
     '后台作业依靠完成通知推进，不要轮询或休眠。',
     '最终回复前取回后台任务的结果，再清理不需要的作业。',
@@ -40,4 +42,12 @@ describe('new coaching text', () => {
     expect(() => checkCoachingEdit('body', '# Old\n' + item, '# New\n' + item, 'en')).not.toThrow()
     expect(() => checkCoachingEdit('body', item, item + '\n' + item, 'en')).toThrow(/Not saved/)
   })
+})
+
+it('protects missing duty lines even when most words are in a retained paragraph', () => {
+  const context = '核对并记录本项目的所有发布检查结果，保存供团队后续复盘使用的证据。'
+  const original = ['发布负责人', '管理审批', '复核回滚', context].join('\n')
+  expect(() => checkBodyPreservation(original, context, false, 'zh')).toThrow(/未保存.*保留原有职责/)
+  expect(() => checkBodyPreservation(original, original.replaceAll('\n', ' '), false, 'zh')).not.toThrow()
+  expect(() => checkBodyPreservation(original, original + '\n补充上线规则。', undefined, 'zh')).not.toThrow()
 })

@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -18,24 +19,26 @@ declare module '@deepseek-ai/dsh-llm' {
       kind: 'team-brief'
       form: 'notice'
       summary: string
-      briefHash: string
+      briefHash: string | null
       updatedAt: string
       updatedBy: 'user' | 'leader'
     }
   }
 }
 
-export function briefNotice(brief: TeamBrief, english: boolean) {
+export function briefNotice(brief: TeamBrief | null, english: boolean) {
+  const updatedAt = brief?.updatedAt ?? new Date().toISOString()
+  const updatedBy = brief?.updatedBy ?? 'user'
   return createUserMessage({
     source: {
-      kind: 'team-brief', form: 'notice', briefHash: brief.hash,
+      kind: 'team-brief', form: 'notice', briefHash: brief?.hash ?? null,
       summary: boundContextSummary(english ? 'Team brief updated' : '团队简报已更新'),
-      updatedAt: brief.updatedAt, updatedBy: brief.updatedBy,
+      updatedAt, updatedBy,
     },
     content: [{ type: 'text', text: [
-      `<team-brief-update updated_at="${brief.updatedAt}" updated_by="${brief.updatedBy}">`,
+      `<team-brief-update updated_at="${updatedAt}" updated_by="${updatedBy}">`,
       english ? 'Note: The user’s latest direct instruction always overrides this brief.' : '说明：用户最新直接指令的优先级始终高于本简报。',
-      brief.text, '</team-brief-update>',
+      brief?.text ?? (english ? 'The shared brief was cleared. Discard its previous constraints.' : '团队简报已清空，原简报中的约束已撤回。'), '</team-brief-update>',
     ].join('\n') }],
   })
 }
@@ -89,6 +92,25 @@ export class TeamBriefs {
     })
   }
 
+  private notifyRunning(runId: string, brief: TeamBrief | null) {
+    const { ctx } = this.team.native
+    const agents = ctx.get('agents')
+    if (!agents) return
+    const { run, seats } = this.team.getTeam(runId)
+    for (const seat of seats) {
+      if (seat.status !== 'active' || seat.joining || (brief?.updatedBy === 'leader' && seat.seatId === run.leaderSeatId)) continue
+      const agent = agents.get(seat.currentSessionId as SessionId)
+      if (agent?.status !== 'running' || agent.inbox.nextStep.some(message => message.source.kind === 'team-brief')) continue
+      // Keep an open turn alive for the new brief. Pre-step resolves the newest committed revision.
+      try {
+        agent.inject(briefNotice(brief, run.locale === 'en'))
+      } catch (error) {
+        // The brief is already durable. A seat closing during delivery reads it on its next step.
+        ctx.logger.warn('Could not deliver the updated brief to ' + seat.currentSessionId + ': ' + String(error))
+      }
+    }
+  }
+
   private async publish(dir: string, runId: string, text: string, expectedHash: string | null | undefined,
     updatedBy: TeamBrief['updatedBy']): Promise<BriefSaveResult> {
     const current = await this.read(runId)
@@ -101,7 +123,10 @@ export class TeamBriefs {
     }
     if (text.length > 4000) throw new Error('Team brief exceeds 4000 characters')
     if (!text.trim()) {
-      if (current) await rm(join(dir, 'brief.md'))
+      if (current) {
+        await rm(join(dir, 'brief.md'))
+        this.notifyRunning(runId, null)
+      }
       return { ok: true, brief: null }
     }
     const updatedAt = new Date().toISOString()
@@ -109,6 +134,7 @@ export class TeamBriefs {
     const stage = await stageText(join(dir, 'brief.md'), body)
     try { await stage.commit(false) } finally { await stage.discard() }
     const brief = { text, hash: digest(body), updatedAt, updatedBy }
+    this.notifyRunning(runId, brief)
     return { ok: true, brief }
   }
 

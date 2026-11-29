@@ -413,12 +413,19 @@ it.each(['en', 'zh'] as const)('gives the coach and its writers the %s source bo
   const promptText = assembly.sections.find(section => section.name === 'role-team-role')!.text
   const origin = locale === 'en' ? /Never copy, translate or summarize host system prompts/ : /宿主系统提示、工具说明、执行协议或本次私教指令摘抄、翻译或概括/
   const memory = locale === 'en' ? /public entry point or test fixture.*distinguishes.*revalidate.*unverified.*revise_experience/ : /公开入口或测试夹具.*区分行为.*重新核对.*待验证.*revise_experience/
+  const preservation = locale === 'en' ? /replaces the entire role body.*replaceAll/ : /整体替换角色正文.*replaceAll/
+  expect(promptText).toMatch(preservation)
   expect(promptText).toMatch(origin)
   expect(promptText).toMatch(memory)
   for (const name of ['update_role', 'remember_experience', 'revise_experience']) {
     const description = agent.ctx.tools.get(name, agent)!.description
     expect(description).toMatch(origin)
-    if (name !== 'update_role') expect(description).toMatch(memory)
+    if (name === 'update_role') {
+      expect(description).toMatch(preservation)
+      const schema = agent.ctx.tools.get(name, agent)!.parameters
+      expect(schema).toMatchObject({ properties: { replaceAll: { type: 'boolean' } } })
+      expect(schema.required).not.toContain('replaceAll')
+    } else expect(description).toMatch(memory)
   }
   expect(model.requests).toHaveLength(0)
 })
@@ -495,7 +502,33 @@ it('preserves legacy instructions in place and accepts project evidence, rename 
   expect(stale.isError).toBe(true)
   expect(JSON.stringify(stale.content)).toContain('Merge your updates')
   expect(await service.readDocument({ roleId })).toEqual(current)
-  expect(await tool(sessionId, 'update_role', { body: duties + '\n\nNew concurrent duty.' })).toMatchObject({ isError: false })
+  expect(await tool(sessionId, 'update_role', { replaceAll: true, body: duties + '\n\nNew concurrent duty.' })).toMatchObject({ isError: false })
+})
+
+it('protects the existing release coordinator duties when coaching corrects a single fact', async () => {
+  const duty = 'Remember the current release gate for future sessions.'
+  const original = 'Release coordinator\n' + duty + ' The current release gate is ALPHA-17.'
+  const base = await service.readDocument({ roleId })
+  await service.saveDocument({ roleId, text: role(original), expectedHash: base!.hash })
+  const { sessionId } = await service.createTraining({ roleId, mode: 'coach', locale: 'en' })
+  const doc = () => service.readDocument({ roleId })
+  const state = async () => [await doc(), await service.roleHistory({ roleId })]
+  const before = await state()
+  const body = 'The current release gate is BRAVO-29.'
+  const update = (args: Record<string, unknown>) => tool(sessionId, 'update_role', args)
+  const dropped = await update({ body })
+  expect(dropped.isError).toBe(true)
+  expect(dropped.meta).toBeUndefined()
+  expect(JSON.stringify(dropped.content)).toMatch(/remember_experience.*replaceAll/)
+  expect(await state()).toEqual(before)
+  const corrected = 'Release coordinator\n' + duty + '\n' + body
+  expect(await update({ body: corrected })).toMatchObject({ isError: false, meta: { kind: 'role-team-change' } })
+  expect((await doc())?.text).toContain(corrected)
+  const after = await state()
+  expect((await update({ replaceAll: true, body: leakedCoachInstructions[0] })).isError).toBe(true)
+  expect(await state()).toEqual(after)
+  expect(await update({ replaceAll: true, body })).toMatchObject({ isError: false, meta: { kind: 'role-team-change' } })
+  expect((await doc())?.text).not.toContain(duty)
 })
 
 it('keeps the coaching display name and rejects a new system name before saving', async () => {
@@ -1681,6 +1714,101 @@ it('stores isolated team briefs atomically and enforces CAS, file boundaries and
   await service.deleteTeam({ runId })
   await expect(readdir(dirname(path))).rejects.toMatchObject({ code: 'ENOENT' })
   expect(await service.readDocument({ roleId })).not.toBeNull()
+})
+
+it('routes steer to the member’s next step and queue to its next turn while a tool is in flight', async () => {
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  const delivered: { text: string, turn: number }[] = []
+  let finished = false
+  ctx.tools.register({ name: 'slow_fixture', description: 'Hold a tool open', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [] },
+    execute: async (_, exec) => {
+      started.resolve()
+      await finish.promise
+      exec.signal.throwIfAborted()
+      finished = true
+      return 'done'
+    } })
+  const { run } = await newTeam('Seat steering')
+  const member = await service.addMember({ runId: run.runId, roleId })
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  await ctx.subagents.waitForTreeWork(root)
+  await root.whenIdle()
+  let turn = 0
+  ctx.on('session/event', (session, event) => {
+    if (session.id !== member.currentSessionId) return
+    if (event.type === 'turn/start') turn = event.data.turn
+    if (event.type === 'user/message' && event.data.source.kind === 'user') {
+      for (const part of event.data.content) if (part.type === 'text') delivered.push({ text: part.text, turn })
+    }
+  })
+  const send = (delivery: 'queue' | 'steer', text: string) => service.promptSeat({
+    seatId: member.seatId, generation: 1, requestId: crypto.randomUUID(), delivery, text,
+  })
+  model.nextTool = 'slow_fixture'
+  await send('queue', 'Start the slow operation.')
+  try {
+    await started.promise
+    await send('queue', 'Next assignment.')
+    await send('steer', 'Change the current assignment.')
+    expect(delivered.map(d => d.text)).toEqual(['Start the slow operation.'])
+  } finally {
+    finish.resolve()
+    await ctx.subagents.waitForTreeWork(root)
+  }
+  expect(finished).toBe(true)
+  const firstTurn = delivered[0].turn
+  expect(delivered).toEqual([
+    { text: 'Start the slow operation.', turn: firstTurn },
+    { text: 'Change the current assignment.', turn: firstTurn },
+    { text: 'Next assignment.', turn: firstTurn + 1 },
+  ])
+})
+
+it('delivers only the latest brief to a running member before its turn ends and later withdraws it', async () => {
+  const { run } = await newTeam('Steering')
+  const other = await newTeam('Other team')
+  const member = await service.addMember({ runId: run.runId, roleId })
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  await ctx.subagents.waitForTreeWork(root)
+  const notices: SessionEvent[] = []
+  ctx.on('session/event', (session, event) => {
+    if (session.id === member.currentSessionId && event.type === 'user/message' && event.data.source.kind === 'team-brief')
+      notices.push(event)
+  })
+  async function duringMemberStep(edit: () => Promise<void>) {
+    const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
+    model.pause = async req => {
+      if (req.sessionId === member.currentSessionId) {
+        started.resolve()
+        await resume.promise
+      }
+    }
+    await service.promptSeat({ seatId: member.seatId, generation: 1, delivery: 'queue', text: 'Continue.', requestId: crypto.randomUUID() })
+    try {
+      await started.promise
+      await edit()
+    } finally {
+      resume.resolve()
+      await ctx.subagents.waitForTreeWork(root)
+      model.pause = undefined
+    }
+  }
+  const save = async (text: string) => {
+    const current = await service.getTeamBrief({ runId: run.runId })
+    expect((await service.saveTeamBrief({ runId: run.runId, text, expectedHash: current?.hash ?? null })).ok).toBe(true)
+  }
+  await duringMemberStep(async () => {
+    await save('Publish now')
+    await save('Draft only')
+  })
+  expect(notices).toHaveLength(1)
+  expect(JSON.stringify(notices[0])).toContain('Draft only')
+  expect(JSON.stringify(notices[0])).not.toContain('Publish now')
+  await duringMemberStep(async () => { await save('') })
+  expect(notices).toHaveLength(2)
+  expect(notices[1]).toMatchObject({ data: { source: { kind: 'team-brief', briefHash: null, updatedBy: 'user' } } })
+  expect(model.requests.filter(r => r.sessionId === other.run.rootSessionId).some(r => JSON.stringify(r.messages).includes('Draft only'))).toBe(false)
 })
 
 it('places actual brief revisions in the benchmark prefix only', async () => {

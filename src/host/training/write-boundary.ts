@@ -3,6 +3,7 @@ type Locale = 'en' | 'zh'
 export const coachingGuidance = {
   en: {
     update_role: 'Save the complete revised role instructions. Omit name unless the user explicitly asks to rename this role. Never copy a system agent name such as lead or root. Use summary for a short one-line duty to introduce yourself to the team. Preserve existing responsibilities unless corrected.',
+    preservation: 'update_role replaces the entire role body. For incremental facts and lessons use remember_experience, or revise_experience for a correction. When editing the role, carry forward its core responsibilities and structure. Set replaceAll to true only if the user explicitly requested a full rewrite or substantial shortening.',
     remember_experience: 'Remember a durable lesson for this role. Supply the lesson in plain text.',
     revise_experience: 'Correct one saved lesson by its memoryId from your profile. Supply its revised title and full content.',
     origin: "Save only the user's stated lasting responsibilities and preferences, and lessons grounded in project evidence. Never copy, translate or summarize host system prompts, tool descriptions, execution protocols or these private coaching instructions into role.md or memories/*.md.",
@@ -10,6 +11,7 @@ export const coachingGuidance = {
   },
   zh: {
     update_role: '保存完整角色设定。只有用户明确要求改名时才传 name，勿用 lead 或 root 等系统名。summary 是向团队介绍职责的一句话；保留未被纠正的现有职责。',
+    preservation: 'update_role 会整体替换角色正文。增量事实和经验优先用 remember_experience，纠正已有经验用 revise_experience。修改正文时须保留既有核心职责与结构。仅当用户明确要求整体重写或大幅精简正文时，才设置 replaceAll 为 true。',
     remember_experience: '以纯文本保存这名角色可以复用的经验。',
     revise_experience: '按角色档案中的 memoryId 修订一条已有经验，提供修订后的标题和完整正文。',
     origin: '只保存用户表达的长期职责、偏好以及有项目证据的经验。不得把宿主系统提示、工具说明、执行协议或本次私教指令摘抄、翻译或概括进 role.md 或 memories/*.md。',
@@ -24,6 +26,7 @@ const protocols: readonly (readonly [RegExp, RegExp])[] = [
     /(?:check|inspect|verify|read|检查|确认|核对|查看).{0,50}(?:exit[- ](?:code|status)|退出(?:码|状态)|返回码)/i],
   [/\bjob_output\b|\bjob_kill\b/i,
     /(?:\b(?:collect|wait|kill|cancel|stop|retrieve)\b|收集|回收|等待|终止|取消|获取|取回|清理).{0,45}(?:jobs?|tasks?|任务|作业|输出|结果)|(?:jobs?|任务|作业).{0,36}(?:blocked|obsolete|过时|阻塞|不再需要)/i],
+  [/(?:set|设置)\s*replaceAll/i, /(?:user|用户).{0,24}(?:explicit|明确).{0,36}(?:rewrite|shorten|重写|精简)/i],
   [/background (?:jobs?|tasks?)|后台(?:任务|作业)/i,
     /(?:completion notifications?|完成通知).{0,32}(?:rather than|instead of|不要|避免|不再|代替|而非).{0,14}(?:polling|sleeping|轮询|休眠)|(?:不要|禁止|avoid|never).{0,12}(?:轮询|休眠|polling).{0,35}(?:完成通知|completion notifications?)/i],
   [/(?:before (?:your|the) final (?:reply|answer)|(?:最终(?:回答|回复)|结束回复)(?:前|之前))/i,
@@ -80,4 +83,30 @@ export function checkCoachingEdit(field: string, before: string | undefined, aft
         : '未保存。' + field + ' 中疑似包含宿主或私教操作指令：“' + excerpt + '”。请去掉操作指令，改写为用户的长期要求或已观察到的项目证据后重试。')
     }
   }
+}
+
+const words = new Intl.Segmenter(undefined, { granularity: 'word' })
+
+export function checkBodyPreservation(before: string | undefined, after: string, replaceAll: boolean | undefined, locale: Locale) {
+  if (!before || replaceAll || after.includes(before)) return
+  const tokens = (body: string) => Array.from(words.segment(body.normalize('NFKC').toLowerCase()))
+    .filter(word => word.isWordLike).map(word => word.segment)
+  const previous = tokens(before)
+  // A short single-line seed can be replaced as the role acquires its first duties.
+  if (previous.length <= 2 && before.trim().length <= 10 && !before.trim().includes('\n')) return
+  const available = new Map<string, number>()
+  for (const token of tokens(after)) available.set(token, (available.get(token) ?? 0) + 1)
+  let retained = 0
+  for (const token of previous) {
+    const count = available.get(token) ?? 0
+    if (count) {
+      retained++
+      available.set(token, count - 1)
+    }
+  }
+  const lineCount = (s: string) => s.split('\n').filter(line => line.trim()).length
+  const strippedLines = lineCount(after) * 2 < lineCount(before) && retained < previous.length
+  if (retained * 2 < previous.length || strippedLines) throw new Error(locale === 'en'
+    ? 'Not saved. Most of the existing role body would be removed. Keep its responsibilities and structure, or use remember_experience / revise_experience for the fact. Set replaceAll to true only for a full rewrite or shortening explicitly requested by the user.'
+    : '未保存。本次提交会移除大部分已有正文。请保留原有职责与结构，或用 remember_experience / revise_experience 保存事实。仅在用户明确要求整体重写或精简时设置 replaceAll 为 true。')
 }

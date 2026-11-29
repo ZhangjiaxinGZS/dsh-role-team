@@ -334,9 +334,9 @@ export class RoleStore {
     const { unchanged, ...result } = await this.saveDocumentWithOutcome(input)
     return result
   }
-  saveDocumentWithOutcome(input: EditRequest) {
+  saveDocumentWithOutcome(input: EditRequest, validateChange?: () => void) {
     const edit = editRequest.parse(input)
-    return this.locked(() => this.changeLocked(edit, edit.text, false))
+    return this.locked(() => this.changeLocked(edit, edit.text, false, validateChange))
   }
   async deleteDocument(input: DeleteRequest) {
     const ref = deleteRequest.parse(input)
@@ -375,6 +375,7 @@ export class RoleStore {
     ref: FileRef & { expectedHash: string | null },
     proposed: string | null,
     restore: boolean,
+    validateChange?: () => void,
   ): Promise<EditResult & { unchanged?: true }> {
     const create = ref.expectedHash === null
     const { roleId, memoryId } = ref
@@ -398,6 +399,7 @@ export class RoleStore {
     }
     const conflict = await check()
     if (conflict) return conflict
+    validateChange?.()
     if (proposed !== null) {
       try {
         if (memoryId === undefined) {
