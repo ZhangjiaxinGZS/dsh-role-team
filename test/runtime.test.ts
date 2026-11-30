@@ -1,5 +1,6 @@
 import { once } from 'node:events'
 import { spawn } from 'node:child_process'
+import SkillRegistry from '@deepseek-ai/dsh-skill'
 import Schedule from '@deepseek-ai/dsh-schedule'
 import * as ScheduleTools from '@deepseek-ai/dsh-tool-schedule'
 import NodePtcRuntime from '@deepseek-ai/dsh-ptc-runtime-node'
@@ -2333,4 +2334,111 @@ it('runs both read tools through PTC in the granting turn and keeps replaced gen
   expect(json(nested[1])).toMatchObject({ seatId: first.seatId, generation: 2 })
   expect(JSON.stringify(nested[1].content)).toContain('NEW-GENERATION')
   expect(JSON.stringify(nested[1].content)).not.toContain('OLD-GENERATION')
+})
+
+function registerSkillTool() {
+  return ctx.tools.register({ name: 'skill', description: 'Read a skill', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '' })
+}
+
+it('M3 serves adopted experience bodies through the native scoped registry alongside inherited skills', async () => {
+  await ctx.plugin(SkillRegistry)
+  registerSkillTool()
+  const note = async (id: string, forRole: string, body: string) => {
+    const ref = { roleId: forRole, memoryId: id }
+    const old = await service.readDocument(ref)
+    const result = await service.saveDocument({ ...ref, expectedHash: old?.hash ?? null,
+      text: serializeMarkdown({ id, title: 'PDF form', when: 'Editing a claim', load: 'on_demand',
+        scope: 'role_long_term', createdAt: '2026-06-01T00:00:00Z' }, body) })
+    expect(result.ok).toBe(true)
+  }
+  ctx.skills.register({ name: 'role-exp-claim', description: 'Workspace guide', source: 'project-dsh', content: 'workspace original' })
+  await note('claim', roleId, 'original rule')
+  const a = await newTeam('A')
+  const first = ctx.agents.get(a.run.rootSessionId as SessionId)!
+  const childRole = 'editor'
+  await service.saveDocument({ roleId: childRole, text: serializeMarkdown({ id: childRole, name: 'Editor' }, ''), expectedHash: null })
+  await note('editor_rule', childRole, 'private to editor')
+  const member = await service.addMember({ runId: a.run.runId, parentSeatId: a.run.leaderSeatId, roleId: childRole })
+  const second = ctx.agents.get(member.currentSessionId as SessionId)!
+  const opened = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
+  model.pause = async req => {
+    if (req.sessionId === first.id) { opened.resolve(); await resume.promise }
+  }
+  const running = prompt(first.id, 'start')
+  await opened.promise
+  try {
+    const catalog = await ctx.skills.list({ scope: first })
+    const card = catalog.find(s => s.provider === 'role-team-experience')!
+    expect(card).toMatchObject({ name: 'role-exp-claim-2', whenToUse: 'Editing a claim',
+      invocation: { modelInvocable: true, userInvocable: false } })
+    const get = () => ctx.skills.get(card.name, { scope: first })
+    expect((await get())?.content).toBe('original rule')
+    expect((await ctx.skills.get('role-exp-claim', { scope: first }))?.content).toBe('workspace original')
+    expect(JSON.stringify(request(first.id).messages)).toContain('role-exp-*')
+    expect(JSON.stringify(request(first.id).messages)).not.toContain('original rule')
+    const other = await ctx.skills.list({ scope: second })
+    const otherCard = other.find(s => s.provider === 'role-team-experience')!
+    expect((await ctx.skills.get(otherCard.name, { scope: second }))?.content).toBe('private to editor')
+    expect(await ctx.skills.get(card.name, { scope: second })).toBeUndefined()
+    expect(await ctx.skills.get(otherCard.name, { scope: first })).toBeUndefined()
+    expect(await ctx.skills.get(card.name)).toBeUndefined()
+    await note('claim', roleId, 'adopted next turn')
+    await note('another', roleId, 'new scoped skill')
+    expect((await get())?.content).toBe('original rule')
+    expect(await ctx.skills.get('role-exp-another', { scope: first })).toBeUndefined()
+  } finally {
+    resume.resolve()
+    await running
+  }
+  await prompt(first.id, 'next turn')
+  expect((await ctx.skills.get('role-exp-claim-2', { scope: first }))?.content).toBe('adopted next turn')
+  expect((await ctx.skills.get('role-exp-another', { scope: first }))?.content).toBe('new scoped skill')
+  await note('editor_rule', childRole, 'revision for reset')
+  const replacement = await service.resetSeat({ seatId: member.seatId, generation: 1, handoff: 'resume editing' })
+  const reset = ctx.agents.get(replacement.currentSessionId as SessionId)!
+  const card = (await ctx.skills.list({ scope: reset })).find(s => s.provider === 'role-team-experience')!
+  expect((await ctx.skills.get(card.name, { scope: reset }))?.content).toBe('revision for reset')
+  await service.promptSeat({ seatId: replacement.seatId, generation: replacement.currentGeneration,
+    delivery: 'queue', requestId: crypto.randomUUID(), text: 'resume' })
+  await reset.whenIdle()
+  expect(JSON.stringify(request(reset.id).messages)).toContain('resume editing')
+})
+
+it.each(['missing service', 'missing tool', 'hidden tool'])('M3 inlines complete on-demand text with %s', async (mode) => {
+  if (mode !== 'missing service') await ctx.plugin(SkillRegistry)
+  if (mode !== 'missing tool') registerSkillTool()
+  const body = 'x'.repeat(17000) + 'end-of-card'
+  await service.rememberExperience({ roleId, body, title: 'Long card', load: 'on_demand' })
+  const team = await newTeam('Fallback')
+  const agent = ctx.agents.get(team.run.rootSessionId as SessionId)!
+  if (mode === 'hidden tool') agent.ctx.tools.restrict({ deny: ['skill'] })
+  await prompt(agent.id, 'check')
+  expect(JSON.stringify(request(agent.id).messages)).toContain(body)
+  expect(JSON.stringify(request(agent.id).messages)).not.toContain('role-exp-*')
+  if (mode !== 'missing service') expect(await ctx.skills.list({ scope: agent })).toEqual([])
+})
+
+it('M3 coaches see every full card and metadata-only revisions return a routing diff', async () => {
+  const training = await service.createTraining({ roleId, mode: 'coach' })
+  const { sessionId } = training
+  const body = 'a'.repeat(17000) + 'first-end'
+  await tool(sessionId, 'remember_experience', { body, when: 'old trigger', load: 'on_demand' })
+  await tool(sessionId, 'remember_experience', { body: 'b'.repeat(17000) + 'second-end' })
+  const agent = ctx.agents.get(sessionId as SessionId)!
+  const text = (await agent.ctx.systemPrompt.assemble({ scope: agent })).sections.find(s => s.name === 'role-team-role')!.text
+  expect(text).toContain('(on_demand)')
+  expect(text).toContain('old trigger')
+  expect(text).toContain('first-end')
+  expect(text).toContain('second-end')
+  const cards = (await service.readSnapshot(roleId, 3)).memories
+  const { meta } = cards.find(m => m.body === body)!
+  const args = { memoryId: meta.id, title: meta.title, body, when: 'new trigger', load: 'always' }
+  expect(await tool(sessionId, 'revise_experience', args)).toMatchObject({
+    isError: false, meta: { changes: [{ routingHunks: [{ lines: ['-when: old trigger', '-load: on_demand', '+when: new trigger', '+load: always'] }] }] },
+  })
+  for (const [name, fields] of [['revise_experience', args], ['remember_experience', { body: 'another entry' }]] as const) {
+    expect((await tool(sessionId, name, { ...fields, when: 'For every bash result, check the exit code.' })).isError).toBe(true)
+  }
+  expect((await service.readSnapshot(roleId, 4)).memories.find(m => m.meta.id === meta.id)?.meta).toMatchObject({ load: 'always', when: 'new trigger' })
 })

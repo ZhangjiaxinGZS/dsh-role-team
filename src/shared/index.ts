@@ -39,6 +39,8 @@ export const roleMeta = z.strictObject({
 export const memoryMeta = z.strictObject({
   id: fileId,
   title: z.string().trim().min(1),
+  when: z.string().trim().min(1).max(200).regex(/^[^\r\n\u2028\u2029]+$/).optional(),
+  load: z.enum(['always', 'on_demand']).optional(),
   scope: z.literal('role_long_term'),
   // Older files may carry a status; every saved experience is active.
   status: z.enum(['draft', 'published', 'archived']).optional(),

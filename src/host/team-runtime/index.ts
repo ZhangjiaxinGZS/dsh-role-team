@@ -2,6 +2,7 @@ import type {} from '@deepseek-ai/dsh-compaction'
 import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { installMemoryLayering } from './memory-layering.js'
 import { roleNameKey, type IndexRecord, type Snapshot, type ModelChoice } from '../../shared/index.js'
 import type { Input } from '../../shared/runtime.js'
 import { RoleStore } from '../role-store/index.js'
@@ -594,7 +595,7 @@ export class TeamRuntime {
     await this.snapshot(seat.roleId, seat.adoptedMemoryRev)
     if (seat.reset) await this.snapshot(seat.roleId, seat.reset.revision)
     let frozen:
-      | { turn: number | undefined; role: Snapshot; memory: Snapshot; context: string; adopting: boolean }
+      | { turn: number | undefined; role: Snapshot; memory: Snapshot; adopting: boolean }
       | undefined
     const view = () => {
       const turn = agent.ctx.get('agents')?.turnBoundaryOf(agent.session).lastTurn
@@ -610,23 +611,14 @@ export class TeamRuntime {
       }
       const role = published ?? read(replacement ?? row.adoptedRoleRev),
         memory = published ?? read(replacement ?? row.adoptedMemoryRev)
-      const context = [
-        memory.memories
-          .map((m) => m.meta.title + '\n' + m.body)
-          .join('\n')
-          .slice(0, 16000),
-        history.handoffNote,
-      ]
-        .filter(Boolean)
-        .join('\n\n')
       return (frozen = {
         turn,
         role,
         memory,
-        context,
         adopting: replacement === undefined,
       })
     }
+    const memories = installMemoryLayering(agent, () => view().memory, run.locale ?? 'zh')
     agent.ctx.systemPrompt.suppressRuntimeContext()
     installRolePrompt(agent, () =>
       [
@@ -654,10 +646,11 @@ export class TeamRuntime {
       order: 0,
       required: true,
       interpolate: false,
-      text: () => view().context,
+      text: () => [memories.context(), history.handoffNote].filter(Boolean).join('\n\n'),
     })
     agent.ctx.on('agent/pre-step', async (payload, next) => {
       if (payload.agent !== agent) return next()
+      memories.refresh()
       const decision = await next()
       const selected = view()
       const rev = selected.role.publishedRevision

@@ -19,6 +19,8 @@ import type { NativeTeam } from '../team-runtime/native.js'
 
 type Training = IndexRecord<'training_sessions'>
 const text = z.string().trim().min(1).max(24000)
+const routingFields = { when: memoryMeta.shape.when, load: memoryMeta.shape.load }
+type Routing = Pick<Input<'rememberExperience'>, 'when' | 'load'>
 const inputs = [
   z.strictObject({
     name: z.string().trim().min(1).max(160).optional(),
@@ -26,8 +28,8 @@ const inputs = [
     body: text,
     replaceAll: z.boolean().optional(),
   }),
-  z.strictObject({ body: text }),
-  z.strictObject({ memoryId: fileId, title: z.string().trim().min(1).max(160), body: text }),
+  z.strictObject({ body: text, ...routingFields }),
+  z.strictObject({ memoryId: fileId, title: z.string().trim().min(1).max(160), body: text, ...routingFields }),
 ] as const
 function saved(result: EditResult) {
   if (!result.ok)
@@ -169,27 +171,33 @@ export class TrainingRuntime {
     if (!row) throw new Error('Training session not found')
     return row
   }
-  async rememberExperience(roleId: string, body: string, title?: string) {
-    return (await this.saveExperience(roleId, body, title)).id
+  async rememberExperience(roleId: string, body: string, title?: string, routing: Routing = {}) {
+    return (await this.saveExperience(roleId, body, title, 'zh', routing)).id
   }
-  private async saveExperience(roleId: string, body: string, title?: string, locale: 'en' | 'zh' = 'zh') {
+  private async saveExperience(roleId: string, body: string, title?: string, locale: 'en' | 'zh' = 'zh', routing: Routing = {}) {
     const content = text.parse(body)
     const ref = { roleId: fileId.parse(roleId), memoryId: 'note-' + digest(content).slice(0, 32) }
     const role = await this.roles.readDocument({ roleId })
     if (!role && !this.current(roleId).length) throw new Error('Role not found')
     const current = await this.roles.readDocument(ref)
     const entry = current && parseMarkdown(current.text, memoryMeta, ref.memoryId, 'memory.md')
+    const sameRouting = (meta: Routing) => (routing.when === undefined || meta.when === routing.when) &&
+      (routing.load === undefined || meta.load === routing.load)
+    if (entry && !sameRouting(entry.meta))
+      throw new Error('This experience already exists with different loading settings. Revise the existing entry.')
     if (entry && entry.body !== content)
       throw new Error('This experience was edited. Review the existing entry.')
     const meta = {
       id: ref.memoryId,
       title: title ?? Array.from(content.split('\n')[0]).slice(0, 80).join(''),
+      ...routing,
       scope: 'role_long_term',
       createdAt: new Date().toISOString(),
     }
     if (!entry) {
       checkCoachingEdit('memory body', undefined, content, locale)
       checkCoachingEdit('title', undefined, meta.title, locale)
+      checkCoachingEdit('when', undefined, meta.when, locale)
     }
     if (!role) {
       const created = await this.roles.saveDocument({
@@ -207,12 +215,12 @@ export class TrainingRuntime {
     })
     if (!result.ok && result.code === 'conflict' && result.current) {
       const concurrent = parseMarkdown(result.current.text, memoryMeta, ref.memoryId, 'memory.md')
-      if (concurrent.body === content) return { id: ref.memoryId, receipt: undefined }
+      if (concurrent.body === content && sameRouting(concurrent.meta)) return { id: ref.memoryId, receipt: undefined }
     }
     const revision = saved(result).status.publishedRevision!
     if (result.unchanged) return { id: ref.memoryId, receipt: undefined }
     const receipt: TrainingReceipt = { kind: 'role-team-change', revision,
-      ...experienceDiff(undefined, { title: meta.title, body: content }) }
+      ...experienceDiff(undefined, { ...meta, body: content }) }
     return { id: ref.memoryId, receipt }
   }
   async install(agent: Agent, row: Training, team: TeamRuntime) {
@@ -248,11 +256,10 @@ export class TrainingRuntime {
         snapshot?.role.meta.name ?? row.roleId,
         snapshot?.role.meta.summary,
         snapshot?.role.body,
-        ...(snapshot?.memories.map((m) => '[' + m.meta.id + '] ' + m.meta.title + '\n' + m.body) ?? []),
+        ...(snapshot?.memories.map((m) => '[' + m.meta.id + '] (' + (m.meta.load ?? 'auto') + ') ' + m.meta.title + (m.meta.when ? ' — ' + m.meta.when : '') + '\n' + m.body) ?? []),
       ]
         .filter(Boolean)
-        .join('\n')
-        .slice(0, 32000),
+        .join('\n'),
     )
     trainingTools.forEach((name, i) =>
       agent.ctx.tools.register({
@@ -314,7 +321,7 @@ export class TrainingRuntime {
             if (!result.unchanged && diff.changes.length) receipt = { kind: 'role-team-change', revision: status.publishedRevision!,
               summary: diff.summary, changes: diff.changes }
           } else if (name === 'revise_experience') {
-            const { memoryId, title, body } = inputs[2].parse(args)
+            const { memoryId, title, body, ...routing } = inputs[2].parse(args)
             const known = snapshot?.memories.find((m) => m.meta.id === memoryId)
             if (!known) throw new Error('Unknown published experience for this role')
             const file = await this.roles.readDocument({ ...ref, memoryId })
@@ -323,22 +330,25 @@ export class TrainingRuntime {
               !file ||
               !current ||
               current.body !== known.body ||
-              current.meta.title !== known.meta.title
+              current.meta.title !== known.meta.title ||
+              current.meta.when !== known.meta.when || current.meta.load !== known.meta.load
             ) {
               snapshot = await loadSnapshot()
               throw new Error('The experience changed. Check the updated role profile before editing.')
             }
+            const meta = { ...current.meta, title, ...routing }
+            checkCoachingEdit('when', current.meta.when, meta.when, locale)
             checkCoachingEdit('title', current.meta.title, title, locale)
             checkCoachingEdit('memory body', current.body, body, locale)
             const result = await this.roles.saveDocumentWithOutcome({
-              ...ref, memoryId, expectedHash: file.hash, text: serializeMarkdown({ ...current.meta, title }, body),
+              ...ref, memoryId, expectedHash: file.hash, text: serializeMarkdown(meta, body),
             })
             const { status } = saved(result)
             if (!result.unchanged) receipt = { kind: 'role-team-change',
-              revision: status.publishedRevision!, ...experienceDiff({ title: current.meta.title, body: current.body }, { title, body }) }
+              revision: status.publishedRevision!, ...experienceDiff({ ...current.meta, body: current.body }, { ...meta, body }) }
           } else {
-            const { body } = inputs[1].parse(args)
-            receipt = (await this.saveExperience(row.roleId, body, undefined, locale)).receipt
+            const { body, ...routing } = inputs[1].parse(args)
+            receipt = (await this.saveExperience(row.roleId, body, undefined, locale, routing)).receipt
           }
           snapshot = await loadSnapshot()
           return receipt ?? null

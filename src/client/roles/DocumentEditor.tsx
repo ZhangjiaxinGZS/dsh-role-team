@@ -37,7 +37,7 @@ export function leaveProfile(guard: ProfileGuard, request: Departure) {
 
 export const EditorBuffers = createContext<Map<string, Buffer> | null>(null)
 const roleForm = roleMeta.extend({ name: z.string(), summary: z.string().optional() })
-const memoryForm = memoryMeta.extend({ title: z.string() })
+const memoryForm = memoryMeta.extend({ title: z.string(), when: z.string().optional() })
 const iconPaths = {
     back: 'M13 4l-6 6 6 6M7 10h10',
     history: 'M2 3v5h5M2.5 8a7.5 7.5 0 1 1 .7 6M10 5.5V10l3 2',
@@ -266,6 +266,7 @@ export function Documents({
                 <article key={m.id} className="rt-experience-card">
                   <div>
                     {m.meta.title !== m.body && <strong>{m.meta.title}</strong>}
+                    <small>{t(loadLabel(m.meta.load))}{m.meta.when && ' · ' + t('memoryWhen') + ': ' + m.meta.when}</small>
                     <Markdown text={m.body} />
                   </div>
                   <MoreMenu
@@ -420,6 +421,27 @@ function RoleHistory({
     </section>
   )
 }
+type Routing = Pick<MemoryMeta, 'when' | 'load'>
+function loadLabel(load: Routing['load']) {
+  return load === 'always' ? 'memoryAlways' : load === 'on_demand' ? 'memoryOnDemand' : 'memoryAuto'
+}
+
+function MemoryRouting({ value, change }: { value: Routing; change: (patch: Routing) => void }) {
+  const { t } = useUi()
+  return <>
+    <label>{t('memoryLoad')}
+      <select value={value.load ?? ''} onChange={e => change({ load: (e.target.value || undefined) as Routing['load'] })}>
+        <option value="">{t('memoryAuto')}</option>
+        <option value="always">{t('memoryAlways')}</option>
+        <option value="on_demand">{t('memoryOnDemand')}</option>
+      </select>
+    </label>
+    <label>{t('memoryWhen')}
+      <input maxLength={200} value={value.when ?? ''} onChange={e => change({ when: e.target.value || undefined })} />
+    </label>
+  </>
+}
+
 function ExperienceForm({
   roleId,
   close,
@@ -432,7 +454,8 @@ function ExperienceForm({
   const { call, t } = useUi(),
     action = useAction()
   const [body, setBody] = useState(''),
-    [title, setTitle] = useState('')
+    [title, setTitle] = useState(''),
+    [routing, setRouting] = useState<Routing>({})
   return (
     <Modal title={t('newMemory')} locked={action.busy} close={close}>
       <form
@@ -442,6 +465,8 @@ function ExperienceForm({
             await call('rememberExperience', {
               roleId,
               body: body.trim(),
+              ...(routing.load && { load: routing.load }),
+              ...(routing.when?.trim() && { when: routing.when.trim() }),
               ...(title.trim() && { title: title.trim() }),
             })
             done()
@@ -460,6 +485,7 @@ function ExperienceForm({
             onChange={(e) => setBody(e.target.value)}
           />
         </label>
+        <MemoryRouting value={routing} change={patch => setRouting(old => ({ ...old, ...patch }))} />
         <details>
           <summary>{t('optionalTitle')}</summary>
           <label>
@@ -559,7 +585,7 @@ export function DocumentEditor({
       const data = file.memoryId
         ? parseMarkdown(value, memoryMeta, id, path)
         : parseMarkdown(value, roleMeta, id, path)
-      return ['name' in data.meta ? data.meta.name : data.meta.title, data.body].join('\n')
+      return ['name' in data.meta ? data.meta.name : [data.meta.title, t(loadLabel(data.meta.load)), data.meta.when].filter(Boolean).join(' · '), data.body].join('\n')
     } catch {
       return value
     }
@@ -652,6 +678,7 @@ export function DocumentEditor({
                 }
               />
             </label>
+            {'title' in doc.meta && <MemoryRouting value={doc.meta} change={patch => editFields({ ...doc.meta, ...patch }, doc.body)} />}
             {'name' in doc.meta && (
               <label>
                 {t('duty')}

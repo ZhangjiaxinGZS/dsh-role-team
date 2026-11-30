@@ -1,6 +1,6 @@
 import { structuredPatch } from 'diff'
 import { z } from 'zod'
-import type { Snapshot } from './index.js'
+import type { MemoryMeta, Snapshot } from './index.js'
 
 type Role = Snapshot['role']
 export const bilingual = z.strictObject({ en: z.string(), zh: z.string() })
@@ -11,6 +11,7 @@ export type FieldChange = z.infer<typeof fieldChange>
 const memoryChange = z.strictObject({
   field: z.enum(['newExperience', 'revisedExperience']),
   title: z.string(), body: z.string(), hunks: z.array(hunk).optional(), titleHunks: z.array(hunk).optional(),
+  routingHunks: z.array(hunk).optional(),
 })
 export const trainingReceipt = z.strictObject({
   kind: z.literal('role-team-change'), revision: z.number().int().positive(),
@@ -56,7 +57,7 @@ function linePatch(before: string, after: string) {
   }))
 }
 
-type Experience = { title: string; body: string }
+type Experience = Pick<MemoryMeta, 'title' | 'when' | 'load'> & { body: string }
 export function experienceDiff(before: Experience | undefined, after: Experience) {
   const hunksFor = (from: string, to: string) => {
     // Compare visible lines. Appending to a note without a final newline still leaves its last line intact.
@@ -65,6 +66,8 @@ export function experienceDiff(before: Experience | undefined, after: Experience
   }
   const hunks = hunksFor(before?.body ?? '', after.body)
   const titleHunks = before && before.title !== after.title ? hunksFor(before.title, after.title) : undefined
+  const routing = (entry?: Experience) => [entry?.when && 'when: ' + entry.when, 'load: ' + (entry?.load ?? 'auto')].filter(Boolean).join('\n')
+  const routingHunks = hunksFor(routing(before), routing(after))
   let added = 0, removed = 0
   for (const { lines } of hunks) for (const line of lines) {
     if (line.startsWith('+')) added++
@@ -75,8 +78,12 @@ export function experienceDiff(before: Experience | undefined, after: Experience
     ? { en: 'Revised experience title (body +0/-0 lines)', zh: '修订经验标题（正文 +0/-0 行）' }
     : { en: (before ? 'Revised experience' : 'Added experience') + count + ' lines)',
         zh: (before ? '修订经验' : '新增经验') + count + ' 行)' }
-  return { summary, changes: [{ field: before ? 'revisedExperience' : 'newExperience', ...after,
-    hunks, ...(titleHunks && { titleHunks }) }] } satisfies Pick<TrainingReceipt, 'summary' | 'changes'>
+  if (routingHunks.length) {
+    summary.en += ' · Loading settings changed'
+    summary.zh += ' · 加载设置已更新'
+  }
+  return { summary, changes: [{ field: before ? 'revisedExperience' : 'newExperience', title: after.title, body: after.body,
+    hunks, ...(titleHunks && { titleHunks }), ...(routingHunks.length ? { routingHunks } : {}) }] } satisfies Pick<TrainingReceipt, 'summary' | 'changes'>
 }
 
 export function roleDiff(before: Role | undefined, after: Role) {

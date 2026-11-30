@@ -546,7 +546,7 @@ it('saves an experience with no status to choose', async () => {
   const file = { roleId: 'editor', memoryId: 'review' }
   const call = vi.fn().mockResolvedValue({ ok: true, hash: 'a'.repeat(64) })
   harness(call).mount(<DocumentEditor file={file} initial={null} changed={() => {}} />)
-  expect(screen.queryByRole('combobox')).toBeNull()
+  expect(screen.getAllByRole('combobox')).toEqual([screen.getByLabelText(en.ui.memoryLoad)])
   fireEvent.change(screen.getByLabelText(en.ui.memoryTitle), { target: { value: 'Review habit' } })
   fireEvent.click(screen.getByText(en.ui.save))
   await screen.findByText(en.ui.saved)
@@ -949,6 +949,7 @@ it('reads with native Markdown, edits inline, and returns to reading after cance
   harness(call).mount(<RoleLibrary roles={[{ ...meta, revision: 3 }]} changed={changed} />)
   const btn = (name: string) => screen.getByRole('button', { name })
   await screen.findByText('- Note')
+  expect(screen.getByText(en.ui.memoryAuto)).toBeTruthy()
   const fields = screen.getAllByRole('term')
   expect(fields.map(field => field.textContent)).toEqual([en.ui.name, en.ui.duty, en.ui.body])
   const values = screen.getAllByRole('definition')
@@ -2918,4 +2919,37 @@ it('offers team review chips only in coaching inputs and replays them distinctly
   expect(view.container.querySelector('.rt-team-mention')?.textContent).toBe('Team · ' + title)
   view.rerender(<Chip node={match} raw={raw} sessionId="ordinary" />)
   expect(view.container.textContent).toBe(raw)
+})
+
+it('M4 displays, edits and clears loading settings on a legacy Markdown memory', async () => {
+  const meta = { id: 'lesson', title: 'Claim form', scope: 'role_long_term', createdAt: '2026-06-01T00:00:00Z' }
+  let file = { text: serializeMarkdown(meta, 'Sign here'), hash: 'a'.repeat(64) }
+  const call = vi.fn(async (method: string, input: { memoryId?: string; text?: string }) => {
+    if (method === 'listMemories') return [meta.id]
+    if (method === 'readDocument') return input.memoryId ? file : null
+    if (method === 'saveDocument') {
+      file = { text: input.text!, hash: 'b'.repeat(64) }
+      return { ok: true, hash: file.hash }
+    }
+    return []
+  })
+  harness(call).mount(<Documents roleId="editor" revision={1} changed={() => {}} />)
+  await screen.findByText(en.ui.memoryAuto)
+  const open = async () => {
+    fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · ' + meta.title }))
+    fireEvent.click(await screen.findByText(en.ui.edit, { selector: '[role="menuitem"]' }))
+  }
+  await open()
+  fireEvent.change(screen.getByLabelText(en.ui.memoryLoad), { target: { value: 'on_demand' } })
+  fireEvent.change(screen.getByLabelText(en.ui.memoryWhen), { target: { value: 'Filing a claim' } })
+  fireEvent.click(screen.getByText(en.ui.save))
+  await screen.findByText(en.ui.memoryOnDemand + ' · ' + en.ui.memoryWhen + ': Filing a claim')
+  expect(file.text).toContain('load: on_demand')
+  expect(file.text).toContain('when: Filing a claim')
+  await open()
+  fireEvent.change(screen.getByLabelText(en.ui.memoryLoad), { target: { value: '' } })
+  fireEvent.change(screen.getByLabelText(en.ui.memoryWhen), { target: { value: '' } })
+  fireEvent.click(screen.getByText(en.ui.save))
+  await screen.findByText(en.ui.memoryAuto)
+  expect(file.text).not.toMatch(/^(load|when):/m)
 })
