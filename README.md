@@ -22,22 +22,22 @@
 
 ### 安装与上手
 
-需要 DeepSeek Harness 0.2.2-rc.5（或兼容的 0.2.x）及 Node.js 24.9+。公开 npm 包发布后，在 DSH 的「插件」页安装框输入 `dsh-role-team` 并确认安装。以后点击工作台的「有新版本」，即可在插件详情页一键更新。Desktop 和 Web 使用各自的 profile。
+需要 DeepSeek Harness 0.2.2-rc.5（或兼容的 0.2.x）及 Node.js 24.9+。在 DSH 的「插件」页安装框输入 `dsh-role-team` 并确认安装即可（或运行 `dsh plugin --profile web add dsh-role-team`）。以后点击工作台右上角的「有新版本」，即可一键跳转插件详情页完成原生更新。Desktop 和 Web 使用各自的 profile。
 
-离线安装可从 [v0.3.3 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.3.3) 下载压缩包和校验文件，放在固定目录，在该目录执行下方命令。Desktop 与 Web 分别安装，选择你使用的端即可。
+离线安装可从 [v0.3.4 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.3.4) 下载压缩包和校验文件，放在固定目录，在该目录执行下方命令。Desktop 与 Web 分别安装，选择你使用的端即可。
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-dsh plugin --profile web add "$PWD/dsh-role-team-0.3.3.tgz"
+dsh plugin --profile web add "$PWD/dsh-role-team-0.3.4.tgz"
 # macOS Desktop
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.3.3.tgz"
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.3.4.tgz"
 ```
 
 1. 重启宿主，打开「角色团队 → 角色库与培养」，新建角色并填写职责。
 2. 在培养对话中让角色记住一条经验。在「角色设定」中查看保存的内容。
 3. 打开「团队工作台」，新建团队，选择队长、成员和工作目录。向队长发送任务，或用 `@` 指定成员。
 
-v0.3.3 通过 GitHub 分发。也可从源码运行 `npm ci` 和 `npm pack` 自行构建。
+也可从源码运行 `npm ci` 和 `npm pack` 自行构建。
 
 ## English
 
@@ -57,9 +57,9 @@ The team panel has three tabs for the shared brief, task board and schedules. Br
 
 ### Install and start
 
-Use DeepSeek Harness 0.2.2-rc.5 or a compatible 0.2.x host and Node.js 24.9+. Once the public npm package is available, enter `dsh-role-team` in the DSH Plugins install field and confirm. For registry installations, click **Update available** in the workbench and select **Update** on the plugin details page. Desktop and Web have separate profiles.
+Use DeepSeek Harness 0.2.2-rc.5 or a compatible 0.2.x host and Node.js 24.9+. Enter `dsh-role-team` in the DSH Plugins install field and confirm (or run `dsh plugin --profile web add dsh-role-team`). For registry installations, click **Update available** in the workbench to jump straight to the plugin details page and select **Update**. Desktop and Web have separate profiles.
 
-For offline installation, download the tarball and checksum from the [v0.3.3 release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.3.3). Keep both in a stable directory. Run the checksum and profile-specific install commands above from that directory, then restart the host. For a source build, run `npm ci` and `npm pack`.
+For offline installation, download the tarball and checksum from the [v0.3.4 release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.3.4). Keep both in a stable directory. Run the checksum and profile-specific install commands above from that directory, then restart the host. For a source build, run `npm ci` and `npm pack`.
 
 1. Open **Role teams → Roles & training** and create a role with a short description.
 2. Ask the role to remember a lesson. Open **Role settings** to review what it saved.
