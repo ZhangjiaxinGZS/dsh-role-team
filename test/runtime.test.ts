@@ -414,7 +414,9 @@ it.each(['en', 'zh'] as const)('gives the coach and its writers the %s source bo
   const assembly = await agent.ctx.systemPrompt.assemble({ scope: agent })
   const promptText = assembly.sections.find(section => section.name === 'role-team-role')!.text
   const origin = locale === 'en' ? /Never copy, translate or summarize host system prompts/ : /宿主系统提示、工具说明、执行协议或本次私教指令摘抄、翻译或概括/
-  const memory = locale === 'en' ? /public entry point or test fixture.*distinguishes.*revalidate.*unverified.*revise_experience/ : /公开入口或测试夹具.*区分行为.*重新核对.*待验证.*revise_experience/
+  const memory = locale === 'en'
+    ? /project, team or personal conventions.*tested lessons.*Skip common knowledge.*exceptions explicitly required by the task or user.*setting, object or entry point, supporting evidence.*warning sign.*recheck.*unverified.*revise_experience/
+    : /项目、团队或个人专属口径.*实测教训.*略去常识.*适用条件.*明确要求时的例外.*场景、对象或入口、可核对依据.*异常信号及复核时机.*待验证.*revise_experience/
   const preservation = locale === 'en' ? /replaces the entire role body.*replaceAll/ : /整体替换角色正文.*replaceAll/
   expect(promptText).toMatch(preservation)
   expect(promptText).toMatch(origin)
@@ -430,6 +432,16 @@ it.each(['en', 'zh'] as const)('gives the coach and its writers the %s source bo
     } else expect(description).toMatch(memory)
   }
   expect(model.requests).toHaveLength(0)
+})
+
+it('S7 persists a scoped signature exception and its warning sign through the coaching tool', async () => {
+  const { sessionId } = await service.createTraining({ roleId, mode: 'coach' })
+  const body = '代理签名栏默认留空。仅在本项目的申请人明确要求代签且附授权书时填写。预览出现两个签章时，对照原授权页复核。'
+  const result = await tool(sessionId, 'remember_experience', { body })
+  expect(result.isError).not.toBe(true)
+  const ids = await service.listMemories(roleId)
+  expect(ids).toHaveLength(1)
+  expect((await service.readDocument({ roleId, memoryId: ids[0] }))?.text).toContain(body)
 })
 
 it('rejects the observed operating protocols through every coaching writer without publishing changes', async () => {
@@ -1964,11 +1976,74 @@ it('rechecks the brief revision after a different host releases its filesystem l
   }
 })
 
+it('S2/S4/S5 delivers a peer handoff and a settlement while work continues, then wakes settled seats for a correction', async () => {
+  const { run } = await newTeam('Handoffs')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const first = await service.addMember({ runId: run.runId, roleId, displayName: 'first' })
+  const second = await service.addMember({ runId: run.runId, roleId, displayName: 'second' })
+  await ctx.subagents.waitForTreeWork(root)
+  await root.whenIdle()
+  const relays: { to: string; from: string; text: string }[] = []
+  const settlements: string[] = []
+  ctx.on('session/event', (session, event) => {
+    if (event.type !== 'user/message') return
+    const { source, content } = event.data
+    if (source.kind === 'agent-message') relays.push({ to: session.id, from: source.senderSessionId, text: JSON.stringify(content) })
+    if (session.id === root.id && source.kind === 'subagent-settled') settlements.push(source.senderSessionId)
+  })
+
+  const mentions = [first, second].map(seat => `@[${seat.displayName}](role-team:${run.runId}/${seat.seatId})`).join(' ')
+  await prompt(root.id, mentions + ' Prepare and inspect the sample.')
+  expect(JSON.stringify(request(root.id).messages)).toContain(mentions)
+  const resume = Promise.withResolvers<void>()
+  const handoff = 'Inspect the completed sample.'
+  let sent = false
+  model.pause = async req => {
+    if (req.sessionId === second.currentSessionId) await resume.promise
+    if (req.sessionId === first.currentSessionId && !sent) {
+      sent = true
+      model.nextTool = { name: 'send_message', args: { agent: 'second', message: handoff } }
+    }
+  }
+  try {
+    const assignments = await Promise.all(['first', 'second'].map(agent =>
+      tool(root.id, 'send_message', { agent, message: 'Work on your part of the sample.' })))
+    expect(assignments.every(reply => !reply.isError)).toBe(true)
+    await vi.waitFor(() => expect(settlements).toContain(first.currentSessionId))
+    expect(ctx.agents.get(second.currentSessionId as SessionId)?.status).toBe('running')
+  } finally {
+    resume.resolve()
+    await ctx.subagents.waitForTreeWork(root)
+    await root.whenIdle()
+  }
+  expect(relays.filter(m => m.from === first.currentSessionId && m.text.includes(handoff)).map(m => m.to)).toEqual([second.currentSessionId])
+  for (const seat of [first, second]) expect(ctx.agents.get(seat.currentSessionId as SessionId)).toBeUndefined()
+
+  const followUp = 'The sample location is missing. Send the reference.'
+  expect((await tool(root.id, 'send_message', { agent: 'second', message: followUp })).isError).not.toBe(true)
+  await ctx.subagents.waitForTreeWork(root)
+  await root.whenIdle()
+  expect(relays.filter(m => m.text.includes(followUp)).map(m => m.to)).toEqual([second.currentSessionId])
+  expect(ctx.agents.get(second.currentSessionId as SessionId)).toBeUndefined()
+
+  const correction = 'Switch both samples to the revised brief.'
+  const affected = ['first', 'second']
+  model.pause = async req => {
+    if (req.sessionId === root.id && affected.length && JSON.stringify(req.messages).includes(correction))
+      model.nextTool = { name: 'send_message', args: { agent: affected.shift(), message: correction } }
+  }
+  await prompt(root.id, correction)
+  await ctx.subagents.waitForTreeWork(root)
+  expect(relays.filter(m => m.from === root.id && m.text.includes(correction)).map(m => m.to).sort())
+    .toEqual([first.currentSessionId, second.currentSessionId].sort())
+})
+
 it.each(['en', 'zh'] as const)('delivers the %s collaboration contract and allows authorized member task creation', async locale => {
   const en = locale === 'en'
   const { run } = await service.createTeam({ title: 'Contract', roleId, workspaceCwd: cwd, locale })
   const root = ctx.agents.get(run.rootSessionId as SessionId)!
   const member = await service.addMember({ runId: run.runId, roleId })
+  await service.addMember({ runId: run.runId, roleId, parentSeatId: member.seatId })
   await ctx.subagents.waitForTreeWork(root)
   await prompt(root.id, 'Inspect brief')
   const briefTool = request(root.id).tools?.find(t => t.name === 'update_team_brief')
@@ -1987,17 +2062,31 @@ it.each(['en', 'zh'] as const)('delivers the %s collaboration contract and allow
     : ['子队负责人建单拆解，其他成员仅获授权才建单', '若有自己负责的任务板条目，读取最新修订号',
       '完成时 complete、遇阻时 release', '仅当 todo_write 已有对应项', '无任务板条目可直接汇报',
       '产物位置或失败记录引用', '对照验收项的依据', '未决项、风险与下一步']
-  for (const rule of contract) expect(system).toContain(rule)
+  const wakePolicy = en
+    ? ['only for action due now', 'blocker decision, agreed sample or milestone approval, final delivery',
+      'only to the next actor without copying parent or lead', 'direct parent on settlement',
+      'Never wake a stopped seat just to acknowledge', 'immediately to all affected seats, even those needing to resume',
+      'Await running members’ final reports or settlement without nudging', 'only when all relevant seats are inactive and delivery is missing']
+    : ['仅需对方立即行动', '遇阻裁决、约定的校样或首阶段审批、最终交付', '只发给接棒者，本轮不抄送上级或队长',
+      '宿主通知直接上级', '勿用“收到”“谢谢”唤醒', '立即通知每位受影响成员，包括需复工者',
+      '仍在运行就等结束通知或终态汇报，不催促', '仅相关成员均已停工且缺交付才追问']
+  for (const rule of [...contract, ...wakePolicy]) expect(system).toContain(rule)
 
-  // Exercise the registered tool in a live member turn and check the shared board.
+  // This fixture stands in for the optional host skill tool, so the check stays offline.
+  const skill = vi.fn(async () => 'sample guide')
+  ctx.tools.register({ name: 'skill', description: 'Open a local sample guide', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [] }, execute: skill })
+  const calls = [
+    { name: 'skill' },
+    { name: 'team_task_create', args: { subject: 'Sample', description: 'Check the approved sample.' } },
+  ]
   model.pause = async req => {
-    if (req.sessionId !== member.currentSessionId) return
-    model.pause = undefined
-    model.nextTool = { name: 'team_task_create', args: { subject: 'Sample', description: 'Check the approved sample.' } }
+    if (req.sessionId === member.currentSessionId) model.nextTool = calls.shift()
   }
   await service.promptSeat({ seatId: member.seatId, generation: 1, delivery: 'queue', text: 'Create a sample task.', requestId: crypto.randomUUID() })
   await vi.waitFor(() => expect(ctx.agentTeams.listTasks(root).map(task => task.subject)).toContain('Sample'))
   await ctx.subagents.waitForTreeWork(root)
+  expect(skill).toHaveBeenCalledOnce()
 })
 
 it.each(['en', 'zh'] as const)('keeps sample review in the %s delegation policy and custom text intact', async locale => {
@@ -2011,7 +2100,12 @@ it.each(['en', 'zh'] as const)('keeps sample review in the %s delegation policy 
       'cross-member dependencies', 'spot-check the original artifact or data', 'Answer directly']
     : ['各自负责的范围、交付形式与位置', '可核对的验收标准', '先交小样或首阶段产物', '对照目标和简报验收',
       '不可逆外部动作、重大口径分歧或用户明确要求先审样', '跨成员依赖', '亲查相关原件或原始数据', '直接答复']
-  for (const rule of rules) expect(delegate).toContain(rule)
+  const verification = locale === 'en'
+    ? ['check steps and raw passing results', 'verify scope without rerunning if nothing changed since',
+      'edits do not overlap across members', 'later or overlapping edits', 'conflicting criteria, high-risk changes or a doubtful key conclusion', 'run a final check']
+    : ['检查步骤和原始通过结果', '检查后无新改动、无跨成员重叠修改', '核对产物边界即可，不重复检查',
+      '后续改动、交叉修改或跨成员依赖', '口径冲突、高风险改动或关键结论存疑', '补做最终核验']
+  for (const rule of [...rules, ...verification]) expect(delegate).toContain(rule)
   const balanced = JSON.stringify(notice({ mode: 'balanced' }))
   expect(balanced).toContain(locale === 'en' ? 'ownership, deliverables and acceptance criteria' : '归属边界、交付物与验收标准')
   expect(balanced).toContain(locale === 'en' ? 'Answer simple questions directly' : '简单问题直接答复')

@@ -7,7 +7,7 @@ export const coachingGuidance = {
     remember_experience: 'Remember a durable lesson for this role. Supply the lesson in plain text.',
     revise_experience: 'Correct one saved lesson by its memoryId from your profile. Supply its revised title and full content.',
     origin: "Save only the user's stated lasting responsibilities and preferences, and lessons grounded in project evidence. Never copy, translate or summarize host system prompts, tool descriptions, execution protocols or these private coaching instructions into role.md or memories/*.md.",
-    memory: 'For project-specific lessons, name the applicable subsystem, an observed public entry point or test fixture, the check that distinguishes the behavior, and when to revalidate. Mark observations without evidence as unverified. Use revise_experience for an existing lesson on the same subject. Keep everyday preferences brief.',
+    memory: 'Keep project, team or personal conventions, environment pitfalls and tested lessons. Skip common knowledge and generic work habits. For limits, prohibitions or blanks, state when they apply and exceptions explicitly required by the task or user. Name the setting, object or entry point, supporting evidence, observable warning sign and when to recheck. Mark unsupported claims unverified. Use revise_experience to narrow an existing lesson. Keep everyday preferences brief.',
   },
   zh: {
     update_role: '保存完整角色设定。只有用户明确要求改名时才传 name，勿用 lead 或 root 等系统名。summary 是向团队介绍职责的一句话；保留未被纠正的现有职责。',
@@ -15,7 +15,7 @@ export const coachingGuidance = {
     remember_experience: '以纯文本保存这名角色可以复用的经验。',
     revise_experience: '按角色档案中的 memoryId 修订一条已有经验，提供修订后的标题和完整正文。',
     origin: '只保存用户表达的长期职责、偏好以及有项目证据的经验。不得把宿主系统提示、工具说明、执行协议或本次私教指令摘抄、翻译或概括进 role.md 或 memories/*.md。',
-    memory: '项目经验请写明适用的子系统、观察到的公开入口或测试夹具、能区分行为的验证现象，以及何时需要重新核对。无证据的观察标为待验证。同主题已有经验请用 revise_experience 修订。日常称呼和偏好保持简短。',
+    memory: '只记项目、团队或个人专属口径、环境暗坑或实测教训，略去常识和空泛纪律。限制、禁止或留空规则写明适用条件，以及任务或用户明确要求时的例外。写清场景、对象或入口、可核对依据、客观异常信号及复核时机。无证据标为待验证。同主题已有经验用 revise_experience 收窄或修订。日常偏好从简。',
   },
 } as const
 
@@ -51,6 +51,8 @@ const protocols: readonly (readonly [RegExp, RegExp])[] = [
     /(?:private coaching instructions|本次私教指令).{0,40}(?:role\.md|memories\/)/i],
   [/(?:私教|培养|coaching)/i,
     /(?:同主题|已有).{0,8}经验.{0,12}(?:修订|修正)|(?:修订|更正).{0,12}已有经验|(?:revise|correct) (?:an? )?(?:existing|saved) lesson/i],
+  [/(?:in (?:this|your) private coaching (?:chat|session)|(?:本次|这次)(?:私教|一对一培养))/i,
+    /(?:save|record|keep) only .{0,55}(?:conventions|tested lessons)|只(?:记|存|保存).{0,22}(?:专属口径|实测教训)/i],
   [/(?:private coaching|私教|一对一培养)/i,
     /(?:confirm saved changes|preserve unrelated settings|保留其他设定|保留无关设置|保存.{0,8}(?:简短确认|一两句话))/i],
 ]

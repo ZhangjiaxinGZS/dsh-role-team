@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkBodyPreservation, checkCoachingEdit } from '../src/host/training/write-boundary.js'
+import { checkBodyPreservation, checkCoachingEdit, coachingGuidance } from '../src/host/training/write-boundary.js'
 
 describe('new coaching text', () => {
   it.each([
@@ -34,6 +34,21 @@ describe('new coaching text', () => {
     'src/plugin/customParseFormat/index.js is the public plugin entry. Check a strict-format fixture again after upgrading Day.js.',
   ])('accepts a duty, preference or observation: %s', (part) => {
     expect(() => checkCoachingEdit('body', undefined, part, 'en')).not.toThrow()
+  })
+
+  it.each(['en', 'zh'] as const)('S7 rejects copied and paraphrased coaching directions in %s', locale => {
+    const paraphrase = locale === 'en'
+      ? 'In this private coaching session, record only team conventions when writing memory cards.'
+      : '本次私教写经验卡时，只保存专属口径，不记录泛泛而谈的做事原则。'
+    for (const text of [coachingGuidance[locale].memory, paraphrase])
+      expect(() => checkCoachingEdit('body', undefined, text, locale)).toThrow(/Not saved|未保存/)
+  })
+
+  it.each([
+    '采购 PDF 表单的代理签名栏默认留空。申请人明确要求代理签署并附授权书时例外。若预览出现两个签章，提交前对照授权页复核。',
+    'For our monthly close, exclude provisional credits unless the controller explicitly requests an accrual view. If net receipts exceed gross, reconcile the ledger with the bank statement before sign-off.',
+  ])('S7 accepts scoped nontechnical lessons with an exception and a warning sign', text => {
+    expect(() => checkCoachingEdit('body', undefined, text, 'en')).not.toThrow()
   })
 
   it('allows an unchanged list item but checks a second copy of it', () => {
