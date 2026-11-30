@@ -271,8 +271,8 @@ export default class RoleTeamService extends TypertRemoteService implements Role
     )
   }
 
-  @Remote checkUpdate({ force }: Input<'checkUpdate'>) {
-    return this.updates.check(force)
+  @Remote checkUpdate({ force, statusOnly }: Input<'checkUpdate'>) {
+    return this.updates.check(force, statusOnly)
   }
 
   @Remote async libraryInfo(_request: Input<'libraryInfo'>) {

@@ -5,6 +5,8 @@
   },
   "ui": {
     "updateAvailable": "Update available",
+    "updateOpenPlugin": "Open Plugins to update",
+    "updatePluginPage": "Open Plugins",
     "updateTitle": "Plugin update",
     "updateCurrent": "Installed",
     "updateLatest": "Latest",

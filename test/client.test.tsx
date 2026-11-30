@@ -24,6 +24,7 @@ import {
 import { WorkspaceSessions } from '../src/client/workbench/session-cache.js'
 import { registerPreviewWorkspace } from '../src/client/preview.js'
 import type { Context } from '@deepseek-ai/cordis'
+import { createPluginUpdate } from '../src/client/plugin-update.js'
 import { UpdateNotice } from '../src/client/UpdateNotice.js'
 import { App, LibrarySettings, PreviewToggle } from '../src/client/App.js'
 import { DocumentEditor, Documents, EditorBuffers } from '../src/client/roles/DocumentEditor.js'
@@ -2744,6 +2745,85 @@ it('retains an edited permission when the profile refreshes and reloads the conf
   fireEvent.click(screen.getByRole('button', { name: en.ui.useDisk }))
   await waitFor(() => expect(field.value).toBe('auto'))
   expect(call.mock.calls.some(([method]) => method === 'saveDocument')).toBe(false)
+})
+
+function updateHost(channel?: 'git' | 'registry') {
+  const openBundle = vi.fn(), selectPanel = vi.fn(), dispose = vi.fn()
+  const listBundles = vi.fn().mockResolvedValue({ ok: true, value: [
+    { name: 'other', update: 'registry' }, { name: 'dsh-role-team', update: channel, version: '0.3.3' },
+  ] })
+  const listVersions = vi.fn()
+  const services = new Map<string, unknown>([
+    ['remote.pluginManager', { listBundles, listVersions }], ['pluginNavigation', { openBundle }], ['layout', { selectPanel }],
+  ])
+  const $on = vi.fn((_event: string, _refresh: () => void) => dispose)
+  const ctx = { get: (name: string) => services.get(name), remote: { $on } } as unknown as Context
+  const call = vi.fn().mockResolvedValue({ enabled: true, currentVersion: '0.3.3', latestVersion: '0.4.0',
+    hasUpdate: true, releaseUrl: 'https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.0' })
+  const h = harness(call)
+  h.ui.pluginUpdate = createPluginUpdate(ctx)
+  return { mount: () => h.mount(<UpdateNotice />), services, call, listVersions, listBundles, selectPanel, openBundle, $on, dispose }
+}
+
+it('jumps to the native registry candidate and refreshes on plugin manager changes', async () => {
+  const h = updateHost('registry')
+  const candidate = { version: '0.3.4', bundle: true, prerelease: false }
+  h.listVersions.mockResolvedValueOnce({ ok: true, value: { status: 'listed', versions: [
+    { ...candidate, version: '0.4.0-rc.1', prerelease: true }, { ...candidate, version: '0.3.7', incompatible: {} },
+    { ...candidate, version: '0.3.6', deprecated: '' }, { ...candidate, version: '0.3.5', bundle: false }, candidate,
+  ] } }).mockResolvedValue({ ok: true, value: { status: 'listed', versions: [] } })
+  const view = h.mount()
+  const badge = await screen.findByRole('button', { name: 'Update available v0.3.4 · Open Plugins to update' })
+  expect(badge.title).toBe(badge.getAttribute('aria-label'))
+  fireEvent.click(badge)
+  expect(h.openBundle).toHaveBeenCalledWith('dsh-role-team')
+  expect(h.selectPanel).not.toHaveBeenCalled()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(h.listVersions).toHaveBeenCalledWith('dsh-role-team', {})
+  expect(h.$on).toHaveBeenCalledWith('plugin-manager/changed', expect.any(Function))
+  act(() => h.$on.mock.calls[0][1]())
+  await waitFor(() => expect(screen.queryByRole('button')).toBeNull())
+  expect(h.call).not.toHaveBeenCalledWith('checkUpdate', {})
+  view.unmount()
+  expect(h.dispose).toHaveBeenCalledOnce()
+})
+
+it('opens the plugins panel for a Git update when detail navigation is absent', async () => {
+  const h = updateHost('git')
+  h.services.delete('pluginNavigation')
+  h.mount()
+  fireEvent.click(await screen.findByRole('button', { name: /v0.4.0 · Open Plugins to update/ }))
+  expect(h.selectPanel).toHaveBeenCalledWith('plugins')
+  expect(h.listVersions).not.toHaveBeenCalled()
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it.each(['tarball', 'minimal host'])('keeps the manual release dialog for a %s', async installation => {
+  const h = updateHost()
+  if (installation === 'minimal host') h.services.clear()
+  h.mount()
+  fireEvent.click(await screen.findByRole('button', { name: 'Update available v0.4.0' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByRole('link', { name: en.ui.updateRelease })).toBeTruthy()
+  const jump = dialog.queryByRole('button', { name: en.ui.updatePluginPage })
+  if (installation === 'tarball') {
+    fireEvent.click(jump!)
+    expect(h.openBundle).toHaveBeenCalledWith('dsh-role-team')
+  } else {
+    expect(jump).toBeNull()
+    expect(h.$on).not.toHaveBeenCalled()
+  }
+  expect(h.listVersions).not.toHaveBeenCalled()
+})
+
+it('honors disabled checks before looking up registry versions or GitHub releases', async () => {
+  const h = updateHost('registry')
+  h.call.mockResolvedValue({ enabled: false })
+  const view = h.mount()
+  await act(async () => {})
+  expect(h.call).toHaveBeenCalledExactlyOnceWith('checkUpdate', { statusOnly: true })
+  expect(h.listBundles).not.toHaveBeenCalled()
+  expect(view.container.childElementCount).toBe(0)
 })
 
 it('shows a newer release in the app header and remembers dismissal for that version only', async () => {

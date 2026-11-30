@@ -30,7 +30,7 @@ const updateInfo = z.strictObject({
 })
 export type UpdateInfo = z.infer<typeof updateInfo>
 export const runtimeMethods = {
-  checkUpdate: [z.strictObject({ force: z.boolean().optional() }), updateInfo],
+  checkUpdate: [z.strictObject({ force: z.boolean().optional(), statusOnly: z.boolean().optional() }), updateInfo],
   createRole: [z.strictObject({
     name: title,
     summary: z.string().trim().max(160).optional(),

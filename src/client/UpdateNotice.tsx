@@ -1,13 +1,35 @@
-import { useState } from 'react'
+import gt from 'semver/functions/gt.js'
+import { useEffect, useState } from 'react'
 import { CopyButton, Modal, useLoad, useUi } from './ui.js'
 
 export function UpdateNotice() {
-  const { call, t } = useUi()
-  const { data, error } = useLoad('release-update', () => call('checkUpdate', {}), 6 * 60 * 60 * 1000)
+  const { call, pluginUpdate, t } = useUi()
+  const { data, error, refresh } = useLoad('release-update', async () => {
+    if (pluginUpdate?.canOpenPluginPage) {
+      const status = await call('checkUpdate', { statusOnly: true })
+      if (!status.enabled) return
+      const native = await pluginUpdate.checkNativeUpdate().catch(() => undefined)
+      if (native?.channel === 'registry') {
+        if (!native.version) return
+        return { native: true, latestVersion: native.version }
+      }
+      if (native?.channel === 'git') {
+        const release = await call('checkUpdate', {})
+        if (release.enabled && release.latestVersion && (native.installed
+          ? gt(release.latestVersion, native.installed) : release.hasUpdate)) {
+          return { native: true, latestVersion: release.latestVersion }
+        }
+        return
+      }
+    }
+    const release = await call('checkUpdate', {})
+    if (release.enabled && release.hasUpdate) return { native: false, latestVersion: release.latestVersion, release }
+  }, 6 * 60 * 60 * 1000)
+  useEffect(() => pluginUpdate?.subscribe(refresh), [pluginUpdate, refresh])
   const [open, setOpen] = useState(false)
   const [dismissed, setDismissed] = useState('')
   const version = data?.latestVersion
-  if (error || !data?.enabled || !data.hasUpdate || !version || dismissed === version) return null
+  if (error || !version || dismissed === version) return null
   const key = 'dsh-role-team:ignored-release:' + version
   try { if (localStorage.getItem(key)) return null } catch { /* Storage can be disabled. */ }
   const ignore = () => {
@@ -15,18 +37,23 @@ export function UpdateNotice() {
     setDismissed(version)
     setOpen(false)
   }
+  const jumpLabel = data.native ? t('updateAvailable') + ' v' + version + ' · ' + t('updateOpenPlugin') : undefined
   const file = `"$PWD/dsh-role-team-${version}.tgz"`
   return <>
-    <button type="button" className="rt-update-badge" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+    <button type="button" className="rt-update-badge" title={jumpLabel} aria-label={jumpLabel}
+      aria-haspopup={data.native ? undefined : 'dialog'} onClick={() => {
+        if (!data.native) setOpen(true)
+        else if (!pluginUpdate?.openPluginPage()) refresh()
+      }}>
       {t('updateAvailable')} v{version}
     </button>
-    {open && <Modal title={t('updateTitle')} close={() => setOpen(false)}>
+    {open && data.release && <Modal title={t('updateTitle')} close={() => setOpen(false)}>
       <div className="rt-update-details">
         <dl>
-          <div><dt>{t('updateCurrent')}</dt><dd>v{data.currentVersion}</dd></div>
+          <div><dt>{t('updateCurrent')}</dt><dd>v{data.release.currentVersion}</dd></div>
           <div><dt>{t('updateLatest')}</dt><dd>v{version}</dd></div>
         </dl>
-        <a href={data.releaseUrl} target="_blank" rel="noreferrer">{t('updateRelease')}</a>
+        <a href={data.release.releaseUrl} target="_blank" rel="noreferrer">{t('updateRelease')}</a>
         <p>{t('updateInstructions')}</p>
         {([
           ['Web', 'dsh plugin --profile web'],
@@ -38,6 +65,9 @@ export function UpdateNotice() {
             <code>{command}</code>
           </section>
         })}
+        {pluginUpdate?.canOpenPluginPage && <button type="button" onClick={() => {
+          if (pluginUpdate.openPluginPage()) setOpen(false)
+        }}>{t('updatePluginPage')}</button>}
         <button type="button" onClick={ignore}>{t('updateIgnore')}</button>
       </div>
     </Modal>}

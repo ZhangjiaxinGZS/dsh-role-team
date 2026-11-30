@@ -5,6 +5,8 @@
   },
   "ui": {
     "updateAvailable": "有新版本",
+    "updateOpenPlugin": "前往插件页更新",
+    "updatePluginPage": "前往插件页",
     "updateTitle": "插件更新",
     "updateCurrent": "当前版本",
     "updateLatest": "最新版本",

@@ -27,6 +27,7 @@ import en from '../../locales/en-US.json' with { type: 'json' }
 import zh from '../../locales/zh-CN.json' with { type: 'json' }
 import css from './ui.css'
 import { TYPERT_REMOTE } from '../shared/remote.js'
+import { createPluginUpdate } from './plugin-update.js'
 import { Client, unwrap, type Labels, type Ui } from './ui.js'
 import { observeCompletions } from './workbench/activity.js'
 import { registerReviewMentions } from './roles/ReviewMentions.js'
@@ -80,6 +81,7 @@ function mount(ctx: Context) {
       'remote.agentPresets',
     ) as import('@deepseek-ai/dsh-typert-protocol').TypertRemoteNamespaceMap['agentPresets']
   const shared: Ui = {
+    pluginUpdate: createPluginUpdate(ctx),
     get language(): 'zh' | 'en' { return ctx.locale.getLocale().active === 'zh' ? 'zh' : 'en' },
     t,
     get sessionStatus() { return ctx.get('uiSession')?.sessionStatus },

@@ -141,6 +141,9 @@
     "typescript": "5.9.3",
     "vitest": "4.0.18"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",

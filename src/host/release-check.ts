@@ -16,7 +16,8 @@ export class ReleaseCheck {
     return { enabled, currentVersion: pkg.version, latestVersion: null, hasUpdate: false, releaseUrl: releases }
   }
 
-  async check(force = false): Promise<UpdateInfo> {
+  async check(force = false, statusOnly = false): Promise<UpdateInfo> {
+    if (statusOnly) return this.empty(this.enabled())
     if (!this.enabled()) return this.empty(false)
     if (!this.pending && !force && this.cache && Date.now() < this.cache.until) return this.cache.result
     this.pending ??= this.latest().then(result => {

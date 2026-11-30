@@ -42,6 +42,7 @@ export default defineConfig([
     ],
     noExternal: [
       'diff',
+      /^semver\//,
       /^yaml/,
       '@deepseek-ai/dsh-agent-preset-registry/display',
       /^@deepseek-ai\/dsh-typert-protocol/,

@@ -61,6 +61,7 @@ it('loads the manifest-selected Host and renderer artifacts and disposes their r
     const peer = new Peer(ctx, { principal: { kind: 'owner' } })
     const call = (method: string, args: Record<string, unknown>) =>
       ctx.typertGateway.invoke({ namespace: 'roleTeam', method, args, peer })
+    expect(await call('checkUpdate', { request: { statusOnly: true } })).toMatchObject({ enabled: true, hasUpdate: false })
     expect(updateFetch).not.toHaveBeenCalled()
     expect(await call('checkUpdate', { request: {} })).toMatchObject({ enabled: true, hasUpdate: false })
     expect(updateFetch).toHaveBeenCalledTimes(1)
