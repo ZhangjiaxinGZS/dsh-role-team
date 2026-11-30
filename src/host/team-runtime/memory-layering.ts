@@ -82,7 +82,10 @@ export function installMemoryLayering(agent: Agent, memory: () => Snapshot, loca
         async get(candidate, options: SkillViewOptions) {
           if (options.scope !== agent) return
           const entry = plan().onDemand.find(m => m.meta.id === candidate.locator)
-          if (entry) return { ...candidate, content: entry.body }
+          if (!entry) return
+          const { title } = entry.meta
+          const content = title && !entry.body.startsWith(title) ? title + '\n' + entry.body : entry.body
+          return { ...candidate, content }
         },
       }
     })
@@ -97,7 +100,7 @@ export function installMemoryLayering(agent: Agent, memory: () => Snapshot, loca
       const hint = !onDemand.length ? '' : locale === 'en'
         ? `Use skill to read the full text of the ${onDemand.length} role-exp-* experiences when their descriptions match.`
         : `另有 ${onDemand.length} 条 role-exp-* 角色经验，命中适用场景时先用 skill 查阅全文。`
-      return [inline.map(inlineText).join('\n'), hint].filter(Boolean).join('\n')
+      return [inline.map(inlineText).join('\n').slice(0, 16000), hint].filter(Boolean).join('\n')
     },
   }
 }

@@ -321,7 +321,7 @@ export class TrainingRuntime {
             if (!result.unchanged && diff.changes.length) receipt = { kind: 'role-team-change', revision: status.publishedRevision!,
               summary: diff.summary, changes: diff.changes }
           } else if (name === 'revise_experience') {
-            const { memoryId, title, body, ...routing } = inputs[2].parse(args)
+            const { memoryId, title, body, when, load } = inputs[2].parse(args)
             const known = snapshot?.memories.find((m) => m.meta.id === memoryId)
             if (!known) throw new Error('Unknown published experience for this role')
             const file = await this.roles.readDocument({ ...ref, memoryId })
@@ -336,7 +336,11 @@ export class TrainingRuntime {
               snapshot = await loadSnapshot()
               throw new Error('The experience changed. Check the updated role profile before editing.')
             }
-            const meta = { ...current.meta, title, ...routing }
+            const meta = {
+              ...current.meta, title,
+              ...(when !== undefined && { when }),
+              ...(load !== undefined && { load }),
+            }
             checkCoachingEdit('when', current.meta.when, meta.when, locale)
             checkCoachingEdit('title', current.meta.title, title, locale)
             checkCoachingEdit('memory body', current.body, body, locale)

@@ -2373,39 +2373,43 @@ it('M3 serves adopted experience bodies through the native scoped registry along
     expect(card).toMatchObject({ name: 'role-exp-claim-2', whenToUse: 'Editing a claim',
       invocation: { modelInvocable: true, userInvocable: false } })
     const get = () => ctx.skills.get(card.name, { scope: first })
-    expect((await get())?.content).toBe('original rule')
+    expect((await get())?.content).toBe('PDF form\noriginal rule')
     expect((await ctx.skills.get('role-exp-claim', { scope: first }))?.content).toBe('workspace original')
     expect(JSON.stringify(request(first.id).messages)).toContain('role-exp-*')
     expect(JSON.stringify(request(first.id).messages)).not.toContain('original rule')
     const other = await ctx.skills.list({ scope: second })
     const otherCard = other.find(s => s.provider === 'role-team-experience')!
-    expect((await ctx.skills.get(otherCard.name, { scope: second }))?.content).toBe('private to editor')
+    expect((await ctx.skills.get(otherCard.name, { scope: second }))?.content).toBe('PDF form\nprivate to editor')
     expect(await ctx.skills.get(card.name, { scope: second })).toBeUndefined()
     expect(await ctx.skills.get(otherCard.name, { scope: first })).toBeUndefined()
     expect(await ctx.skills.get(card.name)).toBeUndefined()
     await note('claim', roleId, 'adopted next turn')
-    await note('another', roleId, 'new scoped skill')
-    expect((await get())?.content).toBe('original rule')
+    await note('another', roleId, 'PDF form\nnew scoped skill')
+    expect((await get())?.content).toBe('PDF form\noriginal rule')
     expect(await ctx.skills.get('role-exp-another', { scope: first })).toBeUndefined()
   } finally {
     resume.resolve()
     await running
   }
   await prompt(first.id, 'next turn')
-  expect((await ctx.skills.get('role-exp-claim-2', { scope: first }))?.content).toBe('adopted next turn')
-  expect((await ctx.skills.get('role-exp-another', { scope: first }))?.content).toBe('new scoped skill')
+  expect((await ctx.skills.get('role-exp-claim-2', { scope: first }))?.content).toBe('PDF form\nadopted next turn')
+  expect((await ctx.skills.get('role-exp-another', { scope: first }))?.content).toBe('PDF form\nnew scoped skill')
+  await service.rememberExperience({ roleId: childRole, title: 'Always', body: 'x'.repeat(17000), load: 'always' })
   await note('editor_rule', childRole, 'revision for reset')
   const replacement = await service.resetSeat({ seatId: member.seatId, generation: 1, handoff: 'resume editing' })
   const reset = ctx.agents.get(replacement.currentSessionId as SessionId)!
   const card = (await ctx.skills.list({ scope: reset })).find(s => s.provider === 'role-team-experience')!
-  expect((await ctx.skills.get(card.name, { scope: reset }))?.content).toBe('revision for reset')
+  expect((await ctx.skills.get(card.name, { scope: reset }))?.content).toBe('PDF form\nrevision for reset')
   await service.promptSeat({ seatId: replacement.seatId, generation: replacement.currentGeneration,
     delivery: 'queue', requestId: crypto.randomUUID(), text: 'resume' })
   await reset.whenIdle()
-  expect(JSON.stringify(request(reset.id).messages)).toContain('resume editing')
+  const resetPrompt = JSON.stringify(request(reset.id).messages)
+  expect(resetPrompt.match(/x{100,}/)?.[0]).toHaveLength(16000 - 'Always\n'.length)
+  expect(resetPrompt).toContain('另有 1 条 role-exp-* 角色经验，命中适用场景时先用 skill 查阅全文。')
+  expect(resetPrompt).toContain('resume editing')
 })
 
-it.each(['missing service', 'missing tool', 'hidden tool'])('M3 inlines complete on-demand text with %s', async (mode) => {
+it.each(['missing service', 'missing tool', 'hidden tool'])('M3 falls back to bounded inline text with %s', async (mode) => {
   if (mode !== 'missing service') await ctx.plugin(SkillRegistry)
   if (mode !== 'missing tool') registerSkillTool()
   const body = 'x'.repeat(17000) + 'end-of-card'
@@ -2414,8 +2418,10 @@ it.each(['missing service', 'missing tool', 'hidden tool'])('M3 inlines complete
   const agent = ctx.agents.get(team.run.rootSessionId as SessionId)!
   if (mode === 'hidden tool') agent.ctx.tools.restrict({ deny: ['skill'] })
   await prompt(agent.id, 'check')
-  expect(JSON.stringify(request(agent.id).messages)).toContain(body)
-  expect(JSON.stringify(request(agent.id).messages)).not.toContain('role-exp-*')
+  const messages = JSON.stringify(request(agent.id).messages)
+  expect(messages.match(/x{100,}/)?.[0]).toHaveLength(16000 - 'Long card\n'.length)
+  expect(messages).not.toContain('end-of-card')
+  expect(messages).not.toContain('role-exp-*')
   if (mode !== 'missing service') expect(await ctx.skills.list({ scope: agent })).toEqual([])
 })
 
@@ -2441,4 +2447,19 @@ it('M3 coaches see every full card and metadata-only revisions return a routing 
     expect((await tool(sessionId, name, { ...fields, when: 'For every bash result, check the exit code.' })).isError).toBe(true)
   }
   expect((await service.readSnapshot(roleId, 4)).memories.find(m => m.meta.id === meta.id)?.meta).toMatchObject({ load: 'always', when: 'new trigger' })
+})
+
+it('preserves saved memory routing when an in-process revision explicitly passes undefined', async () => {
+  const memoryId = await service.rememberExperience({ roleId, title: 'Claims', body: 'First rule',
+    when: 'Filing claims', load: 'on_demand' })
+  const { sessionId: current } = await service.createTraining({ roleId, mode: 'coach' })
+  const agent = ctx.agents.get(current as SessionId)!
+  const revise = agent.ctx.tools.get('revise_experience', agent)!
+  // JSON tool calls omit undefined keys. A same-process caller can supply them.
+  agent.ctx.tools.register({ ...revise, name: 'fixture_revise', parameters: { type: 'object', properties: {} },
+    execute: (_, exec) => revise.execute({ memoryId, title: 'Claims', body: 'Updated rule', when: undefined, load: undefined }, exec) })
+  expect(await tool(current, 'fixture_revise', {})).toMatchObject({ isError: false })
+  expect((await service.readSnapshot(roleId, 3)).memories).toEqual([
+    expect.objectContaining({ body: 'Updated rule', meta: expect.objectContaining({ when: 'Filing claims', load: 'on_demand' }) }),
+  ])
 })
