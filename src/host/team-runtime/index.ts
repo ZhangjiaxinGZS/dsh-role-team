@@ -12,7 +12,7 @@ import { replaceSeat } from '../seat-reset/index.js'
 import { NativeTeam } from './native.js'
 
 import { policyNotice } from './policy.js'
-import { TeamBriefs, briefNotice } from './briefs.js'
+import { TeamBriefs, briefContents, briefNotice } from './briefs.js'
 import { TeamSchedules } from './schedules.js'
 
 export type Seat = IndexRecord<'team_seats'>
@@ -553,7 +553,7 @@ export class TeamRuntime {
         this.getTeam(seat.runId).run.permissionPreset,
       )
     isolate(agent, this.roles.root, active, run.locale, seat.parentSeatId ? 'member' : 'leader')
-    this.briefs.install(agent, seat.runId, !seat.parentSeatId, agent.ctx)
+    this.briefs.install(agent, seat.runId, !seat.parentSeatId, agent.ctx, run.locale ?? 'zh')
     if (!seat.parentSeatId) agent.ctx.inject(['schedule'], scope => this.schedules.install(agent, seat.runId, scope))
     agent.ctx.on('tools/pre-execute', async (exec, next) => {
       if (exec.agent !== agent) return next()
@@ -635,17 +635,17 @@ export class TeamRuntime {
         view().role.role.meta.summary,
         view().role.role.body,
         run.locale === 'en'
-          ? 'Team mentions identify collaborators. Match role-team:RUN/SEAT to the current roster below, using the seat ID even if a name has changed. A plain @name must match uniquely. Ask if ambiguous, missing, or from another team. /all or @Everyone addresses every active member. For requested collaboration, do your own part and use send_message with each other recipient’s exact address and a concrete assignment or report. Members can report to lead. A mention alone sends no message. When the user changes an assignment, send the new constraint to each affected member immediately, including a settled member who must resume. A board assignment alone does not deliver a message.'
-          : '团队协作：标签 role-team:团队ID/席位ID 按下方本队花名册定位，改名仍按席位匹配。手写 @角色名 仅在唯一匹配时指派；重名、离队或非本队标签请先澄清。/all 或 @全体成员 指当前全队。需要协作时，自己承担本职部分，用 send_message 向其余被点名成员的准确 address 派发具体任务或汇报；成员向队长汇报用 lead。标签本身不会发送消息。用户中途更改任务时，立即向受影响的成员发送新约束，包括需要继续工作的已收尾成员。仅更新任务板不会投递消息。',
+          ? 'Match role-team:RUN/SEAT by seat ID in this roster, even after renames. Plain @names must be unique. Clarify missing, ambiguous or foreign mentions. /all or @Everyone means all active members. Do your part and use send_message for concrete assignments or reports to each exact address (lead for the leader). Mentions and board assignments alone send nothing. Relay changed user constraints immediately to every affected member, including settled members who must resume.'
+          : '按本队花名册将 role-team:团队ID/席位ID 匹配到席位，改名仍有效。手写 @角色名 须唯一匹配，重名、缺席或跨队先澄清。/all 或 @全体成员 指所有活跃成员。自己承担本职，用 send_message 向其余指定成员的准确 address 派单或汇报，向队长用 lead。标签和板上派单均不投递消息。用户改令时立即通知每位受影响的成员，包括需复工的已收尾成员。',
         run.locale === 'en'
-          ? 'Members report scheduling requests to lead. Only the leader manages team schedules. Before creating one, present the time, time zone, frequency and exact instructions and wait for explicit user confirmation. A scheduled delivery is a request to execute the confirmed work and delegate as needed. It is not authorization to schedule it again.'
-          : '成员遇到定时或延时需求，只向队长汇报。队长须先向用户列明时间、时区、频率和具体执行内容，获得明确确认后才可创建团队定时任务。收到定时投递时执行已确认的工作，按需派给成员，不能据此再次创建定时任务。',
+          ? 'Send scheduling requests to lead. Only the leader manages schedules. Before creating one, confirm time, zone, frequency and exact instructions explicitly with the user. On delivery execute the confirmed work and delegate as needed without rescheduling it.'
+          : '定时或延时需求交队长。仅队长管理定时任务，创建前须就时间、时区、频率和具体指令获用户明确确认。定时投递后执行已确认的任务，按需委派，不得据此再次排程。',
         run.locale === 'en'
-          ? 'Before ending assigned work, update both the shared board and your personal todo_write list. Read the latest revision and use team_task_update complete for finished work or release when blocked. Mark the corresponding todos completed or pending and keep unrelated todos. Report the result or blocker and next step to the leader. Stopped work must never remain in_progress. As leader, read the latest member reports and completion notices first, then reconcile stale board entries or reassign the next step before waiting.'
-          : '成员完成任务或因卡点暂停时，结束回合前同步更新共享任务板和个人 todo_write。读取最新修订号，用 team_task_update 的 complete 完成任务，遇阻停工用 release 释放任务。个人清单对应项标为 completed 或 pending，保留其余条目。向队长汇报结果或卡点及下一步，已停工的条目不能留在 in_progress。队长先核对最新成员汇报与结束通知，再核实滞后的任务板记录，按需重新分派，避免空等。',
+          ? 'Leaders and subteam leads create board tasks. Others need authorization. If you own an item, read its latest revision before stopping and use team_task_update complete when done or release when blocked. Never leave stopped work in_progress. Update only existing matching todo_write entries to completed or pending, keeping the rest. Without a board item, report directly. Give lead the artifact location or failure reference, evidence against acceptance criteria (data, check result or exact error), open issues, risks and next step. Leaders check the latest member reports and completion notices first, then reconcile stale entries or reassign before waiting.'
+          : '队长或子队负责人建单拆解，其他成员仅获授权才建单。停工前若有自己负责的任务板条目，读取最新修订号，用 team_task_update 在完成时 complete、遇阻时 release，不能留在 in_progress。仅当 todo_write 已有对应项才标为 completed 或 pending，保留其余项。无任务板条目可直接汇报。向队长汇报时附上产物位置或失败记录引用、对照验收项的依据（数据、核对结果或原样错误）、未决项、风险与下一步。队长先核对最新成员汇报与结束通知，再核实滞后板项或重新分派，避免空等。',
         run.locale === 'en'
-          ? "Team brief: this team shares a concise brief. Any member may call read_team_brief; only the leader (and user) may call update_team_brief (max 1500 chars: current goal, locked decisions/guardrails, current stage and artifact paths—never paste long reports). Updates sync incrementally. The user's latest direct instruction always overrides the brief."
-          : '团队简报：本队共享一份简短主线简报。成员可用 read_team_brief 查看；仅队长（和用户）可用 update_team_brief 更新（限 1500 字，只写主线目标、已拍板决定与红线、当前阶段与产物路径，不粘贴长报告）。简报变更时系统会自动增量同步。用户最新直接指令始终高于简报。',
+          ? `All members can read_team_brief. Only the leader and user may update_team_brief. ${briefContents.en} Changes sync incrementally. The user’s latest direct instruction takes precedence.`
+          : `团队简报：成员可用 read_team_brief 查看，仅队长和用户可用 update_team_brief 更新。${briefContents.zh} 变更增量同步，以用户最新直接指令为准。`,
         JSON.stringify({ ...this.mentionRoster(run.runId, seat.seatId), selfSeatId: seat.seatId }),
       ].join('\n'),
     )

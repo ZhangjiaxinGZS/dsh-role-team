@@ -44,6 +44,7 @@ import * as Spawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import Teams from '@deepseek-ai/dsh-agent-team'
 import * as BoardTools from '@deepseek-ai/dsh-tool-agent-team'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { policyNotice } from '../src/host/team-runtime/policy.js'
 import type RoleTeam from '../src/host/index.js'
 import { runtimeMethods } from '../src/shared/runtime.js'
 import { serializeMarkdown } from '../src/host/role-store/markdown.js'
@@ -88,7 +89,7 @@ class Adapter extends LlmAdapter {
     }
   }
   program?: string
-  nextTool?: string
+  nextTool?: { name: string; args?: Record<string, unknown> }
   reply = 'ok'
   requests: GenerateOptions[] = []
   pause?: (request: GenerateOptions) => Promise<void>
@@ -97,9 +98,10 @@ class Adapter extends LlmAdapter {
     await this.pause?.(request)
     if (this.program !== undefined || this.nextTool) {
       const id = crypto.randomUUID() as ToolCallId
-      const name = this.nextTool ?? 'run_code'
+      const call = this.nextTool
+      const name = call?.name ?? 'run_code'
       this.nextTool = undefined
-      const args = JSON.stringify(this.program === undefined ? {} : { code: this.program, description: 'Test coaching bindings' })
+      const args = JSON.stringify(this.program === undefined ? call?.args ?? {} : { code: this.program, description: 'Test coaching bindings' })
       this.program = undefined
       yield { type: 'block-start', index: 0, blockType: 'tool-call' }
       yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args }
@@ -1745,7 +1747,7 @@ it('routes steer to the member’s next step and queue to its next turn while a 
   const send = (delivery: 'queue' | 'steer', text: string) => service.promptSeat({
     seatId: member.seatId, generation: 1, requestId: crypto.randomUUID(), delivery, text,
   })
-  model.nextTool = 'slow_fixture'
+  model.nextTool = { name: 'slow_fixture' }
   await send('queue', 'Start the slow operation.')
   try {
     await started.promise
@@ -1962,6 +1964,64 @@ it('rechecks the brief revision after a different host releases its filesystem l
   }
 })
 
+it.each(['en', 'zh'] as const)('delivers the %s collaboration contract and allows authorized member task creation', async locale => {
+  const en = locale === 'en'
+  const { run } = await service.createTeam({ title: 'Contract', roleId, workspaceCwd: cwd, locale })
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const member = await service.addMember({ runId: run.runId, roleId })
+  await ctx.subagents.waitForTreeWork(root)
+  await prompt(root.id, 'Inspect brief')
+  const briefTool = request(root.id).tools?.find(t => t.name === 'update_team_brief')
+  const anchors = en
+    ? ['goal and agreed limits or criteria', 'each member’s scope', 'current stage and confirmed outputs', 'open checks or risks', 'raw logs']
+    : ['主线目标与已定红线或口径', '各成员负责范围', '当前阶段与已确认产物', '待核查项或风险', '原始日志']
+  const system = JSON.stringify(request(member.currentSessionId).messages.filter(m => m.role === 'system'))
+  for (const anchor of anchors) {
+    expect(system).toContain(anchor)
+    expect(briefTool?.description).toContain(anchor)
+  }
+  const contract = en
+    ? ['subteam leads create board tasks. Others need authorization', 'If you own an item, read its latest revision',
+      'complete when done or release when blocked', 'only existing matching todo_write entries', 'Without a board item, report directly',
+      'artifact location or failure reference', 'evidence against acceptance criteria', 'open issues, risks and next step']
+    : ['子队负责人建单拆解，其他成员仅获授权才建单', '若有自己负责的任务板条目，读取最新修订号',
+      '完成时 complete、遇阻时 release', '仅当 todo_write 已有对应项', '无任务板条目可直接汇报',
+      '产物位置或失败记录引用', '对照验收项的依据', '未决项、风险与下一步']
+  for (const rule of contract) expect(system).toContain(rule)
+
+  // Exercise the registered tool in a live member turn and check the shared board.
+  model.pause = async req => {
+    if (req.sessionId !== member.currentSessionId) return
+    model.pause = undefined
+    model.nextTool = { name: 'team_task_create', args: { subject: 'Sample', description: 'Check the approved sample.' } }
+  }
+  await service.promptSeat({ seatId: member.seatId, generation: 1, delivery: 'queue', text: 'Create a sample task.', requestId: crypto.randomUUID() })
+  await vi.waitFor(() => expect(ctx.agentTeams.listTasks(root).map(task => task.subject)).toContain('Sample'))
+  await ctx.subagents.waitForTreeWork(root)
+})
+
+it.each(['en', 'zh'] as const)('keeps sample review in the %s delegation policy and custom text intact', async locale => {
+  const { run } = await newTeam('Policies')
+  const notice = (leaderPolicy: NonNullable<typeof run.leaderPolicy>) =>
+    policyNotice({ ...run, locale, leaderPolicy }, null)!.content
+  const delegate = JSON.stringify(notice({ mode: 'delegate' }))
+  const rules = locale === 'en'
+    ? ['distinct scope, deliverable format and location', 'verifiable acceptance criteria', 'review a sample or first milestone',
+      'against the goal and brief', 'irreversible external actions, material disagreements on criteria or an explicitly requested preview',
+      'cross-member dependencies', 'spot-check the original artifact or data', 'Answer directly']
+    : ['各自负责的范围、交付形式与位置', '可核对的验收标准', '先交小样或首阶段产物', '对照目标和简报验收',
+      '不可逆外部动作、重大口径分歧或用户明确要求先审样', '跨成员依赖', '亲查相关原件或原始数据', '直接答复']
+  for (const rule of rules) expect(delegate).toContain(rule)
+  const balanced = JSON.stringify(notice({ mode: 'balanced' }))
+  expect(balanced).toContain(locale === 'en' ? 'ownership, deliverables and acceptance criteria' : '归属边界、交付物与验收标准')
+  expect(balanced).toContain(locale === 'en' ? 'Answer simple questions directly' : '简单问题直接答复')
+  expect(balanced).not.toContain(rules[2])
+  const priority = locale === 'en' ? 'The user’s latest direct instruction always takes precedence.' : '用户最新直接指令始终优先。'
+  expect(notice({ mode: 'custom', customText: 'Custom rule' })).toEqual([
+    { type: 'text', text: '<team-leader-policy mode="custom">\nCustom rule\n' + priority + '\n</team-leader-policy>' },
+  ])
+})
+
 it('delivers changed leader policies as committed suffixes only to team seats with collaborators', async () => {
   const { run } = await newTeam('Policy sync')
   const { runId, rootSessionId: id } = run
@@ -2064,7 +2124,7 @@ it('grants team review only from an admitted human mention; restores grants only
   expect(await read()).toMatchObject({ isError: true })
   ctx.tools.register({ name: 'review_fixture', description: 'Offline fixture', parameters: { type: 'object', properties: {} },
     output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: raw }] }, execute: async () => raw })
-  model.nextTool = 'review_fixture'
+  model.nextTool = { name: 'review_fixture' }
   model.reply = raw
   await humanMessage(sessionId, 'Echo the fixture')
   model.reply = 'ok'

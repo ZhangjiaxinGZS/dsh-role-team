@@ -20,8 +20,8 @@ export function policyNotice(run: IndexRecord<'team_runs'>, seenHash: string | n
   const locale = run.locale ?? 'zh'
   const rules = mode === 'delegate' ? delegationTemplate[locale]
     : mode === 'custom' ? customText?.trim()
-    : locale === 'en' ? 'Collaborate freely. Delegate only when the user explicitly @mentions a member or you judge that collaboration is needed.'
-    : '按自由协作模式工作，仅在用户明确 @ 点名成员或你判断有必要时派发任务。'
+    : locale === 'en' ? 'Collaborate freely. Delegate only when the user explicitly @mentions a member or you judge that collaboration is needed. For multistep collaboration, specify ownership, deliverables and acceptance criteria. Answer simple questions directly.'
+    : '按自由协作模式工作，仅在用户明确 @ 点名成员或你判断有必要时派发任务。多步协作时明确归属边界、交付物与验收标准，简单问题直接答复。'
   if (!rules) return null
   const priority = locale === 'en' ? 'The user’s latest direct instruction always takes precedence.' : '用户最新直接指令始终优先。'
   const text = rules + '\n' + priority

@@ -26,6 +26,11 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
+export const briefContents = {
+  zh: '1500 字内写明主线目标与已定红线或口径、各成员负责范围、当前阶段与已确认产物（路径、链接或样板结论），以及待核查项或风险。勿贴长报告或原始日志。',
+  en: 'In 1500 characters or fewer, record the goal and agreed limits or criteria, each member’s scope, current stage and confirmed outputs (paths, links or sample findings), and open checks or risks. Omit long reports and raw logs.',
+}
+
 export function briefNotice(brief: TeamBrief | null, english: boolean) {
   const updatedAt = brief?.updatedAt ?? new Date().toISOString()
   const updatedBy = brief?.updatedBy ?? 'user'
@@ -138,7 +143,7 @@ export class TeamBriefs {
     return { ok: true, brief }
   }
 
-  install(agent: Agent, runId: string, isLeader: boolean, scope: Context) {
+  install(agent: Agent, runId: string, isLeader: boolean, scope: Context, locale: 'zh' | 'en') {
     const output = { schema: { type: 'string' as const }, render: (_: unknown, value: string) => [{ type: 'text' as const, text: value }] }
     scope.tools.register({
       name: 'read_team_brief', description: 'Read the current shared team brief and revision hash.',
@@ -152,9 +157,9 @@ export class TeamBriefs {
     })
     if (!isLeader) return
     scope.tools.register({
-      name: 'update_team_brief', description: 'Update this team’s shared brief.',
+      name: 'update_team_brief', description: locale === 'en' ? 'Update this team’s shared brief. ' + briefContents.en : '更新团队共享简报。' + briefContents.zh,
       parameters: { type: 'object', properties: {
-        text: { type: 'string', description: 'Concise Markdown team brief (max 1500 chars). Keep current goal, locked decisions/guardrails, and artifact file paths; never paste long reports.' },
+        text: { type: 'string', description: locale === 'en' ? 'Concise Markdown brief.' : '简短 Markdown 简报。' },
         expectedHash: { type: 'string', description: 'Optional SHA-256 hash from the last read_team_brief call for conflict detection. Omit to update the latest revision.' },
       }, required: ['text'], additionalProperties: false }, output,
       execute: async (args, exec) => {
