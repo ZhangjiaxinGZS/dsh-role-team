@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { memoriesNeedingMigration } from '../shared/memory-layering.js'
 import type { Snapshot } from '../shared/index.js'
 import { Notice, useUi, type Ui } from './ui.js'
@@ -59,7 +58,7 @@ async function bounded<T>(signal: AbortSignal, operation: (signal: AbortSignal) 
 }
 
 export function MigrationGate({ initial, enter }: { initial: MigrationRole[]; enter: () => void }) {
-  const { call, sendTrainingMessage, sessionList, t } = useUi()
+  const { call, sendTrainingMessage, waitTrainingSession, t } = useUi()
   const [rows, setRows] = useState(() => initial.map(role => row(role)))
   const [phase, setPhase] = useState<Phase>('ready')
   const [error, setError] = useState('')
@@ -81,47 +80,59 @@ export function MigrationGate({ initial, enter }: { initial: MigrationRole[]; en
       work.set(r.id, r)
       setRows([...work.values()])
     }
-    const rpc = <T,>(operation: (s: AbortSignal) => Promise<T>) => bounded(signal, operation, t('migrationTimeout'))
-    const statusList = () => rpc(() => call('listRoles'))
+    const rpc = <T,>(operation: (s: AbortSignal) => Promise<T>, scope = signal) => bounded(scope, operation, t('migrationTimeout'))
+    const statusList = (scope = signal) => rpc(() => call('listRoles'), scope)
     setPhase('running')
     setError('')
     async function migrate(initialRow: Row) {
       let current = initialRow
-      let sessionId: string | undefined, lastRevision: number | null | undefined
-      let quietSince = Date.now(), reminded = false, observedRunning = false
+      let lastRevision: number | null | undefined
+      async function sync(scope: AbortSignal) {
+        const status = (await statusList(scope)).find(s => s.roleId === current.id)
+        if (status?.error) throw new Error(status.error.message)
+        if (status && lastRevision === status.publishedRevision) return
+        const updated = status ? await rpc(() => inspect(call, status), scope) : { ...current, missing: [] }
+        scope.throwIfAborted()
+        lastRevision = status?.publishedRevision
+        current = row(updated, current)
+        publish({ ...current, state: current.missing.length ? 'running' : 'done' })
+      }
+
       publish({ ...current, state: 'running', error: undefined })
       try {
-        while (!signal.aborted) {
-          const status = (await statusList()).find(s => s.roleId === current.id)
-          if (status?.error) throw new Error(status.error.message)
-          if (!status || lastRevision === undefined || lastRevision !== status.publishedRevision) {
-            const updated = status ? await rpc(() => inspect(call, status)) : { ...current, missing: [] }
-            const remaining = new Set(updated.missing.map(m => m.id))
-            if (updated.missing.some(m => !current.ids.has(m.id)) ||
-                current.missing.some(m => !remaining.has(m.id))) quietSince = Date.now()
-            current = row(updated, current)
-            lastRevision = status?.publishedRevision
-            publish({ ...current, state: current.missing.length ? 'running' : 'done' })
+        await sync(signal)
+        if (!current.missing.length) return
+        const { sessionId } = await rpc(() => call('openTraining', { roleId: current.id }))
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await rpc(s => sendTrainingMessage(sessionId, promptFor(current.missing, t('migrationInstruction')), s))
+          const turn = new AbortController()
+          const scope = AbortSignal.any([signal, turn.signal])
+          async function observeCards() {
+            do {
+              await pause(pollMs, scope)
+              await sync(scope)
+            } while (current.missing.length)
+            return 'complete' as const
           }
-          if (!current.missing.length) return
-          if (!sessionId) {
-            sessionId = (await rpc(() => call('openTraining', { roleId: current.id }))).sessionId
-            await rpc(s => sendTrainingMessage(sessionId!, promptFor(current.missing, t('migrationInstruction')), s))
-            quietSince = Date.now()
-          } else {
-            const running = sessionList.getSnapshot().byId[sessionId as SessionId]?.running
-            if (running) observedRunning = true
-            const quiet = Date.now() - quietSince
-            if ((running === false && (observedRunning || quiet >= 6000)) || quiet >= 120_000) {
-              if (reminded) throw new Error(t('migrationUnfinished'))
-              await rpc(s => sendTrainingMessage(sessionId!, promptFor(current.missing, t('migrationInstruction')), s))
-              reminded = true
-              observedRunning = false
-              quietSince = Date.now()
+          async function waitForCoach() {
+            for (;;) {
+              const state = await rpc(s => waitTrainingSession(sessionId, s), scope)
+              if (state !== 'running') return state
             }
           }
-          await pause(pollMs, signal)
+
+          const observers = [observeCards(), waitForCoach()] as const
+          const state = await Promise.race(observers).finally(async () => {
+            turn.abort()
+            await Promise.allSettled(observers)
+          })
+          if (state === 'complete') return
+          // Catch a write made between the last progress sample and the host settling.
+          await sync(signal)
+          if (!current.missing.length) return
+          if (state === 'input-required') throw new Error(t('migrationNeedsInput'))
         }
+        throw new Error(t('migrationUnfinished'))
       } catch (e) {
         if (!signal.aborted) publish({ ...current, state: 'failed', error: e instanceof Error ? e.message : String(e) })
       }

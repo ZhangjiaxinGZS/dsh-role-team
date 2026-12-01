@@ -333,6 +333,7 @@
     "migrationRoleDone": "Complete",
     "migrationNeedsRetry": "Retry needed",
     "migrationRemaining": "Remaining",
+    "migrationNeedsInput": "The coach is waiting for approval or input. Resolve it and retry.",
     "migrationUnfinished": "The coach left some experiences incomplete.",
     "migrationTimeout": "The request timed out. Check the coaching provider and retry.",
     "migrationRetry": "Retry unfinished roles",

@@ -333,6 +333,7 @@
     "migrationRoleDone": "已完成",
     "migrationNeedsRetry": "需重试",
     "migrationRemaining": "剩余",
+    "migrationNeedsInput": "私教正在等待审批或确认，请先处理后再重试。",
     "migrationUnfinished": "私教仍有未整理的经验。",
     "migrationTimeout": "请求超时，请检查私教模型连接后重试。",
     "migrationRetry": "重试未完成角色",

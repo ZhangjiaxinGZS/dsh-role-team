@@ -208,6 +208,7 @@ function harness(call: ReturnType<typeof vi.fn>) {
   }
   const ui: Ui = {
     sendTrainingMessage: vi.fn(async () => {}),
+    waitTrainingSession: vi.fn(() => new Promise<never>(() => {})),
     sessionList: sessionCatalog('ready'),
     t: (key) => en.ui[key],
     call: call as Ui['call'],
@@ -3064,9 +3065,9 @@ it('reminds once with only unresolved cards, reports a stalled role, and retries
   vi.useFakeTimers()
   const fixture = migrationLibrary({ A: [{ id: 'one', title: 'First' }, { id: 'two', title: 'Second' }] })
   const h = harness(fixture.call)
-  const list = sessionCatalog('ready')
-  list.hydrate('A-coach' as SessionReference['sessionId'])
-  h.ui.sessionList = list
+  const first = Promise.withResolvers<'idle'>()
+  const wait = vi.mocked(h.ui.waitTrainingSession)
+  wait.mockImplementationOnce(() => first.promise).mockResolvedValueOnce('idle')
   const send = vi.mocked(h.ui.sendTrainingMessage)
   const view = h.mount(<App />)
   const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
@@ -3075,10 +3076,9 @@ it('reminds once with only unresolved cards, reports a stalled role, and retries
     fireEvent.click(screen.getByText(en.ui.migrationStart))
     await act(async () => {})
     fixture.complete('A', 'one')
-    await tick(7200)
+    await act(async () => { first.resolve('idle') })
     expect(send).toHaveBeenCalledTimes(2)
     expect(send.mock.calls[1][1].split('\n').slice(1)).toEqual(['two · "Second"'])
-    await tick(6000)
     expect(screen.getByText(en.ui.migrationUnfinished)).toBeTruthy()
     expect(screen.getByText('A').closest('li')?.textContent).toContain(en.ui.migrationRemaining + ' 1')
     await tick(120_000)
@@ -3092,7 +3092,7 @@ it('reminds once with only unresolved cards, reports a stalled role, and retries
   } finally { view.unmount(); vi.useRealTimers() }
 })
 
-it('releases a timed-out worker, keeps the remaining roles moving, and cancels polling on exit', async () => {
+it.each(['wait', 'send'])('releases a hung %s worker, keeps other roles moving, and cancels pending calls on exit', async operation => {
   vi.useFakeTimers()
   const fixture = migrationLibrary({
     A: [{ id: 'one', title: 'A' }], B: [{ id: 'two', title: 'B' }], C: [{ id: 'three', title: 'C' }],
@@ -3100,9 +3100,9 @@ it('releases a timed-out worker, keeps the remaining roles moving, and cancels p
   const h = harness(fixture.call)
   const send = vi.mocked(h.ui.sendTrainingMessage)
   send.mockImplementation(async (id) => {
-    if (id === 'A-coach') return new Promise<void>(() => {})
+    if (operation === 'send' && id === 'A-coach') return new Promise<void>(() => {})
     if (id === 'B-coach') throw new Error('Provider unavailable')
-    fixture.complete('C')
+    if (id === 'C-coach') fixture.complete('C')
   })
   const view = h.mount(<App />)
   try {
@@ -3119,7 +3119,10 @@ it('releases a timed-out worker, keeps the remaining roles moving, and cancels p
     expect(send.mock.calls.map(([id]) => id)).toEqual(['A-coach', 'B-coach', 'C-coach', 'A-coach', 'B-coach'])
     const calls = fixture.call.mock.calls.length
     view.unmount()
-    expect(send.mock.calls[3][2]?.aborted).toBe(true)
+    const signal = operation === 'wait' ? vi.mocked(h.ui.waitTrainingSession).mock.calls.at(-1)![1] : send.mock.calls[3][2]
+    expect(signal?.aborted).toBe(true)
+    await act(async () => {})
+    expect(vi.getTimerCount()).toBe(0)
     await act(async () => { await vi.advanceTimersByTimeAsync(130_000) })
     expect(fixture.call.mock.calls.length).toBe(calls)
   } finally { view.unmount(); vi.useRealTimers() }
@@ -3140,4 +3143,71 @@ it('keeps badges in a separate row and shows a title already present in the body
   expect(second.querySelector('strong')?.textContent).toBe('second')
   expect(second.querySelector('strong')?.nextElementSibling?.className).toBe('rt-memory-meta')
   expect(first.querySelector('.rt-memory-meta small')?.textContent).toBe(en.ui.memoryAlways)
+})
+
+it('keeps one request for twelve unchanged cards throughout three minutes of native running heartbeats', async () => {
+  vi.useFakeTimers()
+  const fixture = migrationLibrary({ A: Array.from({ length: 12 }, (_, n) => ({ id: 'card-' + n, title: 'Card ' + n })) })
+  const h = harness(fixture.call)
+  const wait = vi.mocked(h.ui.waitTrainingSession)
+  let heartbeat = Promise.withResolvers<'running'>()
+  wait.mockImplementation(() => heartbeat.promise)
+  const view = h.mount(<App />)
+  try {
+    await act(async () => {})
+    fireEvent.click(screen.getByText(en.ui.migrationStart))
+    await act(async () => {})
+    for (let n = 1; n <= 6; n++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000)
+        heartbeat.resolve('running')
+        heartbeat = Promise.withResolvers<'running'>()
+      })
+      expect(wait).toHaveBeenCalledTimes(n + 1)
+      expect(h.ui.sendTrainingMessage).toHaveBeenCalledTimes(1)
+      expect(screen.getByText('A').closest('li')?.dataset.state).toBe('running')
+    }
+    fixture.complete('A')
+    await act(async () => { await vi.advanceTimersByTimeAsync(1200) })
+    expect(screen.getByText(en.ui.migrationEnter)).toBeTruthy()
+    expect(wait.mock.calls.at(-1)![1]?.aborted).toBe(true)
+    expect(h.ui.sendTrainingMessage).toHaveBeenCalledOnce()
+  } finally { view.unmount(); vi.useRealTimers() }
+})
+
+it('surfaces pending approval immediately and lets other roles finish while the operator resolves it', async () => {
+  const fixture = migrationLibrary({ A: [{ id: 'a', title: 'A' }], B: [{ id: 'b', title: 'B' }] })
+  const h = harness(fixture.call)
+  const wait = vi.mocked(h.ui.waitTrainingSession)
+  wait.mockImplementation(async id => {
+    if (id === 'A-coach') return 'input-required'
+    fixture.complete('B')
+    return 'idle'
+  })
+  h.mount(<App />)
+  fireEvent.click(await screen.findByText(en.ui.migrationStart))
+  await screen.findByText(en.ui.migrationNeedsInput)
+  expect(screen.getByText('A').closest('li')?.dataset.state).toBe('failed')
+  expect(screen.getByText('B').closest('li')?.dataset.state).toBe('done')
+  expect(h.ui.sendTrainingMessage).toHaveBeenCalledTimes(2)
+  wait.mockImplementationOnce(async () => { fixture.complete('A'); return 'idle' })
+  fireEvent.click(screen.getByText(en.ui.migrationRetry))
+  await screen.findByText(en.ui.migrationEnter)
+  expect(vi.mocked(h.ui.sendTrainingMessage).mock.calls.at(-1)![0]).toBe('A-coach')
+})
+
+it('retries an immediately idle coach just once, without advancing a clock', async () => {
+  vi.useFakeTimers()
+  const fixture = migrationLibrary({ A: [{ id: 'one', title: 'Pending' }] })
+  const h = harness(fixture.call)
+  vi.mocked(h.ui.waitTrainingSession).mockResolvedValue('idle')
+  const view = h.mount(<App />)
+  try {
+    await act(async () => {})
+    fireEvent.click(screen.getByText(en.ui.migrationStart))
+    await act(async () => {})
+    expect(h.ui.sendTrainingMessage).toHaveBeenCalledTimes(2)
+    expect(screen.getByText(en.ui.migrationUnfinished)).toBeTruthy()
+    expect(screen.getByText(en.ui.migrationRetry)).toBeTruthy()
+  } finally { view.unmount(); vi.useRealTimers() }
 })

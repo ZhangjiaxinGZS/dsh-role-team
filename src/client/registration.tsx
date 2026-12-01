@@ -82,6 +82,8 @@ function mount(ctx: Context) {
     ctx.get(
       'remote.agentPresets',
     ) as import('@deepseek-ai/dsh-typert-protocol').TypertRemoteNamespaceMap['agentPresets']
+  const sessionRemote = () =>
+    ctx.get('remote.session') as import('@deepseek-ai/dsh-typert-protocol').TypertRemoteNamespaceMap['session']
   const shared: Ui = {
     pluginUpdate: createPluginUpdate(ctx),
     get language(): 'zh' | 'en' { return ctx.locale.getLocale().active === 'zh' ? 'zh' : 'en' },
@@ -107,12 +109,18 @@ function mount(ctx: Context) {
       },
     },
     async sendTrainingMessage(sessionId, text, signal) {
-      const session = ctx.get('remote.session') as import('@deepseek-ai/dsh-typert-protocol').TypertRemoteNamespaceMap['session']
-      unwrap(await session.prompt({
+      unwrap(await sessionRemote().prompt({
         sessionId: sessionId as SessionId,
         requestId: crypto.getRandomValues(new Uint32Array(4)).join('-') as SessionRequestId,
         mode: 'queue', content: [{ type: 'text', text }],
       }, signal))
+    },
+    async waitTrainingSession(sessionId, signal) {
+      // A wait deadline ends this observation only. The host keeps running the turn.
+      const { reason } = unwrap(await sessionRemote().wait({
+        sessionId: sessionId as SessionId, timeoutMs: 30_000, maxMessages: 1,
+      }, signal))
+      return reason === 'timeout' ? 'running' : reason
     },
     retain: (target) => ctx.sessions.retain(target, options),
     sessionList: ctx.sessions.list,
