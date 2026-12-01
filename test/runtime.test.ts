@@ -2463,3 +2463,22 @@ it('preserves saved memory routing when an in-process revision explicitly passes
     expect.objectContaining({ body: 'Updated rule', meta: expect.objectContaining({ when: 'Filing claims', load: 'on_demand' }) }),
   ])
 })
+
+it('saves a supplied one-line coaching title, defaults to the first 80 characters, and rejects leaked titles', async () => {
+  const { sessionId } = await service.createTraining({ roleId, mode: 'coach' })
+  const body = '界'.repeat(90) + '。复核尾款凭据后再归档。'
+  const title = '尾款归档'
+  const write = (args: Record<string, unknown>) => tool(sessionId, 'remember_experience', args)
+  expect(await write({ title: '  ' + title + '  ', body })).toMatchObject({ isError: false, meta: { changes: [{ title, body }] } })
+  const legacy = '原'.repeat(90)
+  expect(await write({ body: legacy })).toMatchObject({ isError: false, meta: { changes: [{ title: '原'.repeat(80) }] } })
+  for (const invalid of ['Every bash result: check the exit code.', 'two\nlines', 'x'.repeat(161)]) {
+    expect(await write({ title: invalid, body: 'Separate entry.' })).toMatchObject({ isError: true })
+  }
+  const ids = await service.listMemories(roleId)
+  expect(ids).toHaveLength(2)
+  const snapshot = await service.readSnapshot(roleId, 3)
+  const card = snapshot.memories.find(m => m.body === body)!
+  expect(card.meta.title).toBe(title)
+  expect((await service.readDocument({ roleId, memoryId: card.meta.id }))?.text).toContain('title: ' + title)
+})

@@ -28,7 +28,7 @@ const inputs = [
     body: text,
     replaceAll: z.boolean().optional(),
   }),
-  z.strictObject({ body: text, ...routingFields }),
+  z.strictObject({ body: text, title: z.string().trim().min(1).max(160).regex(/^[^\r\n\u2028\u2029]+$/).optional(), ...routingFields }),
   z.strictObject({ memoryId: fileId, title: z.string().trim().min(1).max(160), body: text, ...routingFields }),
 ] as const
 function saved(result: EditResult) {
@@ -351,8 +351,8 @@ export class TrainingRuntime {
             if (!result.unchanged) receipt = { kind: 'role-team-change',
               revision: status.publishedRevision!, ...experienceDiff({ ...current.meta, body: current.body }, { ...meta, body }) }
           } else {
-            const { body, ...routing } = inputs[1].parse(args)
-            receipt = (await this.saveExperience(row.roleId, body, undefined, locale, routing)).receipt
+            const { body, title, ...routing } = inputs[1].parse(args)
+            receipt = (await this.saveExperience(row.roleId, body, title, locale, routing)).receipt
           }
           snapshot = await loadSnapshot()
           return receipt ?? null

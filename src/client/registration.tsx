@@ -12,6 +12,8 @@ import type {
 import type {} from '@deepseek-ai/dsh-agent-preset-registry/remote'
 import type {} from '@deepseek-ai/dsh-permission-presets/remote'
 import { presetDisplayText } from '@deepseek-ai/dsh-agent-preset-registry/display'
+import type {} from '@deepseek-ai/dsh-api-session-controller/remote'
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { LocaleNamespaceMap, SlotComponent, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
 import type { Context } from '@deepseek-ai/cordis'
@@ -103,6 +105,14 @@ function mount(ctx: Context) {
         if (!remote) return null
         return unwrap(await remote.catalog())
       },
+    },
+    async sendTrainingMessage(sessionId, text) {
+      const session = ctx.get('remote.session') as import('@deepseek-ai/dsh-typert-protocol').TypertRemoteNamespaceMap['session']
+      unwrap(await session.prompt({
+        sessionId: sessionId as SessionId,
+        requestId: crypto.getRandomValues(new Uint32Array(4)).join('-') as SessionRequestId,
+        mode: 'queue', content: [{ type: 'text', text }],
+      }))
     },
     retain: (target) => ctx.sessions.retain(target, options),
     sessionList: ctx.sessions.list,

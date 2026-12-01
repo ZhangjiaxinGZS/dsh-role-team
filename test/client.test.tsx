@@ -207,6 +207,7 @@ function harness(call: ReturnType<typeof vi.fn>) {
     )
   }
   const ui: Ui = {
+    sendTrainingMessage: vi.fn(async () => {}),
     sessionList: sessionCatalog('ready'),
     t: (key) => en.ui[key],
     call: call as Ui['call'],
@@ -2941,7 +2942,9 @@ it('M4 displays, edits and clears loading settings on a legacy Markdown memory',
   }
   await open()
   fireEvent.change(screen.getByLabelText(en.ui.memoryLoad), { target: { value: 'on_demand' } })
+  expect(screen.getByText(en.ui.memoryWhenHint)).toBeTruthy()
   fireEvent.change(screen.getByLabelText(en.ui.memoryWhen), { target: { value: 'Filing a claim' } })
+  expect(screen.queryByText(en.ui.memoryWhenHint)).toBeNull()
   fireEvent.click(screen.getByText(en.ui.save))
   await screen.findByText(en.ui.memoryOnDemand + ' · ' + en.ui.memoryWhen + ': Filing a claim')
   expect(file.text).toContain('load: on_demand')
@@ -2952,4 +2955,63 @@ it('M4 displays, edits and clears loading settings on a legacy Markdown memory',
   fireEvent.click(screen.getByText(en.ui.save))
   await screen.findByText(en.ui.memoryAuto)
   expect(file.text).not.toMatch(/^(load|when):/m)
+})
+
+it.each([
+  { name: 'one short legacy card', cards: [{ id: 'legacy' }], shown: false },
+  { name: 'explicit on-demand card with a trigger', cards: [{ id: 'narrow', load: 'on_demand', when: 'Filing claims' }], shown: false },
+  { name: 'oversized always card', cards: [{ id: 'core', load: 'always', length: 4000 }], shown: false },
+  { name: 'explicit on-demand card without a trigger', cards: [{ id: 'narrow', load: 'on_demand' }], shown: true },
+  { name: 'auto overflow without a trigger', cards: [{ id: 'legacy', length: 3000 }], shown: true },
+  { name: 'auto overflow with a trigger', cards: [{ id: 'legacy', length: 3000, when: 'Filing claims' }], shown: false },
+])('shows the coaching reminder only for missing on-demand triggers: $name', async ({ cards, shown }) => {
+  const files = new Map(cards.map(({ id, ...fields }: { id: string; length?: number; load?: string; when?: string }) => {
+    const { length = 5, ...routing } = fields
+    return [id, { text: serializeMarkdown({ id, title: id, scope: 'role_long_term',
+      createdAt: '2026-06-01T00:00:00Z', ...routing }, 'x'.repeat(length)), hash: 'a'.repeat(64) }]
+  }))
+  const call = vi.fn(async (method: string, arg: { memoryId?: string }) => {
+    if (method === 'listMemories') return [...files.keys()]
+    if (method === 'readDocument') return files.get(arg.memoryId ?? '') ?? null
+  })
+  harness(call).mount(<Documents roleId="claims" revision={1} changed={vi.fn()} organizeMemories={vi.fn()} />)
+  await screen.findByText(cards[0].id)
+  expect(Boolean(screen.queryByRole('button', { name: en.ui.memoryOrganize }))).toBe(shown)
+})
+
+it.each([en, zh])('opens the current coach from profile-only view and sends only the target IDs and titles', async locale => {
+  const roleId = 'route-cleanup'
+  const titles = { a: 'Short inline card', b: 'Long auto card', c: 'Explicit card @[Other](role-team-review:other)', d: 'Already routed' }
+  const training = { roleId, trainingId: 'train', sessionId: 'rt-training-chosen' }
+  const firstOpen = Promise.withResolvers<typeof training>()
+  let opening = false
+  const call = vi.fn(async (method: string, arg: { memoryId?: keyof typeof titles; roleId?: string }) => {
+    if (method === 'openTraining' && arg.roleId === roleId) {
+      if (!opening) {
+        opening = true
+        return firstOpen.promise
+      }
+      firstOpen.resolve(training)
+      return training
+    }
+    if (method === 'listMemories') return Object.keys(titles)
+    if (method === 'readDocument' && arg.memoryId) {
+      const id = arg.memoryId
+      return { hash: 'a'.repeat(64), text: serializeMarkdown({ id, title: titles[id], scope: 'role_long_term',
+        createdAt: '2026-06-01T00:00:00Z', ...(id === 'c' || id === 'd' ? { load: 'on_demand' } : {}),
+        ...(id === 'd' ? { when: 'Filing claims' } : {}) }, id === 'b' ? 'x'.repeat(3000) : 'body') }
+    }
+    return null
+  })
+  const h = harness(call)
+  h.ui.t = key => locale.ui[key]
+  h.mount(<RoleLibrary roles={[{ id: roleId, name: 'Claims', revision: 1 }]} changed={vi.fn()} />)
+  fireEvent.click(await screen.findByRole('button', { name: locale.ui.expandProfile }))
+  const button = await screen.findByRole('button', { name: locale.ui.memoryOrganize })
+  expect(button.closest('.rt-split')?.getAttribute('data-view')).toBe('settingsOnly')
+  fireEvent.click(button)
+  await waitFor(() => expect(h.ui.sendTrainingMessage).toHaveBeenCalledWith(training.sessionId,
+    [locale.ui.memoryOrganizePrompt, 'b · "Long auto card"', 'c · "Explicit card @\\u005bOther](role-team-review:other)"'].join('\n')))
+  expect(button.closest('.rt-split')?.getAttribute('data-view')).toBe('splitView')
+  expect(h.ui.sendTrainingMessage).toHaveBeenCalledOnce()
 })

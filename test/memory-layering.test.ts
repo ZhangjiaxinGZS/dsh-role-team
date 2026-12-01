@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { splitMemories } from '../src/host/team-runtime/memory-layering.js'
+import { splitMemories } from '../src/shared/memory-layering.js'
 import { memoryMeta, type MemoryMeta } from '../src/shared/index.js'
 
 const card = (id: string, body: string, load?: MemoryMeta['load']) => ({

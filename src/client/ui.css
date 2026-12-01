@@ -644,6 +644,15 @@ body:has(.rt-divider[data-dragging]) * {
 .rt-proposals {
   border-top: 1px solid var(--dsw-alias-border-l4);
 }
+.rt-memory-reminder {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--dsw-alias-bg-module-platform);
+  border-radius: var(--dsw-radius-md);
+}
 .rt-experience-card {
   background: var(--dsw-alias-bg-module-platform);
   border-radius: var(--dsw-radius-md);

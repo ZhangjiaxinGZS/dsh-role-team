@@ -1,3 +1,4 @@
+import { splitMemories } from '../../shared/memory-layering.js'
 import { roleDiff } from '../../shared/role-diff.js'
 import { RoleDiffView } from './RoleDiffView.js'
 import {
@@ -81,6 +82,7 @@ export function Documents({
   changed,
   nameTaken,
   fullscreen,
+  organizeMemories,
   toggleSize,
   collapse,
   guard,
@@ -89,6 +91,7 @@ export function Documents({
   roleId: string
   nameTaken?: (name: string) => boolean
   fullscreen?: boolean
+  organizeMemories?: (text: string) => Promise<void>
   toggleSize?: () => void
   collapse?: () => void
   revision: number | null
@@ -119,6 +122,11 @@ export function Documents({
       }),
     )
   })
+  const organization = useAction()
+  const missingWhen = useMemo(() => {
+    const cards = (memories.data ?? []).filter(m => m !== null)
+    return splitMemories(cards, true).onDemand.filter(m => !m.meta.when)
+  }, [memories.data])
   const role = useLoad(roleId, async () => {
     const file = await call('readDocument', { roleId })
     if (!file) return { file, profile: { meta: { id: roleId, name: roleId }, body: '' } }
@@ -260,6 +268,23 @@ export function Documents({
               {t('newMemory')}
             </Button>
           </header>
+          {organizeMemories && missingWhen.length > 0 && (
+            <aside className="rt-memory-reminder">
+              <span>{t('memoryMissingWhen')}</span>
+              <Button size="sm" variant="outline" disabled={organization.busy}
+                onClick={() => organization.run(async () => {
+                  // Titles are quoted data. Keep stored mentions and slash commands inert in a human message.
+                  const targets = missingWhen.map(({ meta }) => {
+                    const title = JSON.stringify(meta.title)
+                      .replaceAll('@[', '@\\u005b').replaceAll('dsh-session:', 'dsh-session\\u003a')
+                      .replace(/(\s)\//g, '$1\\/')
+                    return meta.id + ' · ' + title
+                  })
+                  await organizeMemories([t('memoryOrganizePrompt'), ...targets].join('\n'))
+                })}>{t('memoryOrganize')}</Button>
+              <Notice>{organization.error}</Notice>
+            </aside>
+          )}
           {memories.data?.map(
             (m) =>
               m && (
@@ -439,6 +464,7 @@ function MemoryRouting({ value, change }: { value: Routing; change: (patch: Rout
     <label>{t('memoryWhen')}
       <input maxLength={200} value={value.when ?? ''} onChange={e => change({ when: e.target.value || undefined })} />
     </label>
+    {value.load === 'on_demand' && !value.when?.trim() && <small>{t('memoryWhenHint')}</small>}
   </>
 }
 
