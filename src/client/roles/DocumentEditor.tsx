@@ -1,4 +1,3 @@
-import { splitMemories } from '../../shared/memory-layering.js'
 import { roleDiff } from '../../shared/role-diff.js'
 import { RoleDiffView } from './RoleDiffView.js'
 import {
@@ -13,7 +12,7 @@ import { z } from 'zod'
 import { createContext, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState, type RefObject } from 'react'
 import {
   duplicateRoleName,
-  memoryMeta,
+  memoryMeta, memoryWriteFields,
   roleMeta,
   type EditResult,
   type FileContents,
@@ -82,7 +81,6 @@ export function Documents({
   changed,
   nameTaken,
   fullscreen,
-  organizeMemories,
   toggleSize,
   collapse,
   guard,
@@ -91,7 +89,6 @@ export function Documents({
   roleId: string
   nameTaken?: (name: string) => boolean
   fullscreen?: boolean
-  organizeMemories?: (text: string) => Promise<void>
   toggleSize?: () => void
   collapse?: () => void
   revision: number | null
@@ -122,11 +119,6 @@ export function Documents({
       }),
     )
   })
-  const organization = useAction()
-  const missingWhen = useMemo(() => {
-    const cards = (memories.data ?? []).filter(m => m !== null)
-    return splitMemories(cards, true).onDemand.filter(m => !m.meta.when)
-  }, [memories.data])
   const role = useLoad(roleId, async () => {
     const file = await call('readDocument', { roleId })
     if (!file) return { file, profile: { meta: { id: roleId, name: roleId }, body: '' } }
@@ -268,30 +260,15 @@ export function Documents({
               {t('newMemory')}
             </Button>
           </header>
-          {organizeMemories && missingWhen.length > 0 && (
-            <aside className="rt-memory-reminder">
-              <span>{t('memoryMissingWhen')}</span>
-              <Button size="sm" variant="outline" disabled={organization.busy}
-                onClick={() => organization.run(async () => {
-                  // Titles are quoted data. Keep stored mentions and slash commands inert in a human message.
-                  const targets = missingWhen.map(({ meta }) => {
-                    const title = JSON.stringify(meta.title)
-                      .replaceAll('@[', '@\\u005b').replaceAll('dsh-session:', 'dsh-session\\u003a')
-                      .replace(/(\s)\//g, '$1\\/')
-                    return meta.id + ' · ' + title
-                  })
-                  await organizeMemories([t('memoryOrganizePrompt'), ...targets].join('\n'))
-                })}>{t('memoryOrganize')}</Button>
-              <Notice>{organization.error}</Notice>
-            </aside>
-          )}
           {memories.data?.map(
             (m) =>
               m && (
                 <article key={m.id} className="rt-experience-card">
                   <div>
-                    {m.meta.title !== m.body && <strong>{m.meta.title}</strong>}
-                    <small>{t(loadLabel(m.meta.load))}{m.meta.when && ' · ' + t('memoryWhen') + ': ' + m.meta.when}</small>
+                    {!m.body.trimStart().startsWith(m.meta.title) && <strong>{m.meta.title}</strong>}
+                    <div className="rt-memory-meta"><small>{t(loadLabel(m.meta.load))}</small>
+                      {m.meta.when && <span>{t('memoryWhen')} · {m.meta.when}</span>}
+                    </div>
                     <Markdown text={m.body} />
                   </div>
                   <MoreMenu
@@ -455,14 +432,14 @@ function MemoryRouting({ value, change }: { value: Routing; change: (patch: Rout
   const { t } = useUi()
   return <>
     <label>{t('memoryLoad')}
-      <select value={value.load ?? ''} onChange={e => change({ load: (e.target.value || undefined) as Routing['load'] })}>
-        <option value="">{t('memoryAuto')}</option>
+      <select required value={value.load ?? ''} onChange={e => change({ load: (e.target.value || undefined) as Routing['load'] })}>
+        {!value.load && <option value="" disabled>{t('chooseMemoryLoad')}</option>}
         <option value="always">{t('memoryAlways')}</option>
         <option value="on_demand">{t('memoryOnDemand')}</option>
       </select>
     </label>
     <label>{t('memoryWhen')}
-      <input maxLength={200} value={value.when ?? ''} onChange={e => change({ when: e.target.value || undefined })} />
+      <input required maxLength={200} value={value.when ?? ''} onChange={e => change({ when: e.target.value || undefined })} />
     </label>
     {value.load === 'on_demand' && !value.when?.trim() && <small>{t('memoryWhenHint')}</small>}
   </>
@@ -481,20 +458,16 @@ function ExperienceForm({
     action = useAction()
   const [body, setBody] = useState(''),
     [title, setTitle] = useState(''),
-    [routing, setRouting] = useState<Routing>({})
+    [routing, setRouting] = useState<Routing>({ load: 'on_demand' })
+  const fields = memoryWriteFields.safeParse({ title, ...routing })
   return (
     <Modal title={t('newMemory')} locked={action.busy} close={close}>
       <form
         onSubmit={(event) => {
           event.preventDefault()
           void action.run(async () => {
-            await call('rememberExperience', {
-              roleId,
-              body: body.trim(),
-              ...(routing.load && { load: routing.load }),
-              ...(routing.when?.trim() && { when: routing.when.trim() }),
-              ...(title.trim() && { title: title.trim() }),
-            })
+            if (!fields.success || !body.trim()) return
+            await call('rememberExperience', { roleId, body: body.trim(), ...fields.data })
             done()
           })
         }}
@@ -512,16 +485,12 @@ function ExperienceForm({
           />
         </label>
         <MemoryRouting value={routing} change={patch => setRouting(old => ({ ...old, ...patch }))} />
-        <details>
-          <summary>{t('optionalTitle')}</summary>
-          <label>
-            {t('memoryTitle')}
-            <input maxLength={160} value={title} onChange={(e) => setTitle(e.target.value)} />
-          </label>
-        </details>
+        <label>{t('memoryTitle')}
+          <input required maxLength={160} value={title} onChange={e => setTitle(e.target.value)} />
+        </label>
         <Notice>{action.error}</Notice>
         <footer>
-          <button className="rt-primary" disabled={action.busy || !body.trim()}>
+          <button className="rt-primary" disabled={action.busy || !body.trim() || !fields.success}>
             {t('remember')}
           </button>
         </footer>
@@ -597,6 +566,7 @@ export function DocumentEditor({
         : String(e)
   }
   if (!diagnosis && parsed && 'name' in parsed.meta && nameTaken?.(parsed.meta.name)) diagnosis = t('duplicateRole')
+  if (!diagnosis && file.memoryId && parsed && !memoryWriteFields.safeParse(parsed.meta).success) diagnosis = t('requiredMemoryFields')
   const doc = parsed
   const dirty = text !== (base?.text ?? template)
   const [departure, setDeparture] = useState<Departure>()
@@ -635,6 +605,7 @@ export function DocumentEditor({
   }
   const save = (afterSave?: () => void) => a.run(async () => {
     try {
+      if (diagnosis) throw new Error(diagnosis)
       const result = await call('saveDocument', {
         ...file,
         text,
@@ -698,6 +669,7 @@ export function DocumentEditor({
             <label>
               {t(file.memoryId ? 'memoryTitle' : 'name')}
               <input
+                required maxLength={file.memoryId ? 160 : undefined}
                 value={'name' in doc.meta ? doc.meta.name : doc.meta.title}
                 onChange={(e) =>
                   editFields({ ...doc.meta, [file.memoryId ? 'title' : 'name']: e.target.value }, doc.body)

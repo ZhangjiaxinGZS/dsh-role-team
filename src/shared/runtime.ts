@@ -1,7 +1,7 @@
 import { bilingual } from './role-diff.js'
 import { z } from 'zod'
 import {
-  fileId, memoryMeta,
+  fileId, memoryWriteFields,
   teamBrief,
   briefSaveResult,
   indexRecords,
@@ -128,8 +128,7 @@ export const runtimeMethods = {
   rememberExperience: [
     z.strictObject({
       roleId: fileId,
-      title: title.optional(),
-      when: memoryMeta.shape.when, load: memoryMeta.shape.load,
+      ...memoryWriteFields.shape,
       body: z.string().trim().min(1).max(24000),
     }),
     fileId,

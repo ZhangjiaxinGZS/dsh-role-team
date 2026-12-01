@@ -133,7 +133,7 @@ function RoleDetail({
   active?: LibraryRole
   changed: () => void
 }) {
-  const { t, call, sendTrainingMessage } = useUi()
+  const { t, call } = useUi()
   const sessions = useContext(SessionCache)
   const [view, setView] = useRoleView(id)
   const profileSize = usePaneWidths('roles.settings')
@@ -229,12 +229,6 @@ function RoleDetail({
           changed={changed}
           nameTaken={nameTaken}
           fullscreen={view === 'settingsOnly'}
-          organizeMemories={async text => {
-            if (view === 'settingsOnly') setView('splitView')
-            const current = await call('openTraining', { roleId: id })
-            if (current.sessionId !== sessionId) training.refresh()
-            await sendTrainingMessage(current.sessionId, text)
-          }}
           toggleSize={() => setView(view === 'settingsOnly' ? 'splitView' : 'settingsOnly')}
           collapse={() => setView('chatOnly')}
         />

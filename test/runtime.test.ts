@@ -118,6 +118,8 @@ class Adapter extends LlmAdapter {
 }
 let folder: string, cwd: string, ctx: Context, service: RoleTeam, model: Adapter
 const roleId = 'reviewer'
+const routing = { when: 'Checking fixtures', load: 'always' as const }
+const memoryFields = { ...routing, title: 'Fixture note' }
 const role = (body: string) => serializeMarkdown({ id: roleId, name: 'Reviewer' }, body)
 const newTeam = (title: string) => service.createTeam({ title, roleId, workspaceCwd: cwd })
 async function boot() {
@@ -341,7 +343,7 @@ it('uses the latest published role and memory on the next turn across teams and 
     await vi.waitFor(async () =>
       expect((await service.readSnapshot(roleId, 2)).role.body).toBe('rule-two'),
     )
-    await service.rememberExperience({ roleId, body: 'updated-lesson' })
+    await service.rememberExperience({ ...memoryFields, roleId, body: 'updated-lesson' })
     await prompt(b.run.rootSessionId, 'new team turn')
     expect(JSON.stringify(request(b.run.rootSessionId).messages)).toContain('updated-lesson')
     expect(JSON.stringify(request(b.run.rootSessionId).messages[0])).toContain('rule-two')
@@ -388,7 +390,7 @@ it('saves coaching changes and only shares the role profile across teams', async
   expect(await tool(id, 'update_role', { name: 'Editor', body: 'confirmed-rule' })).toMatchObject({
     isError: false,
   })
-  expect(await tool(id, 'remember_experience', { body: 'confirmed-habit' })).toMatchObject({
+  expect(await tool(id, 'remember_experience', { ...memoryFields, body: 'confirmed-habit' })).toMatchObject({
     isError: false,
   })
   expect((await service.readDocument({ roleId }))?.text).toContain('confirmed-rule')
@@ -438,7 +440,7 @@ it.each(['en', 'zh'] as const)('gives the coach and its writers the %s source bo
 it('S7 persists a scoped signature exception and its warning sign through the coaching tool', async () => {
   const { sessionId } = await service.createTraining({ roleId, mode: 'coach' })
   const body = '代理签名栏默认留空。仅在本项目的申请人明确要求代签且附授权书时填写。预览出现两个签章时，对照原授权页复核。'
-  const result = await tool(sessionId, 'remember_experience', { body })
+  const result = await tool(sessionId, 'remember_experience', { ...memoryFields, body })
   expect(result.isError).not.toBe(true)
   const ids = await service.listMemories(roleId)
   expect(ids).toHaveLength(1)
@@ -446,7 +448,7 @@ it('S7 persists a scoped signature exception and its warning sign through the co
 })
 
 it('rejects the observed operating protocols through every coaching writer without publishing changes', async () => {
-  const memoryId = await service.rememberExperience({ roleId, body: 'Recheck the public fixture.' })
+  const memoryId = await service.rememberExperience({ ...memoryFields, roleId, body: 'Recheck the public fixture.' })
   const { sessionId } = await service.createTraining({ roleId, mode: 'coach', locale: 'en' })
   const state = async () => ({
     role: await service.readDocument({ roleId }),
@@ -458,7 +460,8 @@ it('rejects the observed operating protocols through every coaching writer witho
   const before = await state()
   for (const body of leakedCoachInstructions) {
     for (const name of ['update_role', 'remember_experience', 'revise_experience']) {
-      const args = name === 'revise_experience' ? { memoryId, title: 'Existing lesson', body } : { body }
+      const args = name === 'revise_experience' ? { ...routing, memoryId, title: 'Existing lesson', body }
+        : name === 'remember_experience' ? { ...memoryFields, body } : { body }
       const result = await tool(sessionId, name, args)
       expect(result.isError, name).toBe(true)
       expect(result.meta).toBeUndefined()
@@ -470,14 +473,14 @@ it('rejects the observed operating protocols through every coaching writer witho
 })
 
 it('checks changed metadata even if the proposed body is clean', async () => {
-  const memoryId = await service.rememberExperience({ roleId, body: 'An ordinary preference.' })
+  const memoryId = await service.rememberExperience({ ...memoryFields, roleId, body: 'An ordinary preference.' })
   const { sessionId } = await service.createTraining({ roleId, mode: 'coach' })
   const previous = await service.listRoles()
   const suspect = '后台作业用完成通知，避免轮询。'
   for (const field of ['name', 'summary'])
     expect(await tool(sessionId, 'update_role', { [field]: suspect, body: 'Clean' })).toMatchObject({ isError: true })
-  expect(await tool(sessionId, 'revise_experience', { title: suspect, body: 'Clean', memoryId })).toMatchObject({ isError: true })
-  await expect(service.rememberExperience({ roleId, body: 'Another lesson.', title: suspect })).rejects.toThrow('title')
+  expect(await tool(sessionId, 'revise_experience', { ...routing, title: suspect, body: 'Clean', memoryId })).toMatchObject({ isError: true })
+  await expect(service.rememberExperience({ ...memoryFields, roleId, body: 'Another lesson.', title: suspect })).rejects.toThrow('title')
   expect(await service.listRoles()).toEqual(previous)
   expect(await service.listMemories(roleId)).toEqual([memoryId])
 })
@@ -485,7 +488,7 @@ it('checks changed metadata even if the proposed body is clean', async () => {
 it('refuses a contaminated first lesson before creating a role or its first revision', async () => {
   const fresh = 'new-reviewer'
   const { sessionId } = await service.createTraining({ roleId: fresh, mode: 'create' })
-  const result = await tool(sessionId, 'remember_experience', { body: leakedCoachInstructions[0] })
+  const result = await tool(sessionId, 'remember_experience', { ...memoryFields, body: leakedCoachInstructions[0] })
   expect(result.isError).toBe(true)
   expect(result.meta).toBeUndefined()
   expect(await service.readDocument({ roleId: fresh })).toBeNull()
@@ -508,8 +511,8 @@ it('preserves legacy instructions in place and accepts project evidence, rename 
   const renamed = (await service.readDocument({ roleId }))!.text
   expect(renamed).toContain('id: ' + roleId)
   expect(renamed).toContain('name: Editor')
-  expect(await tool(sessionId, 'revise_experience', { memoryId, title: legacyTitle, body: legacy + '\n\n' + evidence })).toMatchObject({ isError: false })
-  expect(await tool(sessionId, 'remember_experience', { body: evidence })).toMatchObject({ isError: false })
+  expect(await tool(sessionId, 'revise_experience', { ...routing, memoryId, title: legacyTitle, body: legacy + '\n\n' + evidence })).toMatchObject({ isError: false })
+  expect(await tool(sessionId, 'remember_experience', { ...memoryFields, body: evidence })).toMatchObject({ isError: false })
   const savedRole = await service.readDocument({ roleId })
   await service.saveDocument({ roleId, text: savedRole!.text + '\n\nNew concurrent duty.', expectedHash: savedRole!.hash })
   const current = await service.readDocument({ roleId })
@@ -615,14 +618,14 @@ it('replaces only the selected role chat and carries its self-authored profile i
     await tool(first.sessionId, 'update_role', { name: 'Apprentice', body: 'Observe carefully.' }),
   ).toMatchObject({ isError: false })
   expect(
-    await tool(first.sessionId, 'remember_experience', { body: 'Ask for evidence.' }),
+    await tool(first.sessionId, 'remember_experience', { ...memoryFields, body: 'Ask for evidence.' }),
   ).toMatchObject({ isError: false })
-  await service.rememberExperience({ roleId: apprentice, body: 'Ask for evidence.' })
+  await service.rememberExperience({ ...memoryFields, roleId: apprentice, body: 'Ask for evidence.' })
   const ids = await service.listMemories(apprentice)
   expect(ids).toHaveLength(1)
   expect(
     await tool(first.sessionId, 'revise_experience', {
-      memoryId: ids[0],
+      ...routing, memoryId: ids[0],
       title: 'Sources',
       body: 'Ask for primary evidence.',
     }),
@@ -1243,7 +1246,7 @@ it('emits no change metadata for repeated identical coaching writes', async () =
   await prompt(coach.sessionId, 'initialize')
   for (const [name, args] of [
     ['update_role', { body: 'Confirmed instruction' }],
-    ['remember_experience', { body: 'Confirmed lesson' }],
+    ['remember_experience', { ...memoryFields, body: 'Confirmed lesson' }],
   ] as const) {
     expect(await tool(coach.sessionId, name, args)).toMatchObject({ isError: false, meta: { kind: 'role-team-change' } })
     expect(await tool(coach.sessionId, name, args)).toMatchObject({ isError: false, meta: null })
@@ -1256,7 +1259,7 @@ it('keeps coaching confirmations brief and persists the change without forcing a
   model.pause = async (req) => {
     if (req.sessionId !== coach.sessionId || invoked) return
     invoked = true
-    const saved = await tool(coach.sessionId, 'remember_experience', { body: '先确认来源。' })
+    const saved = await tool(coach.sessionId, 'remember_experience', { ...memoryFields, body: '先确认来源。' })
     expect(saved).toMatchObject({ isError: false, meta: { kind: 'role-team-change', changes: [{ field: 'newExperience', body: '先确认来源。' }] } })
   }
   await prompt(coach.sessionId, '请记住经验')
@@ -1278,14 +1281,14 @@ it('executes all coaching tools in the native PTC Node runtime and records succe
   })
   model.program = `
     await tools.update_role({ body: "Check the evidence." })
-    await tools.remember_experience({ body: "Verify every source." })
+    await tools.remember_experience({ title: "Verify every source.", when: "Checking fixtures", load: "always", body: "Verify every source." })
   `
   await prompt(id, 'Save the role and lesson')
   const [memoryId] = await service.listMemories(roleId)
   expect(memoryId).toBeDefined()
   model.program = `
     await tools.revise_experience({
-      memoryId: ${JSON.stringify(memoryId)}, title: "Sources", body: "Prefer original sources."
+      when: "Checking fixtures", load: "always", memoryId: ${JSON.stringify(memoryId)}, title: "Sources", body: "Prefer original sources."
     })
     await tools["mcp__chrome-devtools__list_pages"]({})
   `
@@ -2298,8 +2301,8 @@ it('ranks involved teams first and reads the archived leader, own seat, and team
   const last = await page(totalTurns, 5)
   expect(last).toMatchObject({ hasMore: false, nextTurn: null, turns: [{ text: 'user: Final question\nassistant: ok' }] })
   expect(await tool(sessionId, 'read_team_transcript', { runId, limit: 16 })).toMatchObject({ isError: true })
-  expect(await tool(sessionId, 'remember_experience', { body: leakedCoachInstructions[0] })).toMatchObject({ isError: true })
-  const saved = await tool(sessionId, 'remember_experience', { body: 'Compare one fixture per dataset.' })
+  expect(await tool(sessionId, 'remember_experience', { ...memoryFields, body: leakedCoachInstructions[0] })).toMatchObject({ isError: true })
+  const saved = await tool(sessionId, 'remember_experience', { ...memoryFields, body: 'Compare one fixture per dataset.' })
   expect(saved).toMatchObject({ isError: false, meta: { changes: [{ hunks: [{ lines: ['+Compare one fixture per dataset.'] }] }] } })
 })
 
@@ -2394,7 +2397,7 @@ it('M3 serves adopted experience bodies through the native scoped registry along
   await prompt(first.id, 'next turn')
   expect((await ctx.skills.get('role-exp-claim-2', { scope: first }))?.content).toBe('PDF form\nadopted next turn')
   expect((await ctx.skills.get('role-exp-another', { scope: first }))?.content).toBe('PDF form\nnew scoped skill')
-  await service.rememberExperience({ roleId: childRole, title: 'Always', body: 'x'.repeat(17000), load: 'always' })
+  await service.rememberExperience({ ...memoryFields, roleId: childRole, title: 'Always', body: 'x'.repeat(17000), load: 'always' })
   await note('editor_rule', childRole, 'revision for reset')
   const replacement = await service.resetSeat({ seatId: member.seatId, generation: 1, handoff: 'resume editing' })
   const reset = ctx.agents.get(replacement.currentSessionId as SessionId)!
@@ -2404,7 +2407,7 @@ it('M3 serves adopted experience bodies through the native scoped registry along
     delivery: 'queue', requestId: crypto.randomUUID(), text: 'resume' })
   await reset.whenIdle()
   const resetPrompt = JSON.stringify(request(reset.id).messages)
-  expect(resetPrompt.match(/x{100,}/)?.[0]).toHaveLength(16000 - 'Always\n'.length)
+  expect(resetPrompt.match(/x{100,}/)?.[0]).toHaveLength(16000 - 'Always — Checking fixtures\n'.length)
   expect(resetPrompt).toContain('另有 1 条 role-exp-* 角色经验，命中适用场景时先用 skill 查阅全文。')
   expect(resetPrompt).toContain('resume editing')
 })
@@ -2413,13 +2416,13 @@ it.each(['missing service', 'missing tool', 'hidden tool'])('M3 falls back to bo
   if (mode !== 'missing service') await ctx.plugin(SkillRegistry)
   if (mode !== 'missing tool') registerSkillTool()
   const body = 'x'.repeat(17000) + 'end-of-card'
-  await service.rememberExperience({ roleId, body, title: 'Long card', load: 'on_demand' })
+  await service.rememberExperience({ ...memoryFields, roleId, body, title: 'Long card', load: 'on_demand' })
   const team = await newTeam('Fallback')
   const agent = ctx.agents.get(team.run.rootSessionId as SessionId)!
   if (mode === 'hidden tool') agent.ctx.tools.restrict({ deny: ['skill'] })
   await prompt(agent.id, 'check')
   const messages = JSON.stringify(request(agent.id).messages)
-  expect(messages.match(/x{100,}/)?.[0]).toHaveLength(16000 - 'Long card\n'.length)
+  expect(messages.match(/x{100,}/)?.[0]).toHaveLength(16000 - 'Long card — Checking fixtures\n'.length)
   expect(messages).not.toContain('end-of-card')
   expect(messages).not.toContain('role-exp-*')
   if (mode !== 'missing service') expect(await ctx.skills.list({ scope: agent })).toEqual([])
@@ -2429,8 +2432,8 @@ it('M3 coaches see every full card and metadata-only revisions return a routing 
   const training = await service.createTraining({ roleId, mode: 'coach' })
   const { sessionId } = training
   const body = 'a'.repeat(17000) + 'first-end'
-  await tool(sessionId, 'remember_experience', { body, when: 'old trigger', load: 'on_demand' })
-  await tool(sessionId, 'remember_experience', { body: 'b'.repeat(17000) + 'second-end' })
+  await tool(sessionId, 'remember_experience', { ...memoryFields, body, when: 'old trigger', load: 'on_demand' })
+  await tool(sessionId, 'remember_experience', { ...memoryFields, body: 'b'.repeat(17000) + 'second-end' })
   const agent = ctx.agents.get(sessionId as SessionId)!
   const text = (await agent.ctx.systemPrompt.assemble({ scope: agent })).sections.find(s => s.name === 'role-team-role')!.text
   expect(text).toContain('(on_demand)')
@@ -2443,42 +2446,36 @@ it('M3 coaches see every full card and metadata-only revisions return a routing 
   expect(await tool(sessionId, 'revise_experience', args)).toMatchObject({
     isError: false, meta: { changes: [{ routingHunks: [{ lines: ['-when: old trigger', '-load: on_demand', '+when: new trigger', '+load: always'] }] }] },
   })
-  for (const [name, fields] of [['revise_experience', args], ['remember_experience', { body: 'another entry' }]] as const) {
+  for (const [name, fields] of [['revise_experience', args], ['remember_experience', { ...memoryFields, body: 'another entry' }]] as const) {
     expect((await tool(sessionId, name, { ...fields, when: 'For every bash result, check the exit code.' })).isError).toBe(true)
   }
   expect((await service.readSnapshot(roleId, 4)).memories.find(m => m.meta.id === meta.id)?.meta).toMatchObject({ load: 'always', when: 'new trigger' })
 })
 
-it('preserves saved memory routing when an in-process revision explicitly passes undefined', async () => {
-  const memoryId = await service.rememberExperience({ roleId, title: 'Claims', body: 'First rule',
-    when: 'Filing claims', load: 'on_demand' })
-  const { sessionId: current } = await service.createTraining({ roleId, mode: 'coach' })
-  const agent = ctx.agents.get(current as SessionId)!
-  const revise = agent.ctx.tools.get('revise_experience', agent)!
-  // JSON tool calls omit undefined keys. A same-process caller can supply them.
-  agent.ctx.tools.register({ ...revise, name: 'fixture_revise', parameters: { type: 'object', properties: {} },
-    execute: (_, exec) => revise.execute({ memoryId, title: 'Claims', body: 'Updated rule', when: undefined, load: undefined }, exec) })
-  expect(await tool(current, 'fixture_revise', {})).toMatchObject({ isError: false })
-  expect((await service.readSnapshot(roleId, 3)).memories).toEqual([
-    expect.objectContaining({ body: 'Updated rule', meta: expect.objectContaining({ when: 'Filing claims', load: 'on_demand' }) }),
-  ])
+it.each(['remember_experience', 'revise_experience'])('requires complete routing and a title for %s before publishing', async name => {
+  const memoryId = await service.rememberExperience({ roleId, ...memoryFields, body: 'Original rule' })
+  const { sessionId } = await service.createTraining({ roleId, mode: 'coach' })
+  const before = await service.readDocument({ roleId, memoryId })
+  const versions = await service.listRoles()
+  const fields = { ...memoryFields, ...(name === 'revise_experience' && { memoryId }), body: 'Updated rule' }
+  for (const invalid of [{ title: undefined }, { title: '  ' }, { when: undefined }, { when: '  ' },
+    { load: undefined }, { load: 'auto' }, { title: 'x'.repeat(161) }, { when: 'a\nb' }]) {
+    const result = await tool(sessionId, name, { ...fields, ...invalid })
+    expect(result.isError).toBe(true)
+    expect(result.meta).toBeUndefined()
+  }
+  expect(await service.readDocument({ roleId, memoryId })).toEqual(before)
+  expect(await service.listRoles()).toEqual(versions)
+  expect(await service.listMemories(roleId)).toEqual([memoryId])
 })
 
-it('saves a supplied one-line coaching title, defaults to the first 80 characters, and rejects leaked titles', async () => {
+it('saves a trimmed coaching title and rejects leaked titles', async () => {
   const { sessionId } = await service.createTraining({ roleId, mode: 'coach' })
-  const body = '界'.repeat(90) + '。复核尾款凭据后再归档。'
+  const body = '复核尾款凭据后再归档。'
   const title = '尾款归档'
-  const write = (args: Record<string, unknown>) => tool(sessionId, 'remember_experience', args)
-  expect(await write({ title: '  ' + title + '  ', body })).toMatchObject({ isError: false, meta: { changes: [{ title, body }] } })
-  const legacy = '原'.repeat(90)
-  expect(await write({ body: legacy })).toMatchObject({ isError: false, meta: { changes: [{ title: '原'.repeat(80) }] } })
-  for (const invalid of ['Every bash result: check the exit code.', 'two\nlines', 'x'.repeat(161)]) {
-    expect(await write({ title: invalid, body: 'Separate entry.' })).toMatchObject({ isError: true })
-  }
-  const ids = await service.listMemories(roleId)
-  expect(ids).toHaveLength(2)
-  const snapshot = await service.readSnapshot(roleId, 3)
-  const card = snapshot.memories.find(m => m.body === body)!
-  expect(card.meta.title).toBe(title)
-  expect((await service.readDocument({ roleId, memoryId: card.meta.id }))?.text).toContain('title: ' + title)
+  const write = (title: string, content = body) => tool(sessionId, 'remember_experience', { ...routing, title, body: content })
+  expect(await write('  ' + title + '  ')).toMatchObject({ isError: false, meta: { changes: [{ title, body }] } })
+  expect(await write('Every bash result: check the exit code.', 'Separate entry.')).toMatchObject({ isError: true })
+  const [memoryId] = await service.listMemories(roleId)
+  expect((await service.readDocument({ roleId, memoryId }))?.text).toContain('title: ' + title)
 })

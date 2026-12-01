@@ -43,7 +43,7 @@ export interface Ui {
     method: K,
     ...args: Parameters<RoleTeamRpc[K]>
   ): ReturnType<RoleTeamRpc[K]>
-  sendTrainingMessage(sessionId: string, text: string): Promise<void>
+  sendTrainingMessage(sessionId: string, text: string, signal?: AbortSignal): Promise<void>
   retain(target: SessionTarget): SessionReference
   sessionList: ISessions['list']
   SessionProvider: SessionProviderComponent

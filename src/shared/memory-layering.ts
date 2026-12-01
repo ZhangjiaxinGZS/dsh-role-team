@@ -25,3 +25,7 @@ export function splitMemories(memories: Memories, available: boolean) {
   }
   return { inline, onDemand }
 }
+
+export function memoriesNeedingMigration(memories: Memories) {
+  return memories.filter(m => !m.meta.when || !m.meta.load)
+}

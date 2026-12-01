@@ -106,13 +106,13 @@ function mount(ctx: Context) {
         return unwrap(await remote.catalog())
       },
     },
-    async sendTrainingMessage(sessionId, text) {
+    async sendTrainingMessage(sessionId, text, signal) {
       const session = ctx.get('remote.session') as import('@deepseek-ai/dsh-typert-protocol').TypertRemoteNamespaceMap['session']
       unwrap(await session.prompt({
         sessionId: sessionId as SessionId,
         requestId: crypto.getRandomValues(new Uint32Array(4)).join('-') as SessionRequestId,
         mode: 'queue', content: [{ type: 'text', text }],
-      }))
+      }, signal))
     },
     retain: (target) => ctx.sessions.retain(target, options),
     sessionList: ctx.sessions.list,

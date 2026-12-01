@@ -6,7 +6,7 @@ import { z } from 'zod'
 import { experienceDiff, roleDiff, trainingReceipt, type TrainingReceipt } from '../../shared/role-diff.js'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { fileId, roleMeta, memoryMeta, type EditResult, type IndexRecord } from '../../shared/index.js'
+import { fileId, roleMeta, memoryMeta, memoryWriteFields, type EditResult, type MemoryMeta, type IndexRecord } from '../../shared/index.js'
 import type { Input } from '../../shared/runtime.js'
 import { checkBodyPreservation, checkCoachingEdit, coachingGuidance } from './write-boundary.js'
 import { RoleStore } from '../role-store/index.js'
@@ -19,7 +19,6 @@ import type { NativeTeam } from '../team-runtime/native.js'
 
 type Training = IndexRecord<'training_sessions'>
 const text = z.string().trim().min(1).max(24000)
-const routingFields = { when: memoryMeta.shape.when, load: memoryMeta.shape.load }
 type Routing = Pick<Input<'rememberExperience'>, 'when' | 'load'>
 const inputs = [
   z.strictObject({
@@ -28,8 +27,8 @@ const inputs = [
     body: text,
     replaceAll: z.boolean().optional(),
   }),
-  z.strictObject({ body: text, title: z.string().trim().min(1).max(160).regex(/^[^\r\n\u2028\u2029]+$/).optional(), ...routingFields }),
-  z.strictObject({ memoryId: fileId, title: z.string().trim().min(1).max(160), body: text, ...routingFields }),
+  z.strictObject({ body: text, ...memoryWriteFields.shape }),
+  z.strictObject({ memoryId: fileId, body: text, ...memoryWriteFields.shape }),
 ] as const
 function saved(result: EditResult) {
   if (!result.ok)
@@ -171,26 +170,26 @@ export class TrainingRuntime {
     if (!row) throw new Error('Training session not found')
     return row
   }
-  async rememberExperience(roleId: string, body: string, title?: string, routing: Routing = {}) {
+  async rememberExperience(roleId: string, body: string, title: string, routing: Routing) {
     return (await this.saveExperience(roleId, body, title, 'zh', routing)).id
   }
-  private async saveExperience(roleId: string, body: string, title?: string, locale: 'en' | 'zh' = 'zh', routing: Routing = {}) {
+  private async saveExperience(roleId: string, body: string, title: string, locale: 'en' | 'zh', routing: Routing) {
+    const fields = memoryWriteFields.parse({ title, ...routing })
     const content = text.parse(body)
     const ref = { roleId: fileId.parse(roleId), memoryId: 'note-' + digest(content).slice(0, 32) }
     const role = await this.roles.readDocument({ roleId })
     if (!role && !this.current(roleId).length) throw new Error('Role not found')
     const current = await this.roles.readDocument(ref)
     const entry = current && parseMarkdown(current.text, memoryMeta, ref.memoryId, 'memory.md')
-    const sameRouting = (meta: Routing) => (routing.when === undefined || meta.when === routing.when) &&
-      (routing.load === undefined || meta.load === routing.load)
+    const sameRouting = (meta: Pick<MemoryMeta, 'when' | 'load'>) =>
+      fields.when === meta.when && fields.load === meta.load
     if (entry && !sameRouting(entry.meta))
       throw new Error('This experience already exists with different loading settings. Revise the existing entry.')
     if (entry && entry.body !== content)
       throw new Error('This experience was edited. Review the existing entry.')
     const meta = {
       id: ref.memoryId,
-      title: title ?? Array.from(content.split('\n')[0]).slice(0, 80).join(''),
-      ...routing,
+      ...fields,
       scope: 'role_long_term',
       createdAt: new Date().toISOString(),
     }
@@ -336,11 +335,7 @@ export class TrainingRuntime {
               snapshot = await loadSnapshot()
               throw new Error('The experience changed. Check the updated role profile before editing.')
             }
-            const meta = {
-              ...current.meta, title,
-              ...(when !== undefined && { when }),
-              ...(load !== undefined && { load }),
-            }
+            const meta = { ...current.meta, title, when, load }
             checkCoachingEdit('when', current.meta.when, meta.when, locale)
             checkCoachingEdit('title', current.meta.title, title, locale)
             checkCoachingEdit('memory body', current.body, body, locale)

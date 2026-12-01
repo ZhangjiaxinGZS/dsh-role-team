@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { splitMemories } from '../src/shared/memory-layering.js'
+import { splitMemories, memoriesNeedingMigration } from '../src/shared/memory-layering.js'
 import { memoryMeta, type MemoryMeta } from '../src/shared/index.js'
 
 const card = (id: string, body: string, load?: MemoryMeta['load']) => ({
@@ -20,4 +20,11 @@ it('M4 validates optional routing fields without changing legacy metadata', () =
   expect(memoryMeta.parse({ ...legacy, when: '  after approval  ' }).when).toBe('after approval')
   for (const when of ['', 'one\ntwo', 'x'.repeat(201)]) expect(memoryMeta.safeParse({ ...legacy, when }).success).toBe(false)
   expect(memoryMeta.safeParse({ ...legacy, load: 'sometimes' }).success).toBe(false)
+})
+
+it('migrates missing routing regardless of card size, position or inline budget', () => {
+  const memories = [card('small', 'a'), card('large', 'b'.repeat(5000), 'always'),
+    card('when-only', 'c'), card('on-demand', 'd', 'on_demand'), card('complete', 'e', 'always')]
+  memories[2].meta.when = memories[4].meta.when = 'Review'
+  expect(memoriesNeedingMigration(memories).map(m => m.meta.id)).toEqual(['small', 'large', 'when-only', 'on-demand'])
 })

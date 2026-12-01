@@ -1,3 +1,4 @@
+import { MigrationGate, missingCards, type MigrationRole } from './MigrationGate.js'
 import { UpdateNotice } from './UpdateNotice.js'
 import { useNavigation } from './navigation.js'
 import { Button, IconPanelLeftOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -26,10 +27,16 @@ export function PreviewToggle({ preview }: { preview: WorkspacePreview }) {
 }
 
 export function App() {
+  const [generation, refresh] = useState(0)
+  return <RoleWorkspace key={generation} recheck={() => refresh(g => g + 1)} />
+}
+
+function RoleWorkspace({ recheck }: { recheck: () => void }) {
+  const [migration, setMigration] = useState<MigrationRole[]>()
   const { call, t, preview } = useUi(),
     [view, open] = useNavigation('page')
   const [buffers] = useState(() => new Map()),
-    names = useRef(new Map<string, { name: string; revision: number; empty: boolean }>())
+    names = useRef(new Map<string, { name: string; revision: number; empty: boolean; missing: MigrationRole['missing'] }>())
   const [sessions] = useState(() => new WorkspaceSessions())
   useEffect(() => () => sessions.clear(), [sessions])
   const catalog = useLoad(
@@ -47,6 +54,7 @@ export function App() {
                 name: snap.role.meta.name,
                 revision: f.publishedRevision,
                 empty: !snap.role.body.trim(),
+                missing: missingCards(snap),
               })
             }
             name = names.current.get(f.roleId)!.name
@@ -56,18 +64,19 @@ export function App() {
             name,
             revision: f.publishedRevision,
             error: f.error,
+            missing: f.publishedRevision ? names.current.get(f.roleId)!.missing : [],
             empty: names.current.get(f.roleId)?.empty,
           }
         }),
       )
-      const catalog = new Map<string, LibraryRole & { trainingSessionIds: string[] }>(
+      const catalog = new Map<string, LibraryRole & MigrationRole & { trainingSessionIds: string[] }>(
         rows.map(row => [row.id, { ...row, trainingSessionIds: [] }]),
       )
       for (const training of trainings) {
         const { roleId, sessionId } = training
         let row = catalog.get(roleId)
         if (!row) {
-          row = { id: roleId, name: roleId, revision: null, trainingSessionIds: [] }
+          row = { id: roleId, name: roleId, revision: null, trainingSessionIds: [], missing: [] }
           catalog.set(roleId, row)
         }
         row.trainingSessionIds.push(sessionId)
@@ -75,7 +84,7 @@ export function App() {
       }
       return Array.from(catalog.values())
     },
-    6000,
+    migration ? 0 : 6000,
   )
   // Catalog refresh also catches deletions and replacements from another window.
   const previousCatalog = useRef(catalog.data)
@@ -91,6 +100,14 @@ export function App() {
     }
     previousCatalog.current = catalog.data
   }, [catalog.data, sessions])
+  const needed = catalog.data?.filter(r => r.missing.length)
+  useEffect(() => {
+    if (!migration && needed?.length) setMigration(needed)
+  }, [catalog.data, migration])
+  if (migration || needed?.length) return <MigrationGate initial={migration ?? needed!} enter={recheck} />
+  if (!catalog.data) return <main className="rt-app" aria-busy={!catalog.error}>
+    {catalog.error ? <><Notice>{catalog.error}</Notice><button onClick={catalog.refresh}>{t('retry')}</button></> : t('loading')}
+  </main>
   return (
     <main className="rt-app">
       <header className="rt-top" data-window-drag>

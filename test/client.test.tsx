@@ -549,6 +549,9 @@ it('saves an experience with no status to choose', async () => {
   harness(call).mount(<DocumentEditor file={file} initial={null} changed={() => {}} />)
   expect(screen.getAllByRole('combobox')).toEqual([screen.getByLabelText(en.ui.memoryLoad)])
   fireEvent.change(screen.getByLabelText(en.ui.memoryTitle), { target: { value: 'Review habit' } })
+  expect((screen.getByText(en.ui.save) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.change(screen.getByLabelText(en.ui.memoryWhen), { target: { value: 'At review time' } })
+  fireEvent.change(screen.getByLabelText(en.ui.memoryLoad), { target: { value: 'always' } })
   fireEvent.click(screen.getByText(en.ui.save))
   await screen.findByText(en.ui.saved)
   expect(call.mock.calls[0][1]).toMatchObject({
@@ -588,7 +591,7 @@ it('keeps team seat sessions alive across workspace switches and releases them o
     return <Provider {...props} />
   }
   const view = h.mount(<App />)
-  fireEvent.click(screen.getByRole('button', { name: en.ui.teams }))
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.teams }))
   fireEvent.click(await screen.findByRole('button', { name: 'alpha' }))
   await screen.findByText('stream:alpha-session')
   fireEvent.click(within(screen.getByLabelText(en.ui.teamsList)).getByRole('button', { name: 'beta' }))
@@ -697,7 +700,7 @@ it('shows native activity for library roles and acknowledges only the open train
   const h = harness(call)
   const update = trainingStatus(h.ui)
   h.mount(<App />)
-  fireEvent.click(screen.getByRole('button', { name: en.ui.library }))
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.library }))
   await screen.findByText('stream:writing')
   const button = screen.getByTitle('legacy')
   const dot = within(button)
@@ -755,7 +758,7 @@ it('preserves a pasted image on A → B → A and releases a deleted background 
   }
   h.ui.chat = () => <Composer />
   const view = h.mount(<App />)
-  fireEvent.click(screen.getByRole('button', { name: en.ui.library }))
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.library }))
   const image = new File(['image'], 'pending.png', { type: 'image/png' })
   fireEvent.paste(await screen.findByLabelText('s-draft-a'), { clipboardData: { files: [image] } })
   fireEvent.click(screen.getByTitle('draft-b'))
@@ -840,8 +843,8 @@ it('refreshes the role indicator after opening the first training and replacing 
   update('first', { running: true })
   update('replacement', { pendingInteraction: { kind: 'approval' } })
   h.mount(<App />)
-  fireEvent.click(screen.getByRole('button', { name: en.ui.library }))
-  const dot = within(await screen.findByTitle('designer'))
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.library }))
+  const dot = within(await within(screen.getByRole('complementary', { name: en.ui.rolesList })).findByTitle('designer'))
   expect(await dot.findByRole('img', { name: en.ui.seatWorking })).toBeTruthy()
   fireEvent.click(await screen.findByRole('button', { name: en.ui.newTraining }))
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: en.ui.confirm }))
@@ -877,7 +880,7 @@ it('starts coaching immediately without a team debrief entry', async () => {
   expect(screen.queryByRole('button', { name: en.ui.debrief })).toBeNull()
 })
 
-it('records a plain-language experience with one field, including for a legacy training-only role', async () => {
+it('requires a title and trigger for a plain-language experience, including for a legacy training-only role', async () => {
   const changed = vi.fn()
   const call = vi.fn(async (method: string) => (method === 'rememberExperience' ? 'note-id' : null))
   harness(call).mount(<Documents roleId="scout" revision={null} changed={changed} />)
@@ -885,9 +888,12 @@ it('records a plain-language experience with one field, including for a legacy t
   fireEvent.change(screen.getByLabelText(en.ui.experienceBody), {
     target: { value: '  Check the source.  ' },
   })
+  expect((screen.getByRole('button', { name: en.ui.remember }) as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.change(screen.getByLabelText(en.ui.memoryTitle), { target: { value: 'Source check' } })
+  fireEvent.change(screen.getByLabelText(en.ui.memoryWhen), { target: { value: 'Review' } })
   fireEvent.click(screen.getByRole('button', { name: en.ui.remember }))
   await waitFor(() => expect(changed).toHaveBeenCalledOnce())
-  expect(call).toHaveBeenCalledWith('rememberExperience', { roleId: 'scout', body: 'Check the source.' })
+  expect(call).toHaveBeenCalledWith('rememberExperience', { roleId: 'scout', title: 'Source check', when: 'Review', load: 'on_demand', body: 'Check the source.' })
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(screen.queryByText(en.ui.savedDirty)).toBeNull()
   expect(screen.queryByLabelText(en.ui.memoryTitle)).toBeNull()
@@ -1124,7 +1130,8 @@ it('chains split-view scrolling and gives the full profile a single scroll surfa
     fireEvent.click(screen.getByRole('button', { name: en.ui.expandProfile }))
     expect(getComputedStyle(box).maxHeight).toBe('none')
     expect(getComputedStyle(box).overflow).toBe('visible')
-    expect(getComputedStyle(box.closest('.rt-docs')!).overflow).toBe('auto')
+    expect(getComputedStyle(box.closest('.rt-docs')!).overflowX).toBe('hidden')
+    expect(getComputedStyle(box.closest('.rt-docs')!).overflowY).toBe('auto')
     const lessons = screen.getByRole('heading', { name: en.ui.memories })
     expect(box.compareDocumentPosition(lessons) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   } finally { style.remove() }
@@ -1182,7 +1189,7 @@ it('reads fresh seat and task owner labels when returning from a role library re
   let name = 'Reviewer', revision = 1
   const call = vi.fn(async (method: string, input: any) => {
     if (method === 'listRoles') return [{ roleId: lead.roleId, publishedRevision: revision }]
-    if (method === 'readSnapshot') return { role: { meta: { name }, body: 'Check the draft' } }
+    if (method === 'readSnapshot') return { role: { meta: { name }, body: 'Check the draft' }, memories: [] }
     if (method === 'readDocument') return {
       text: serializeMarkdown({ id: lead.roleId, name }, 'Check the draft'), hash: 'f'.repeat(64),
     }
@@ -1205,15 +1212,15 @@ it('reads fresh seat and task owner labels when returning from a role library re
     return ref
   }
   h.mount(<App />)
-  fireEvent.click(screen.getByRole('button', { name: en.ui.teams }))
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.teams }))
   const chip = () => document.querySelector('.rt-chip[data-seat="reviewer"] .rt-seat-name')
   await waitFor(() => expect(chip()?.textContent).toBe('Reviewer'))
-  fireEvent.click(screen.getByRole('button', { name: en.ui.library }))
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.library }))
   fireEvent.click(await screen.findByRole('button', { name: en.ui.edit }))
   fireEvent.change(screen.getByLabelText(en.ui.name), { target: { value: 'Copy editor' } })
   fireEvent.click(screen.getByRole('button', { name: en.ui.save }))
   await screen.findByRole('button', { name: 'Copy editor' })
-  fireEvent.click(screen.getByRole('button', { name: en.ui.teams }))
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.teams }))
   await waitFor(() => expect(chip()?.textContent).toBe('Copy editor'))
   expect(screen.getByRole('button', { name: run.title }).getAttribute('aria-current')).toBe('page')
   fireEvent.click(screen.getByRole('button', { name: en.ui.teamPanel }))
@@ -1233,7 +1240,7 @@ it('restores the last role, role view, page and team after leaving the panel', a
   const call = vi.fn(async (method: string, input: any) => {
     if (method === 'listRoles')
       return ['Writer', 'Editor'].map((roleId) => ({ roleId, publishedRevision: 1 }))
-    if (method === 'readSnapshot') return { role: { meta: { name: input }, body: 'role' } }
+    if (method === 'readSnapshot') return { role: { meta: { name: input }, body: 'role' }, memories: [] }
     if (method === 'listTeams') return runs
     if (method === 'getTeam')
       return { run: runs.find((r) => r.runId === input.runId), seats: [seat(input.runId, null)] }
@@ -1244,10 +1251,10 @@ it('restores the last role, role view, page and team after leaving the panel', a
   })
   const h = harness(call)
   let panel = h.mount(<App />)
-  fireEvent.click(screen.getByRole('button', { name: en.ui.teams }))
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.teams }))
   fireEvent.click(await screen.findByRole('button', { name: 'South' }))
   await screen.findByText('Trajectory:South-session')
-  fireEvent.click(screen.getByRole('button', { name: en.ui.library }))
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.library }))
   fireEvent.click(await screen.findByRole('button', { name: 'Editor' }))
   fireEvent.click(await screen.findByText('Trajectory:Editor-session'))
   expect(h.openView).toHaveBeenCalledWith('trajectory', 'Editor-session-nested')
@@ -1262,7 +1269,7 @@ it('restores the last role, role view, page and team after leaving the panel', a
   await screen.findByRole('button', { name: en.ui.restoreSplit })
   expect(screen.getByRole('button', { name: 'Editor' }).getAttribute('aria-current')).toBe('page')
   expect(profileView()).toBe('settingsOnly')
-  fireEvent.click(screen.getByRole('button', { name: en.ui.teams }))
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.teams }))
   await screen.findByText('Trajectory:South-session')
   panel.unmount()
   h.mount(<App />)
@@ -2836,6 +2843,7 @@ it('shows a newer release in the app header and remembers dismissal for that ver
   const call = vi.fn(async (method: string) => method === 'checkUpdate' ? response() : [])
   const { mount } = harness(call)
   const view = mount(<App />)
+  await screen.findByRole('heading', { name: en.ui.title })
   const header = within(view.container.querySelector('.rt-top')!)
   fireEvent.click(await header.findByRole('button', { name: 'Update available v1.4.1' }))
   const dialog = within(screen.getByRole('dialog', { name: en.ui.updateTitle }))
@@ -2922,7 +2930,7 @@ it('offers team review chips only in coaching inputs and replays them distinctly
   expect(view.container.textContent).toBe(raw)
 })
 
-it('M4 displays, edits and clears loading settings on a legacy Markdown memory', async () => {
+it('M4 displays legacy loading settings and requires complete routing for edits on a legacy Markdown memory', async () => {
   const meta = { id: 'lesson', title: 'Claim form', scope: 'role_long_term', createdAt: '2026-06-01T00:00:00Z' }
   let file = { text: serializeMarkdown(meta, 'Sign here'), hash: 'a'.repeat(64) }
   const call = vi.fn(async (method: string, input: { memoryId?: string; text?: string }) => {
@@ -2946,72 +2954,190 @@ it('M4 displays, edits and clears loading settings on a legacy Markdown memory',
   fireEvent.change(screen.getByLabelText(en.ui.memoryWhen), { target: { value: 'Filing a claim' } })
   expect(screen.queryByText(en.ui.memoryWhenHint)).toBeNull()
   fireEvent.click(screen.getByText(en.ui.save))
-  await screen.findByText(en.ui.memoryOnDemand + ' · ' + en.ui.memoryWhen + ': Filing a claim')
+  await screen.findByText(en.ui.memoryWhen + ' · Filing a claim')
+  expect(screen.getByText(en.ui.memoryOnDemand)).toBeTruthy()
   expect(file.text).toContain('load: on_demand')
   expect(file.text).toContain('when: Filing a claim')
   await open()
-  fireEvent.change(screen.getByLabelText(en.ui.memoryLoad), { target: { value: '' } })
+  expect(screen.queryByRole('option', { name: en.ui.memoryAuto })).toBeNull()
   fireEvent.change(screen.getByLabelText(en.ui.memoryWhen), { target: { value: '' } })
   fireEvent.click(screen.getByText(en.ui.save))
-  await screen.findByText(en.ui.memoryAuto)
-  expect(file.text).not.toMatch(/^(load|when):/m)
+  expect((screen.getByText(en.ui.save) as HTMLButtonElement).disabled).toBe(true)
+  expect(file.text).toContain('when: Filing a claim')
 })
 
-it.each([
-  { name: 'one short legacy card', cards: [{ id: 'legacy' }], shown: false },
-  { name: 'explicit on-demand card with a trigger', cards: [{ id: 'narrow', load: 'on_demand', when: 'Filing claims' }], shown: false },
-  { name: 'oversized always card', cards: [{ id: 'core', load: 'always', length: 4000 }], shown: false },
-  { name: 'explicit on-demand card without a trigger', cards: [{ id: 'narrow', load: 'on_demand' }], shown: true },
-  { name: 'auto overflow without a trigger', cards: [{ id: 'legacy', length: 3000 }], shown: true },
-  { name: 'auto overflow with a trigger', cards: [{ id: 'legacy', length: 3000, when: 'Filing claims' }], shown: false },
-])('shows the coaching reminder only for missing on-demand triggers: $name', async ({ cards, shown }) => {
-  const files = new Map(cards.map(({ id, ...fields }: { id: string; length?: number; load?: string; when?: string }) => {
-    const { length = 5, ...routing } = fields
-    return [id, { text: serializeMarkdown({ id, title: id, scope: 'role_long_term',
-      createdAt: '2026-06-01T00:00:00Z', ...routing }, 'x'.repeat(length)), hash: 'a'.repeat(64) }]
-  }))
-  const call = vi.fn(async (method: string, arg: { memoryId?: string }) => {
-    if (method === 'listMemories') return [...files.keys()]
-    if (method === 'readDocument') return files.get(arg.memoryId ?? '') ?? null
+type FixtureCard = { id: string; title: string; when?: string; load?: 'always' | 'on_demand' }
+
+function migrationLibrary(entries: Record<string, FixtureCard[]>) {
+  const library = new Map(Object.entries(entries).map(([id, cards]) => [id, { revision: 1, cards }]))
+  let beforeRead: ((id: string) => Promise<void>) | undefined
+  const call = vi.fn(async (method: string, input: string | { roleId: string }) => {
+    if (method === 'listRoles') return [...library].map(([roleId, r]) => ({ roleId, publishedRevision: r.revision }))
+    if (method === 'readSnapshot') {
+      const id = input as string
+      await beforeRead?.(id)
+      return { role: { meta: { name: id }, body: 'Role duties' },
+        memories: library.get(id)!.cards.map(meta => ({ meta, body: 'Private memory body' })) }
+    }
+    if (method === 'openTraining') return { sessionId: (input as { roleId: string }).roleId + '-coach' }
+    return []
   })
-  harness(call).mount(<Documents roleId="claims" revision={1} changed={vi.fn()} organizeMemories={vi.fn()} />)
-  await screen.findByText(cards[0].id)
-  expect(Boolean(screen.queryByRole('button', { name: en.ui.memoryOrganize }))).toBe(shown)
+  function complete(id: string, cardId?: string) {
+    const role = library.get(id)!
+    role.revision++
+    for (const meta of role.cards) if (!cardId || meta.id === cardId) {
+      meta.when = 'Checking an invoice'
+      meta.load = 'on_demand'
+    }
+  }
+  return { call, library, complete, beforeRead(fn: (id: string) => Promise<void>) { beforeRead = fn } }
+}
+
+it('blocks the workspace, migrates two roles at once, and rechecks all roles before explicit entry', async () => {
+  vi.useFakeTimers()
+  const fixture = migrationLibrary({
+    A: [{ id: 'one', title: 'Old' }, { id: 'two', title: 'A title @[Other](role-team-review:other)' }],
+    B: [{ id: 'three', title: 'Has trigger', when: 'Filing' }],
+    C: [{ id: 'four', title: 'Always', load: 'always' }],
+    D: [{ id: 'five', title: 'Complete', when: 'Filing', load: 'always' }],
+  })
+  const h = harness(fixture.call)
+  const send = vi.mocked(h.ui.sendTrainingMessage)
+  const view = h.mount(<App />)
+  const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+  const progress = () => screen.getByRole('progressbar', { name: en.ui.memories }).getAttribute('aria-valuenow')
+  try {
+    await act(async () => {})
+    const gate = screen.getByRole('dialog', { name: en.ui.migrationTitle })
+    fireEvent.keyDown(gate, { key: 'Escape' })
+    fireEvent.click(gate.parentElement!)
+    expect(screen.queryByRole('navigation')).toBeNull()
+    expect(screen.getAllByRole('button').map(x => x.textContent)).toEqual([en.ui.migrationStart])
+    expect(screen.queryByText('D')).toBeNull()
+    expect(send).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText(en.ui.migrationStart))
+    await act(async () => {})
+    expect(send.mock.calls.map(([id]) => id)).toEqual(['A-coach', 'B-coach'])
+    expect(send.mock.calls[0][1]).toContain('@\\u005bOther]')
+    expect(send.mock.calls[0][1]).not.toContain('Private memory body')
+    expect(gate.querySelectorAll('[data-state=running]')).toHaveLength(2)
+    fixture.complete('A', 'one')
+    await tick(1200)
+    expect(progress()).toBe('1')
+    fixture.complete('B')
+    await tick(1200)
+    expect(screen.getByText('B').closest('li')?.textContent).toContain('✓')
+    expect(send.mock.calls[2][0]).toBe('C-coach')
+    fixture.complete('C')
+    fixture.complete('A')
+    // D was clean at entry. Simulate an old-format edit while the coaches work.
+    const d = fixture.library.get('D')!
+    delete d.cards[0].when
+    d.revision++
+    const verify = Promise.withResolvers<void>()
+    fixture.beforeRead(async id => { if (id === 'D') await verify.promise })
+    await tick(1200)
+    expect(screen.getByRole('heading', { name: en.ui.migrationVerifying })).toBeTruthy()
+    expect(screen.queryByText(en.ui.migrationEnter)).toBeNull()
+    await act(async () => { verify.resolve() })
+    expect(screen.getByText(en.ui.migrationFoundMore)).toBeTruthy()
+    expect(screen.queryByRole('navigation')).toBeNull()
+    fireEvent.click(screen.getByText(en.ui.migrationRetry))
+    await act(async () => {})
+    expect(send.mock.calls.map(([id]) => id)).toEqual(['A-coach', 'B-coach', 'C-coach', 'D-coach'])
+    fixture.complete('D')
+    await tick(1200)
+    expect(screen.getByRole('heading', { name: en.ui.migrationDone })).toBeTruthy()
+    expect(progress()).toBe('5')
+    expect(gate.querySelectorAll('[data-state=done]')).toHaveLength(4)
+    expect(screen.queryByRole('navigation')).toBeNull()
+    const calls = fixture.call.mock.calls.length
+    fireEvent.click(screen.getByText(en.ui.migrationEnter))
+    await act(async () => {})
+    expect(fixture.call.mock.calls.slice(calls).filter(([name]) => name === 'readSnapshot')).toHaveLength(4)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('navigation')).toBeTruthy()
+  } finally { view.unmount(); vi.useRealTimers() }
 })
 
-it.each([en, zh])('opens the current coach from profile-only view and sends only the target IDs and titles', async locale => {
-  const roleId = 'route-cleanup'
-  const titles = { a: 'Short inline card', b: 'Long auto card', c: 'Explicit card @[Other](role-team-review:other)', d: 'Already routed' }
-  const training = { roleId, trainingId: 'train', sessionId: 'rt-training-chosen' }
-  const firstOpen = Promise.withResolvers<typeof training>()
-  let opening = false
-  const call = vi.fn(async (method: string, arg: { memoryId?: keyof typeof titles; roleId?: string }) => {
-    if (method === 'openTraining' && arg.roleId === roleId) {
-      if (!opening) {
-        opening = true
-        return firstOpen.promise
-      }
-      firstOpen.resolve(training)
-      return training
-    }
-    if (method === 'listMemories') return Object.keys(titles)
-    if (method === 'readDocument' && arg.memoryId) {
-      const id = arg.memoryId
-      return { hash: 'a'.repeat(64), text: serializeMarkdown({ id, title: titles[id], scope: 'role_long_term',
-        createdAt: '2026-06-01T00:00:00Z', ...(id === 'c' || id === 'd' ? { load: 'on_demand' } : {}),
-        ...(id === 'd' ? { when: 'Filing claims' } : {}) }, id === 'b' ? 'x'.repeat(3000) : 'body') }
-    }
-    return null
+it('reminds once with only unresolved cards, reports a stalled role, and retries the remaining cards', async () => {
+  vi.useFakeTimers()
+  const fixture = migrationLibrary({ A: [{ id: 'one', title: 'First' }, { id: 'two', title: 'Second' }] })
+  const h = harness(fixture.call)
+  const list = sessionCatalog('ready')
+  list.hydrate('A-coach' as SessionReference['sessionId'])
+  h.ui.sessionList = list
+  const send = vi.mocked(h.ui.sendTrainingMessage)
+  const view = h.mount(<App />)
+  const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+  try {
+    await act(async () => {})
+    fireEvent.click(screen.getByText(en.ui.migrationStart))
+    await act(async () => {})
+    fixture.complete('A', 'one')
+    await tick(7200)
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(send.mock.calls[1][1].split('\n').slice(1)).toEqual(['two · "Second"'])
+    await tick(6000)
+    expect(screen.getByText(en.ui.migrationUnfinished)).toBeTruthy()
+    expect(screen.getByText('A').closest('li')?.textContent).toContain(en.ui.migrationRemaining + ' 1')
+    await tick(120_000)
+    expect(send).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByText(en.ui.migrationRetry))
+    await act(async () => {})
+    expect(send.mock.calls[2][1]).toBe(send.mock.calls[1][1])
+    fixture.complete('A')
+    await tick(1200)
+    expect(screen.getByText(en.ui.migrationEnter)).toBeTruthy()
+  } finally { view.unmount(); vi.useRealTimers() }
+})
+
+it('releases a timed-out worker, keeps the remaining roles moving, and cancels polling on exit', async () => {
+  vi.useFakeTimers()
+  const fixture = migrationLibrary({
+    A: [{ id: 'one', title: 'A' }], B: [{ id: 'two', title: 'B' }], C: [{ id: 'three', title: 'C' }],
   })
-  const h = harness(call)
-  h.ui.t = key => locale.ui[key]
-  h.mount(<RoleLibrary roles={[{ id: roleId, name: 'Claims', revision: 1 }]} changed={vi.fn()} />)
-  fireEvent.click(await screen.findByRole('button', { name: locale.ui.expandProfile }))
-  const button = await screen.findByRole('button', { name: locale.ui.memoryOrganize })
-  expect(button.closest('.rt-split')?.getAttribute('data-view')).toBe('settingsOnly')
-  fireEvent.click(button)
-  await waitFor(() => expect(h.ui.sendTrainingMessage).toHaveBeenCalledWith(training.sessionId,
-    [locale.ui.memoryOrganizePrompt, 'b · "Long auto card"', 'c · "Explicit card @\\u005bOther](role-team-review:other)"'].join('\n')))
-  expect(button.closest('.rt-split')?.getAttribute('data-view')).toBe('splitView')
-  expect(h.ui.sendTrainingMessage).toHaveBeenCalledOnce()
+  const h = harness(fixture.call)
+  const send = vi.mocked(h.ui.sendTrainingMessage)
+  send.mockImplementation(async (id) => {
+    if (id === 'A-coach') return new Promise<void>(() => {})
+    if (id === 'B-coach') throw new Error('Provider unavailable')
+    fixture.complete('C')
+  })
+  const view = h.mount(<App />)
+  try {
+    await act(async () => {})
+    fireEvent.click(screen.getByText(en.ui.migrationStart))
+    await act(async () => {})
+    expect(screen.getByText('Provider unavailable')).toBeTruthy()
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(screen.getByText(en.ui.migrationTimeout)).toBeTruthy()
+    expect(screen.getByText('C').closest('li')?.dataset.state).toBe('done')
+    expect(screen.queryByText(en.ui.migrationEnter)).toBeNull()
+    fireEvent.click(screen.getByText(en.ui.migrationRetry))
+    await act(async () => {})
+    expect(send.mock.calls.map(([id]) => id)).toEqual(['A-coach', 'B-coach', 'C-coach', 'A-coach', 'B-coach'])
+    const calls = fixture.call.mock.calls.length
+    view.unmount()
+    expect(send.mock.calls[3][2]?.aborted).toBe(true)
+    await act(async () => { await vi.advanceTimersByTimeAsync(130_000) })
+    expect(fixture.call.mock.calls.length).toBe(calls)
+  } finally { view.unmount(); vi.useRealTimers() }
+})
+
+it('keeps badges in a separate row and shows a title already present in the body only once', async () => {
+  const call = vi.fn(async (method: string, input: { memoryId?: string }) => {
+    if (method === 'listMemories') return ['first', 'second']
+    if (method !== 'readDocument' || !input.memoryId) return null
+    const id = input.memoryId
+    return { text: serializeMarkdown({ id, title: id, scope: 'role_long_term', createdAt: '2026-06-01T00:00:00Z',
+      load: 'always', when: 'Filing' }, id === 'first' ? 'first\nMore detail' : 'Different body'), hash: 'a'.repeat(64) }
+  })
+  const view = harness(call).mount(<Documents roleId="editor" revision={1} changed={vi.fn()} />)
+  await screen.findByText('Different body')
+  const [first, second] = Array.from(view.container.querySelectorAll('.rt-experience-card'))
+  expect(first.querySelector('strong')).toBeNull()
+  expect(second.querySelector('strong')?.textContent).toBe('second')
+  expect(second.querySelector('strong')?.nextElementSibling?.className).toBe('rt-memory-meta')
+  expect(first.querySelector('.rt-memory-meta small')?.textContent).toBe(en.ui.memoryAlways)
 })
