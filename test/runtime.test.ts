@@ -1422,7 +1422,7 @@ it.each(['disabled', 'global', 'preset'])('admits targeted interrupts only for c
     expect(observed).not.toHaveBeenCalled()
     const result = await tool(root.id, 'interrupt_agent', { agent: 'branch/leaf' }, admissions)
     expect(result.value, JSON.stringify(result))
-      .toEqual({ accepted: true, settled: false })
+      .toEqual({ accepted: true })
     expect(observed.mock.calls.map(([id]) => id)).toEqual([leaf.currentSessionId])
     const checked = new Set<string>()
     model.pause = async req => {
@@ -1436,7 +1436,7 @@ it.each(['disabled', 'global', 'preset'])('admits targeted interrupts only for c
         expect(allowed.view(caller).has('interrupt_agent')).toBe(isManager)
         expect((await tool(caller.id, 'interrupt_agent', { agent: target }, allowed)).isError).toBe(true)
         if (isManager) expect((await tool(caller.id, 'interrupt_agent', { agent: 'branch/leaf' }, allowed)).value)
-          .toEqual({ accepted: true, settled: false })
+          .toEqual({ accepted: true })
         checked.add(caller.id)
       } finally { allowed.dispose() }
     }
@@ -1493,7 +1493,7 @@ it.each(['native', 'ptc'])('stops an in-flight publish before immediate correcti
     await started.promise
     if (mode === 'ptc') {
       model.program = 'const r = await tools.interrupt_agent({agent:"writer"}); ' +
-        'if (r.accepted !== true || r.settled !== true) throw Error("Target did not settle"); ' +
+        'if (r.accepted !== true) throw Error("Interrupt was not accepted"); ' +
         'await tools.send_message({agent:"writer", message:"Save only a draft"})'
       await prompt(root.id, 'Stop the writer and send revised instructions')
       expect(events.filter(e => e.type === 'tool/ptc-dispatch').map(e => [e.data.name, e.data.isError]))
@@ -1504,7 +1504,7 @@ it.each(['native', 'ptc'])('stops an in-flight publish before immediate correcti
       try {
         const result = await tool(root.id, 'interrupt_agent', { agent: 'writer' }, set)
         expect(result.value, JSON.stringify(result))
-          .toEqual({ accepted: true, settled: true })
+          .toEqual({ accepted: true })
         expect((await tool(root.id, 'send_message', { agent: 'writer', message: correction })).isError).toBe(false)
       } finally { set.dispose() }
     }
@@ -1515,42 +1515,98 @@ it.each(['native', 'ptc'])('stops an in-flight publish before immediate correcti
   expect(JSON.stringify(request(writer.currentSessionId).messages)).toContain(correction)
 })
 
-it('releases the interrupt caller when its wait is cancelled while the child is still settling', async () => {
-  const { run } = await newTeam('Cancel wait')
+it('honors caller cancellation before dispatching an interrupt', async () => {
+  const { run } = await newTeam('Cancelled request')
   const root = ctx.agents.get(run.rootSessionId as SessionId)!
-  const member = await service.addMember({ runId: run.runId, roleId })
+  const writer = await service.addMember({ runId: run.runId, roleId })
+  const set = await root.ctx.tools.resolve({ agent: root,
+    modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })
+  const interrupt = vi.spyOn(ctx.subagents, 'interrupt')
+  try {
+    expect(set.view(root).has('interrupt_agent')).toBe(true)
+    const result = tool(root.id, 'interrupt_agent', { agent: writer.currentSessionId }, set,
+      AbortSignal.abort(new Error('Caller cancelled')))
+    expect(await result.then(r => r.isError, () => true)).toBe(true)
+    expect(interrupt).not.toHaveBeenCalled()
+  } finally { interrupt.mockRestore(); set.dispose() }
+})
+
+it.each([
+  { name: 'returns while a slow tool ignores cancellation and wakes the member after it finishes', cancellable: false },
+  { name: 'preserves an unread message and delivers the redirection after cancelling publication', cancellable: true },
+])('$name', async ({ cancellable }) => {
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const publish = new EventTarget()
+  let published = false, toolFinished = false
+  ctx.tools.register({
+    name: 'member_work', description: 'Perform the assigned work',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'boolean' }, render: () => [] },
+    execute: async (_, exec) => {
+      started.resolve()
+      try {
+        if (cancellable) {
+          await once(publish, 'commit', { signal: exec.signal })
+          published = true
+        }
+        return true
+      } finally {
+        // Hold the slow tool (or its cancellation cleanup) until after the new instruction is admitted.
+        await release.promise
+        toolFinished = true
+      }
+    },
+  })
+  const { run } = await newTeam('Redirect in flight')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const writer = await service.addMember({ runId: run.runId, roleId, displayName: 'writer' })
   await ctx.subagents.waitForTreeWork(root)
   await root.whenIdle()
-  const running = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
+  const events: SessionEvent[] = []
+  ctx.on('session/event', (session, event) => { if (session.id === writer.currentSessionId) events.push(event) })
   model.pause = async req => {
-    if (req.sessionId === member.currentSessionId) { running.resolve(); await release.promise }
+    if (req.sessionId !== writer.currentSessionId) return
+    model.pause = undefined
+    model.nextTool = { name: 'member_work' }
   }
-  const controller = new AbortController()
+  const old = 'Keep the reference number in the draft'
+  const revised = 'Switch to draft only'
+  const send = (message: string) => tool(root.id, 'send_message', { agent: 'writer', message })
   const set = await root.ctx.tools.resolve({ agent: root,
-    modelSelection: { provider: 'fixture', model: 'fixture' }, signal: controller.signal })
+    modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })
   try {
-    await service.promptSeat({ seatId: member.seatId, generation: 1, delivery: 'queue',
-      requestId: crypto.randomUUID(), text: 'Begin work' })
-    await running.promise
-    const waiting = Promise.withResolvers<void>()
-    const live = ctx.agents.get(member.currentSessionId as SessionId)!
-    const idle = vi.spyOn(live, 'whenIdle').mockImplementationOnce(() => {
-      waiting.resolve()
-      return release.promise
-    })
-    try {
-      const result = tool(root.id, 'interrupt_agent', { agent: member.currentSessionId }, set, controller.signal)
-      const failed = result.then(r => r.isError, () => true)
-      await waiting.promise
-      controller.abort(new Error('Caller cancelled while waiting'))
-      expect(await failed).toBe(true)
-    } finally { idle.mockRestore() }
+    await service.promptSeat({ seatId: writer.seatId, generation: 1, delivery: 'queue',
+      requestId: crypto.randomUUID(), text: 'Begin the release' })
+    await started.promise
+    const member = ctx.agents.get(writer.currentSessionId as SessionId)!
+    if (cancellable) {
+      expect((await send(old)).isError).toBe(false)
+      expect(JSON.stringify(member.inbox.nextStep)).toContain(old)
+    }
+    expect((await tool(root.id, 'interrupt_agent', { agent: 'writer' }, set)).value).toEqual({ accepted: true })
+    expect((await send(revised)).isError).toBe(false)
+    expect(toolFinished).toBe(false)
+    expect(JSON.stringify(member.inbox.nextTurn)).toContain(revised)
+    if (cancellable) expect(JSON.stringify(member.inbox.nextStep)).toContain(old)
   } finally {
+    publish.dispatchEvent(new Event('commit'))
     release.resolve()
     set.dispose()
-    await ctx.subagents.waitForTreeWork(root)
-    await root.whenIdle()
+  }
+  await ctx.subagents.waitForTreeWork(root)
+  await root.whenIdle()
+  expect(toolFinished).toBe(true)
+  expect(published).toBe(false)
+  const ends = events.filter(e => e.type === 'turn/end').map(e => e.data.reason.kind)
+  expect(ends[0]).toBe('aborted')
+  expect(ends.at(-1)).toBe('completed')
+  const delivered = events.filter(e => e.type === 'user/message' && e.surfaceOp === 'append')
+    .map(e => JSON.stringify(e.data))
+  const messages = JSON.stringify(request(writer.currentSessionId).messages)
+  for (const text of cancellable ? [old, revised] : [revised]) {
+    expect(delivered.filter(m => m.includes(text))).toHaveLength(1)
+    expect(messages).toContain(text)
   }
 })
 
@@ -2234,11 +2290,11 @@ it.each(['en', 'zh'] as const)('delivers the %s collaboration contract and allow
     ? ['only for action due now', 'blocker decision, agreed sample or milestone approval, final delivery',
       'only to the next actor without copying parent or lead', 'direct parent on settlement',
       'Never wake a stopped seat just to acknowledge', 'immediately to all affected seats, even those needing to resume',
-      'Never interrupt normal progress', 'one affected descendant', 'Wait for it to stop before sending revised instructions',
+      'Never interrupt normal progress', 'one affected descendant', 'Send revised instructions directly with send_message',
       'Await running members’ final reports or settlement without nudging', 'only when all relevant seats are inactive and delivery is missing']
     : ['仅需对方立即行动', '遇阻裁决、约定的校样或首阶段审批、最终交付', '只发给接棒者，本轮不抄送上级或队长',
       '宿主通知直接上级', '勿用“收到”“谢谢”唤醒', '立即通知每位受影响成员，包括需复工者',
-      '正常推进严禁打断', '停止单个受影响下属', '待其停稳再发新令',
+      '正常推进严禁打断', '停止单个受影响下属', '直接用 send_message 发送新指令',
       '仍在运行就等结束通知或终态汇报，不催促', '仅相关成员均已停工且缺交付才追问']
   for (const rule of [...contract, ...wakePolicy]) expect(system).toContain(rule)
 

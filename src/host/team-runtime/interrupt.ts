@@ -4,7 +4,6 @@ import { z } from 'zod'
 import type { Seat, TeamRuntime } from './index.js'
 
 const input = z.strictObject({ agent: z.string().min(1) })
-const receipt = z.strictObject({ accepted: z.boolean(), settled: z.boolean() })
 
 export function installInterrupt(team: TeamRuntime, agent: Agent, seat: Seat, english: boolean) {
   const denied = english ? 'Choose one active descendant in your team by its roster address.'
@@ -33,35 +32,20 @@ export function installInterrupt(team: TeamRuntime, agent: Agent, seat: Seat, en
 
   agent.ctx.tools.register({
     name: 'interrupt_agent',
-    description: english ? 'Stop one affected descendant by roster address and wait for its current work to settle.'
-      : '按花名册地址停止一名受影响下属的当前工作，并等待其停稳。',
+    description: english ? 'Request an interrupt for one affected descendant by roster address. Returns immediately.'
+      : '按花名册地址请求中断一名受影响下属的当前工作，受理后立即返回。',
     parameters: { ...z.toJSONSchema(input) },
     output: {
-      schema: { type: 'object', properties: { accepted: { type: 'boolean' }, settled: { type: 'boolean' } },
-        required: ['accepted', 'settled'], additionalProperties: false },
-      render: (_, value) => [{ type: 'text', text: receipt.parse(value).settled
-        ? (english ? 'The target has stopped. You can send the revised instruction.' : '目标已停稳，可以发送新指令。')
-        : (english ? 'Request accepted. No live target was available to wait for.' : '已受理，当时没有可等待的运行实例。') }],
+      schema: { type: 'object', properties: { accepted: { type: 'boolean' } },
+        required: ['accepted'], additionalProperties: false },
+      render: () => [{ type: 'text', text: english ? 'Interrupt request accepted.' : '中断请求已受理。' }],
     },
     execute: async (args, exec) => {
       const id = exec.agent === agent && targetId(args)
       if (!id) throw new Error(denied)
       exec.signal.throwIfAborted()
-      const live = team.native.ctx.agents.get(id)
       team.native.ctx.subagents.interrupt(id, { kind: 'ancestor', agent })
-      if (live) {
-        // Cancellation is cooperative. Let a follow-up wake the target after teardown.
-        const stopped = Promise.withResolvers<never>()
-        const abort = () => stopped.reject(exec.signal.reason)
-        exec.signal.addEventListener('abort', abort, { once: true })
-        try {
-          exec.signal.throwIfAborted()
-          await Promise.race([live.whenIdle(), stopped.promise])
-        } finally {
-          exec.signal.removeEventListener('abort', abort)
-        }
-      }
-      return { accepted: true, settled: !!live }
+      return { accepted: true }
     },
   }, { when: context => context.agent === agent && canLead() })
 
