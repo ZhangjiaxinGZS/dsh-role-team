@@ -14,6 +14,7 @@ import { NativeTeam } from './native.js'
 
 import { policyNotice } from './policy.js'
 import { TeamBriefs, briefContents, briefNotice } from './briefs.js'
+import { installInterrupt } from './interrupt.js'
 import { TeamSchedules } from './schedules.js'
 
 export type Seat = IndexRecord<'team_seats'>
@@ -554,6 +555,7 @@ export class TeamRuntime {
         this.getTeam(seat.runId).run.permissionPreset,
       )
     isolate(agent, this.roles.root, active, run.locale, seat.parentSeatId ? 'member' : 'leader')
+    installInterrupt(this, agent, seat, run.locale === 'en')
     this.briefs.install(agent, seat.runId, !seat.parentSeatId, agent.ctx, run.locale ?? 'zh')
     if (!seat.parentSeatId) agent.ctx.inject(['schedule'], scope => this.schedules.install(agent, seat.runId, scope))
     agent.ctx.on('tools/pre-execute', async (exec, next) => {
@@ -627,8 +629,8 @@ export class TeamRuntime {
         view().role.role.meta.summary,
         view().role.role.body,
         run.locale === 'en'
-          ? 'Match role-team:RUN/SEAT by stable seat ID. Clarify unclear, absent or foreign @names. /all or @Everyone means all active seats. Mentions and board entries alone send nothing. Do your part. Use send_message only for action due now (assignment, handoff, blocker decision, agreed sample or milestone approval, final delivery). Use exact addresses (lead for leader). Hand off only to the next actor without copying parent or lead. The host notifies the direct parent on settlement. Never wake a stopped seat just to acknowledge. Relay user changes immediately to all affected seats, even those needing to resume.'
-          : 'role-team:团队ID/席位ID 按花名册稳定 ID 匹配。@名 重名、缺席或跨队先澄清。/all 或 @全体成员 指全体活跃席位。标签与板项不投递。承担本职，仅需对方立即行动才用 send_message 按准确 address 派单、交接、遇阻裁决、约定的校样或首阶段审批、最终交付（队长用 lead）。交接只发给接棒者，本轮不抄送上级或队长。下属停工由宿主通知直接上级，勿用“收到”“谢谢”唤醒已停工席位。用户改令立即通知每位受影响成员，包括需复工者。',
+          ? 'Match role-team:RUN/SEAT by stable seat ID. Clarify unclear, absent or foreign @names. /all or @Everyone means all active seats. Mentions and board entries alone send nothing. Do your part. Use send_message only for action due now (assignment, handoff, blocker decision, agreed sample or milestone approval, final delivery). Use exact addresses (lead for leader). Hand off only to the next actor without copying parent or lead. The host notifies the direct parent on settlement. Never wake a stopped seat just to acknowledge. Relay user changes immediately to all affected seats, even those needing to resume. Never interrupt normal progress. Use interrupt_agent on one affected descendant only when the user stops or redirects its current work, or it is clearly off track or stuck. Wait for it to stop before sending revised instructions.'
+          : 'role-team:团队ID/席位ID 按花名册稳定 ID 匹配。@名 重名、缺席或跨队先澄清。/all 或 @全体成员 指全体活跃席位。标签与板项不投递。承担本职，仅需对方立即行动才用 send_message 按准确 address 派单、交接、遇阻裁决、约定的校样或首阶段审批、最终交付（队长用 lead）。交接只发给接棒者，本轮不抄送上级或队长。下属停工由宿主通知直接上级，勿用“收到”“谢谢”唤醒已停工席位。用户改令立即通知每位受影响成员，包括需复工者。正常推进严禁打断；仅当用户叫停、改向使在途工作作废，或成员明显跑偏、卡死时，用 interrupt_agent 停止单个受影响下属，待其停稳再发新令。',
         run.locale === 'en'
           ? 'Send scheduling requests to lead. Only the leader manages schedules. Before creating one, confirm time, zone, frequency and exact instructions explicitly with the user. On delivery execute the confirmed work and delegate as needed without rescheduling it.'
           : '定时或延时需求交队长。仅队长管理定时任务，创建前须就时间、时区、频率和具体指令获用户明确确认。定时投递后执行已确认的任务，按需委派，不得据此再次排程。',

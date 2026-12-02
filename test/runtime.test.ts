@@ -43,6 +43,8 @@ import Workspace from '@deepseek-ai/dsh-workspace'
 import Subagents from '@deepseek-ai/dsh-subagent'
 import * as Spawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import Teams from '@deepseek-ai/dsh-agent-team'
+import * as SubagentControl from '@deepseek-ai/dsh-tool-subagent-control'
+import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 import * as BoardTools from '@deepseek-ai/dsh-tool-agent-team'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { policyNotice } from '../src/host/team-runtime/policy.js'
@@ -210,12 +212,11 @@ function request(id: string) {
   expect(req, 'provider request from ' + id).toBeDefined()
   return req!
 }
-async function tool(id: string, name: string, args: Record<string, unknown>) {
+async function tool(id: string, name: string, args: Record<string, unknown>, toolSet?: ResolvedToolSet, signal = new AbortController().signal) {
   const agent = ctx.agents.get(id as SessionId)!
   expect(agent, 'live tool caller ' + id).toBeDefined()
   const batch = await ctx.tools.execute({
-    agent,
-    signal: new AbortController().signal,
+    agent, toolSet, signal,
     calls: [
       {
         type: 'tool-call',
@@ -1390,6 +1391,169 @@ it('resolves team message senders across seat generations and scopes aliases to 
   expect(await service.teamMessageSender({ sessionId: 'ordinary' })).toBeNull()
 })
 
+it.each(['disabled', 'global', 'preset'])('admits targeted interrupts only for current ancestors (host tool: %s)', async mode => {
+  if (mode === 'global') await ctx.plugin(SubagentControl)
+  if (mode === 'preset') await ctx.plugin(AgentPreset, {
+    id: 'control', plugins: [{ id: 'control', name: '@deepseek-ai/dsh-tool-subagent-control', config: { interrupt: true } }],
+  })
+  const { run } = await service.createTeam({ title: 'Interrupt authority', roleId, workspaceCwd: cwd,
+    agentPreset: mode === 'preset' ? 'control' : undefined })
+  const foreign = await newTeam('Separate team')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const resolve = (agent: typeof root) => agent.ctx.tools.resolve({ agent,
+    modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })
+  const empty = await resolve(root)
+  expect(empty.view(root).has('interrupt_agent')).toBe(false)
+  expect((await tool(root.id, 'interrupt_agent', { agent: 'lead' }, empty)).isError).toBe(true)
+  empty.dispose()
+
+  const add = (displayName: string, parentSeatId?: string) =>
+    service.addMember({ runId: run.runId, roleId, displayName, parentSeatId })
+  const branch = await add('branch')
+  const leaf = await add('leaf', branch.seatId)
+  const peer = await add('peer')
+  await ctx.subagents.waitForTreeWork(root)
+  await root.whenIdle()
+  const observed = vi.spyOn(ctx.subagents, 'interrupt')
+  const admissions = await resolve(root)
+  try {
+    for (const target of ['lead', root.id, foreign.run.rootSessionId, 'everyone', ['branch', 'peer']])
+      expect((await tool(root.id, 'interrupt_agent', { agent: target }, admissions)).isError).toBe(true)
+    expect(observed).not.toHaveBeenCalled()
+    const result = await tool(root.id, 'interrupt_agent', { agent: 'branch/leaf' }, admissions)
+    expect(result.value, JSON.stringify(result))
+      .toEqual({ accepted: true, settled: false })
+    expect(observed.mock.calls.map(([id]) => id)).toEqual([leaf.currentSessionId])
+    const checked = new Set<string>()
+    model.pause = async req => {
+      if (req.sessionId !== branch.currentSessionId && req.sessionId !== leaf.currentSessionId) return
+      if (checked.has(req.sessionId)) return
+      const caller = ctx.agents.get(req.sessionId as SessionId)!
+      const allowed = await resolve(caller)
+      try {
+        const isManager = caller.id === branch.currentSessionId
+        const target = isManager ? 'peer' : 'branch'
+        expect(allowed.view(caller).has('interrupt_agent')).toBe(isManager)
+        expect((await tool(caller.id, 'interrupt_agent', { agent: target }, allowed)).isError).toBe(true)
+        if (isManager) expect((await tool(caller.id, 'interrupt_agent', { agent: 'branch/leaf' }, allowed)).value)
+          .toEqual({ accepted: true, settled: false })
+        checked.add(caller.id)
+      } finally { allowed.dispose() }
+    }
+    for (const member of [branch, leaf]) {
+      await service.promptSeat({ seatId: member.seatId, generation: 1, delivery: 'queue',
+        requestId: crypto.randomUUID(), text: 'Check current interrupt authority' })
+      await ctx.subagents.waitForTreeWork(root)
+      await root.whenIdle()
+    }
+    expect(checked).toEqual(new Set([branch.currentSessionId, leaf.currentSessionId]))
+    expect(observed.mock.calls.map(([id]) => id)).toEqual([leaf.currentSessionId, leaf.currentSessionId])
+    // A bound step can outlive a roster update. Check the target again at dispatch.
+    await service['index'].seats.update(peer.seatId, s => ({ ...s, status: 'archived' }))
+    expect((await tool(root.id, 'interrupt_agent', { agent: peer.currentSessionId }, admissions)).isError).toBe(true)
+    expect(observed).toHaveBeenCalledTimes(2)
+  } finally { admissions.dispose(); observed.mockRestore() }
+})
+
+it.each(['native', 'ptc'])('stops an in-flight publish before immediate corrective delivery through %s', async mode => {
+  if (mode === 'ptc') { await ctx.plugin(SubagentControl); await installReviewTestPtc() }
+  const started = Promise.withResolvers<void>()
+  const commit = new EventTarget()
+  const effects: string[] = []
+  ctx.tools.register({ name: 'publish_sample', description: 'Publish the sample',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'boolean' }, render: () => [] },
+    execute: async (_, exec) => {
+      started.resolve()
+      await once(commit, 'publish', { signal: exec.signal })
+      effects.push('published')
+      return true
+    },
+  })
+  const { run } = await newTeam('Release')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  if (mode === 'ptc') await ctx.agentPresets.select(root, 'ptc')
+  const writer = await service.addMember({ runId: run.runId, roleId, displayName: 'writer' })
+  await ctx.subagents.waitForTreeWork(root)
+  await root.whenIdle()
+  const events: SessionEvent[] = []
+  ctx.on('session/event', (session, event) => { if (session.id === root.id) events.push(event) })
+  let armed = true
+  model.pause = async req => {
+    if (armed && req.sessionId === writer.currentSessionId) {
+      armed = false
+      if (req.tools?.some(t => t.name === 'run_code')) model.program = 'await tools.publish_sample({})'
+      else model.nextTool = { name: 'publish_sample' }
+    }
+  }
+  const correction = 'Save only a draft'
+  try {
+    await service.promptSeat({ seatId: writer.seatId, generation: 1, requestId: crypto.randomUUID(),
+      delivery: 'queue', text: 'Publish this sample' })
+    await started.promise
+    if (mode === 'ptc') {
+      model.program = 'const r = await tools.interrupt_agent({agent:"writer"}); ' +
+        'if (r.accepted !== true || r.settled !== true) throw Error("Target did not settle"); ' +
+        'await tools.send_message({agent:"writer", message:"Save only a draft"})'
+      await prompt(root.id, 'Stop the writer and send revised instructions')
+      expect(events.filter(e => e.type === 'tool/ptc-dispatch').map(e => [e.data.name, e.data.isError]))
+        .toEqual([['interrupt_agent', false], ['send_message', false]])
+    } else {
+      const set = await root.ctx.tools.resolve({ agent: root, modelSelection: { provider: 'fixture', model: 'fixture' },
+        signal: new AbortController().signal })
+      try {
+        const result = await tool(root.id, 'interrupt_agent', { agent: 'writer' }, set)
+        expect(result.value, JSON.stringify(result))
+          .toEqual({ accepted: true, settled: true })
+        expect((await tool(root.id, 'send_message', { agent: 'writer', message: correction })).isError).toBe(false)
+      } finally { set.dispose() }
+    }
+  } finally { commit.dispatchEvent(new Event('publish')) }
+  await ctx.subagents.waitForTreeWork(root)
+  await root.whenIdle()
+  expect(effects).toEqual([])
+  expect(JSON.stringify(request(writer.currentSessionId).messages)).toContain(correction)
+})
+
+it('releases the interrupt caller when its wait is cancelled while the child is still settling', async () => {
+  const { run } = await newTeam('Cancel wait')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const member = await service.addMember({ runId: run.runId, roleId })
+  await ctx.subagents.waitForTreeWork(root)
+  await root.whenIdle()
+  const running = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  model.pause = async req => {
+    if (req.sessionId === member.currentSessionId) { running.resolve(); await release.promise }
+  }
+  const controller = new AbortController()
+  const set = await root.ctx.tools.resolve({ agent: root,
+    modelSelection: { provider: 'fixture', model: 'fixture' }, signal: controller.signal })
+  try {
+    await service.promptSeat({ seatId: member.seatId, generation: 1, delivery: 'queue',
+      requestId: crypto.randomUUID(), text: 'Begin work' })
+    await running.promise
+    const waiting = Promise.withResolvers<void>()
+    const live = ctx.agents.get(member.currentSessionId as SessionId)!
+    const idle = vi.spyOn(live, 'whenIdle').mockImplementationOnce(() => {
+      waiting.resolve()
+      return release.promise
+    })
+    try {
+      const result = tool(root.id, 'interrupt_agent', { agent: member.currentSessionId }, set, controller.signal)
+      const failed = result.then(r => r.isError, () => true)
+      await waiting.promise
+      controller.abort(new Error('Caller cancelled while waiting'))
+      expect(await failed).toBe(true)
+    } finally { idle.mockRestore() }
+  } finally {
+    release.resolve()
+    set.dispose()
+    await ctx.subagents.waitForTreeWork(root)
+    await root.whenIdle()
+  }
+})
+
 it('keeps a resumed intermediate parent live until its child is admitted', async () => {
   const { run } = await newTeam('Nested seats')
   const parent = await service.addMember({ runId: run.runId, roleId })
@@ -2070,9 +2234,11 @@ it.each(['en', 'zh'] as const)('delivers the %s collaboration contract and allow
     ? ['only for action due now', 'blocker decision, agreed sample or milestone approval, final delivery',
       'only to the next actor without copying parent or lead', 'direct parent on settlement',
       'Never wake a stopped seat just to acknowledge', 'immediately to all affected seats, even those needing to resume',
+      'Never interrupt normal progress', 'one affected descendant', 'Wait for it to stop before sending revised instructions',
       'Await running members’ final reports or settlement without nudging', 'only when all relevant seats are inactive and delivery is missing']
     : ['仅需对方立即行动', '遇阻裁决、约定的校样或首阶段审批、最终交付', '只发给接棒者，本轮不抄送上级或队长',
       '宿主通知直接上级', '勿用“收到”“谢谢”唤醒', '立即通知每位受影响成员，包括需复工者',
+      '正常推进严禁打断', '停止单个受影响下属', '待其停稳再发新令',
       '仍在运行就等结束通知或终态汇报，不催促', '仅相关成员均已停工且缺交付才追问']
   for (const rule of [...contract, ...wakePolicy]) expect(system).toContain(rule)
 
@@ -2106,9 +2272,9 @@ it.each(['en', 'zh'] as const)('keeps sample review in the %s delegation policy 
       '不可逆外部动作、重大口径分歧或用户明确要求先审样', '跨成员依赖', '亲查相关原件或原始数据', '直接答复']
   const verification = locale === 'en'
     ? ['check steps and raw passing results', 'verify scope without rerunning if nothing changed since',
-      'edits do not overlap across members', 'later or overlapping edits', 'conflicting criteria, high-risk changes or a doubtful key conclusion', 'run a final check']
+      'edits do not overlap across members', 'later or overlapping edits', 'conflicting criteria, high-risk changes or a doubtful key conclusion', 'check the handoff and reuse passing evidence for the same version and scope', 'test only changed or uncovered parts']
     : ['检查步骤和原始通过结果', '检查后无新改动、无跨成员重叠修改', '核对产物边界即可，不重复检查',
-      '后续改动、交叉修改或跨成员依赖', '口径冲突、高风险改动或关键结论存疑', '补做最终核验']
+      '跨成员依赖先核对交接处，复用同版本、同范围的通过证据', '口径冲突、高风险改动或关键结论存疑', '仅补验变更或未覆盖部分']
   for (const rule of [...rules, ...verification]) expect(delegate).toContain(rule)
   const balanced = JSON.stringify(notice({ mode: 'balanced' }))
   expect(balanced).toContain(locale === 'en' ? 'ownership, deliverables and acceptance criteria' : '归属边界、交付物与验收标准')
