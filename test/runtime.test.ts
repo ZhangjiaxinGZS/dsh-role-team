@@ -2801,3 +2801,72 @@ it('soft-removes an idle leaf member, blocks unsafe removals without force-stopp
   expect(service.index.seats.get(rejoined.seatId)?.removing).toBeUndefined()
   expect((await service.listGenerations({ seatId: rejoined.seatId }))[0]?.archivedAt).toBe(startedAt)
 })
+
+it('reads trailing seat turns with read_team_transcript tail: true without breaking explicit fromTurn pagination', async () => {
+  const { run } = await newTeam('Tail Review Team')
+  const worker = await service.addMember({ runId: run.runId, roleId })
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  await ctx.subagents.waitForTreeWork(root)
+  for (let n = 1; n <= 4; n++) {
+    await service.promptSeat({
+      seatId: worker.seatId,
+      generation: 1,
+      delivery: 'queue',
+      requestId: crypto.randomUUID(),
+      text: `TURN-MARKER-${n}`,
+    })
+    await ctx.subagents.waitForTreeWork(root)
+  }
+  const { sessionId } = await service.createTraining({ roleId, mode: 'coach' })
+  await humanMessage(sessionId, reviewToken(run.runId))
+
+  const full = await tool(sessionId, 'read_team_transcript', { runId: run.runId, seatId: worker.seatId, limit: 15 })
+  expect(full.isError).toBe(false)
+  const totalTurns = (full.value as { totalTurns: number }).totalTurns
+  expect(totalTurns).toBeGreaterThanOrEqual(4)
+
+  // tail: true without fromTurn reads the exact last `limit` turns directly.
+  const tailPage = await tool(sessionId, 'read_team_transcript', {
+    runId: run.runId,
+    seatId: worker.seatId,
+    tail: true,
+    limit: 2,
+  })
+  expect(tailPage.isError).toBe(false)
+  expect(tailPage.value).toMatchObject({
+    seatId: worker.seatId,
+    generation: 1,
+    totalTurns,
+    hasMore: false,
+    nextTurn: null,
+  })
+  const tailTurns = (tailPage.value as { turns: { turn: number; text: string }[] }).turns
+  expect(tailTurns.map((t) => t.turn)).toEqual([totalTurns - 1, totalTurns])
+  expect(tailTurns[0].text).toContain('TURN-MARKER-3')
+  expect(tailTurns[1].text).toContain('TURN-MARKER-4')
+
+  // tail: true with limit larger than totalTurns starts at turn 1.
+  const clampedTail = await tool(sessionId, 'read_team_transcript', {
+    runId: run.runId,
+    seatId: worker.seatId,
+    tail: true,
+    limit: 15,
+  })
+  expect(clampedTail.isError).toBe(false)
+  expect((clampedTail.value as { turns: { turn: number }[] }).turns[0]?.turn).toBe(1)
+
+  // Explicit fromTurn takes precedence even when tail: true is passed, preserving existing pagination.
+  const explicit = await tool(sessionId, 'read_team_transcript', {
+    runId: run.runId,
+    seatId: worker.seatId,
+    fromTurn: 1,
+    tail: true,
+    limit: 2,
+  })
+  expect(explicit.isError).toBe(false)
+  expect(explicit.value).toMatchObject({
+    hasMore: true,
+    nextTurn: 3,
+    turns: [{ turn: 1 }, { turn: 2 }],
+  })
+})

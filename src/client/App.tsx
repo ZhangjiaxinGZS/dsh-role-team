@@ -1,6 +1,13 @@
 import { MigrationGate, missingCards, type MigrationRole } from './MigrationGate.js'
 import { UpdateNotice } from './UpdateNotice.js'
-import { useNavigation } from './navigation.js'
+import { rememberNavigation, useNavigation } from './navigation.js'
+import {
+  buildCoachPrompt,
+  MissingRoleError,
+  type CoachLaunch,
+  type CoachReturn,
+  type TeamRestore,
+} from './coach-roundtrip.js'
 import { Button, IconPanelLeftOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useState, useRef, useEffect, useSyncExternalStore } from 'react'
 import { type WorkspacePreview, Notice, useAction, useLoad, useUi } from './ui.js'
@@ -33,8 +40,11 @@ export function App() {
 
 function RoleWorkspace({ recheck }: { recheck: () => void }) {
   const [migration, setMigration] = useState<MigrationRole[]>()
-  const { call, t, preview } = useUi(),
+  const { call, sendTrainingMessage, language, t, preview } = useUi(),
     [view, open] = useNavigation('page')
+  const [coachReturn, setCoachReturn] = useState<CoachReturn>()
+  const [teamRestore, setTeamRestore] = useState<TeamRestore>()
+  const restoreSeq = useRef(0)
   const [buffers] = useState(() => new Map()),
     names = useRef(new Map<string, { name: string; revision: number; empty: boolean; missing: MigrationRole['missing'] }>())
   const [sessions] = useState(() => new WorkspaceSessions())
@@ -108,13 +118,75 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
   if (!catalog.data) return <main className="rt-app" aria-busy={!catalog.error}>
     {catalog.error ? <><Notice>{catalog.error}</Notice><button onClick={catalog.refresh}>{t('retry')}</button></> : t('loading')}
   </main>
+  async function coachFromTeam(launch: CoachLaunch) {
+    const [liveRoles, liveTrainings] = await Promise.all([
+      call('listRoles'),
+      call('listTrainings', { roleId: launch.roleId }),
+    ])
+    const liveRole = liveRoles.find((r) => r.roleId === launch.roleId)
+    if (!liveRole && !liveTrainings.length) {
+      catalog.refresh()
+      throw new MissingRoleError(t('coachRoleMissing'))
+    }
+    if (launch.mode === 'withContext') {
+      const training = launch.freshChat
+        ? await call('createTraining', { roleId: launch.roleId, mode: 'debrief', sourceRunId: launch.runId })
+        : await call('openTraining', { roleId: launch.roleId })
+      if (launch.freshChat) sessions.forget('role/' + launch.roleId)
+      const promptLanguage = language ?? (t('coachSubmit') === '带着问题去培养' ? 'zh' : 'en')
+      const prompt = buildCoachPrompt({
+        language: promptLanguage,
+        runId: launch.runId,
+        teamTitle: launch.runTitle,
+        seatId: launch.seatId,
+        seatName: launch.seatName,
+        note: launch.note,
+        includeContext: launch.includeContext,
+      })
+      await sendTrainingMessage(training.sessionId, prompt)
+      catalog.refresh()
+    }
+    rememberNavigation('role', launch.roleId)
+    setCoachReturn({
+      runId: launch.runId,
+      runTitle: launch.runTitle,
+      seatId: launch.seatId,
+      seatName: launch.seatName,
+      roleId: launch.roleId,
+      layout: launch.layout,
+      drawerOpen: launch.drawerOpen,
+      baseRevision: liveRole?.publishedRevision ?? null,
+    })
+    open('library')
+  }
+  function returnToTeam(ret: CoachReturn) {
+    rememberNavigation('team', ret.runId)
+    rememberNavigation('layout', ret.layout)
+    setCoachReturn(undefined)
+    setTeamRestore({
+      token: ++restoreSeq.current,
+      runId: ret.runId,
+      runTitle: ret.runTitle,
+      seatId: ret.seatId,
+      layout: ret.layout,
+      drawerOpen: ret.drawerOpen,
+    })
+    open('teams')
+  }
   return (
     <main className="rt-app">
       <header className="rt-top" data-window-drag>
         <h1>{t('title')}</h1>
         <nav>
           {(['teams', 'library'] as const).map((k) => (
-            <button key={k} aria-current={view === k ? 'page' : undefined} onClick={() => open(k)}>
+            <button
+              key={k}
+              aria-current={view === k ? 'page' : undefined}
+              onClick={() => {
+                if (k === 'teams') setCoachReturn(undefined)
+                open(k)
+              }}
+            >
               {t(k)}
             </button>
           ))}
@@ -125,10 +197,21 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
       <Notice>{catalog.error}</Notice>
       <SessionCache.Provider value={sessions}>
         {view === 'teams' ? (
-          <Workbench roles={catalog.data ?? []} />
+          <Workbench
+            roles={catalog.data ?? []}
+            onCoachSeat={coachFromTeam}
+            restore={teamRestore}
+            onRestoreHandled={(token) => setTeamRestore((prev) => (prev?.token === token ? undefined : prev))}
+          />
         ) : (
           <EditorBuffers.Provider value={buffers}>
-            <RoleLibrary roles={catalog.data ?? []} changed={catalog.refresh} />
+            <RoleLibrary
+              roles={catalog.data ?? []}
+              changed={catalog.refresh}
+              coachReturn={coachReturn}
+              onReturnToTeam={returnToTeam}
+              onClearReturn={() => setCoachReturn(undefined)}
+            />
           </EditorBuffers.Provider>
         )}
       </SessionCache.Provider>

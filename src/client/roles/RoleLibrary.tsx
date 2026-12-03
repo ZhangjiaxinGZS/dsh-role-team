@@ -3,8 +3,9 @@ import { rememberRoleView, useNavigation, useRoleView } from '../navigation.js'
 import { duplicateRoleName, roleNameKey, type ModelChoice, type PermissionPresetId } from '../../shared/index.js'
 import { useContext, useEffect, useRef, useState } from 'react'
 import type { Diagnostic } from '../../shared/index.js'
-import { Button, IconPlusOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconChevronLeftOutlineRegular, IconCloseOutlineRegular, IconPlusOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { MoreMenu, Modal, Notice, useAction, useLoad, useUi, type Training } from '../ui.js'
+import type { CoachReturn } from '../coach-roundtrip.js'
 import type { RoleChoice } from '../team-setup/TeamSetup.js'
 import { Documents, leaveProfile, type ProfileGuard } from './DocumentEditor.js'
 import { RoleDefaultsFields, useRoleDefaultCatalogs } from './RoleDefaults.js'
@@ -13,7 +14,19 @@ import { useReadReceipt } from '../workbench/activity.js'
 import { ActivityLabel } from '../workbench/ActivityLabel.js'
 import { SessionCache } from '../workbench/session-cache.js'
 export type LibraryRole = RoleChoice & { error?: Diagnostic | null; empty?: boolean; trainingSessionIds?: string[]; latestTraining?: Training }
-export function RoleLibrary({ roles: catalog, changed }: { roles: LibraryRole[]; changed: () => void }) {
+export function RoleLibrary({
+  roles: catalog,
+  changed,
+  coachReturn,
+  onReturnToTeam,
+  onClearReturn,
+}: {
+  roles: LibraryRole[]
+  changed: () => void
+  coachReturn?: CoachReturn
+  onReturnToTeam?: (ret: CoachReturn) => void
+  onClearReturn?: () => void
+}) {
   const { t, call } = useUi(),
     [role, setRole] = useNavigation('role'),
     [created, setCreated] = useState<LibraryRole>(),
@@ -53,7 +66,16 @@ export function RoleLibrary({ roles: catalog, changed }: { roles: LibraryRole[];
               <button
                 title={r.name}
                 aria-current={id === r.id ? 'page' : undefined}
-                onClick={() => { if (id !== r.id) leaveProfile(guard, { kind: 'switch', proceed: () => setRole(r.id) }) }}
+                onClick={() => {
+                  if (id !== r.id)
+                    leaveProfile(guard, {
+                      kind: 'switch',
+                      proceed: () => {
+                        onClearReturn?.()
+                        setRole(r.id)
+                      },
+                    })
+                }}
               >
                 <ActivityLabel title={r.name} ids={r.trainingSessionIds ?? []} />
               </button>
@@ -70,6 +92,9 @@ export function RoleLibrary({ roles: catalog, changed }: { roles: LibraryRole[];
             guard={guard}
             nameTaken={(name) => nameTaken(name, id)}
             changed={changed}
+            coachReturn={coachReturn?.roleId === id ? coachReturn : undefined}
+            onReturnToTeam={onReturnToTeam}
+            onClearReturn={onClearReturn}
           />
         ) : (
           <div className="rt-empty">
@@ -88,6 +113,7 @@ export function RoleLibrary({ roles: catalog, changed }: { roles: LibraryRole[];
             if (deleting.id === id) {
               setRole(roles.find((r) => r.id !== deleting.id)?.id ?? '')
             }
+            onClearReturn?.()
             setDeleting(undefined)
             changed()
           }}
@@ -111,6 +137,7 @@ export function RoleLibrary({ roles: catalog, changed }: { roles: LibraryRole[];
             const id = result.status.roleId
             rememberRoleView(id, 'splitView')
             setCreated({ id, name, revision: result.status.publishedRevision, empty: true })
+            onClearReturn?.()
             setRole(id)
             changed()
             setModal('')
@@ -126,16 +153,22 @@ function RoleDetail({
   guard,
   nameTaken,
   changed,
+  coachReturn,
+  onReturnToTeam,
+  onClearReturn,
 }: {
   id: string
   nameTaken: (name: string) => boolean
   guard: ProfileGuard
   active?: LibraryRole
   changed: () => void
+  coachReturn?: CoachReturn
+  onReturnToTeam?: (ret: CoachReturn) => void
+  onClearReturn?: () => void
 }) {
   const { t, call } = useUi()
   const sessions = useContext(SessionCache)
-  const [view, setView] = useRoleView(id)
+  const [view, setView] = useRoleView(id, Boolean(coachReturn))
   const profileSize = usePaneWidths('roles.settings')
   const training = useLoad(id, () => call('openTraining', { roleId: id }), 2400)
   const listed = active?.latestTraining
@@ -169,8 +202,38 @@ function RoleDetail({
       {view === 'chatOnly' && <Button size="sm" variant="outline" onClick={() => setView('splitView')}>{t('card')}</Button>}
     </div>
   )
+  const updatedRevision =
+    coachReturn && active?.revision != null && active.revision > (coachReturn.baseRevision ?? 0)
+      ? active.revision
+      : null
   return (
     <div className="rt-detail">
+      {coachReturn && onReturnToTeam && (
+        <div className="rt-coach-return">
+          <button
+            type="button"
+            className="rt-coach-return-back"
+            onClick={() => leaveProfile(guard, { kind: 'switch', proceed: () => onReturnToTeam(coachReturn) })}
+          >
+            <IconChevronLeftOutlineRegular size={16} aria-hidden="true" />
+            <span>{t('coachReturnTeam').replace('{title}', () => coachReturn.runTitle)}</span>
+          </button>
+          {updatedRevision !== null && (
+            <small className="rt-coach-updated">
+              {t('coachUpdatedHint').replace('{n}', () => String(updatedRevision))}
+            </small>
+          )}
+          <button
+            type="button"
+            className="rt-icon rt-coach-return-dismiss"
+            aria-label={t('coachDismissReturn')}
+            title={t('coachDismissReturn')}
+            onClick={() => onClearReturn?.()}
+          >
+            <IconCloseOutlineRegular size={16} />
+          </button>
+        </div>
+      )}
       {replacing && (
         <Modal title={t('newTraining')} close={() => setReplacing(undefined)} locked={start.busy}>
           <p>{t('freshChatHint')}</p>

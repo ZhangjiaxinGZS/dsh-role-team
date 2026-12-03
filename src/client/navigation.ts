@@ -36,6 +36,10 @@ export function rememberRoleWorkspace(active: boolean) {
   remember('workspace', String(active))
 }
 
+export function rememberNavigation<K extends keyof Navigation>(key: K, value: NonNullable<Navigation[K]>) {
+  remember(key, value)
+}
+
 export function useNavigation<K extends keyof Navigation>(key: K) {
   const [value, update] = useState<Navigation[K]>(() => {
     const saved = read(key)
@@ -59,9 +63,10 @@ export function rememberRoleView(id: string, view: RoleView) {
 }
 
 // RoleDetail is keyed by id. Existing installations used one shared view preference.
-export function useRoleView(id: string) {
+export function useRoleView(id: string, forceSplit = false) {
   const [view, update] = useState<RoleView>(() => {
     const saved = read('roleView.' + id) ?? read('roleView')
+    if (forceSplit && saved === 'settingsOnly') return 'splitView'
     return saved === 'chatOnly' || saved === 'settingsOnly' ? saved : 'splitView'
   })
   return [

@@ -16,7 +16,7 @@ function initialTab(): Tab {
   catch { return 'brief' }
 }
 
-export interface DrawerHandle { requestClose(): void }
+export interface DrawerHandle { requestClose(): void; requestLeave(action: () => void): void }
 export const TeamDrawer = forwardRef<DrawerHandle, {
   team: Team; seats: Seat[]; tasks: ReturnType<typeof useTeamTasks>; close(): void; onOwner(id: string): void
 }>(function TeamDrawer({ team, seats, tasks, close, onOwner }, ref) {
@@ -32,7 +32,7 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
 
   const leave = useCallback((action: () => void) => guard.current ? guard.current(action) : action(), [])
   const requestClose = useCallback(() => leave(close), [leave, close])
-  useImperativeHandle(ref, () => ({ requestClose }), [requestClose])
+  useImperativeHandle(ref, () => ({ requestClose, requestLeave: leave }), [requestClose, leave])
   useEffect(() => {
     tabList.current?.querySelector<HTMLButtonElement>('[aria-selected=true]')?.focus()
   }, [])
