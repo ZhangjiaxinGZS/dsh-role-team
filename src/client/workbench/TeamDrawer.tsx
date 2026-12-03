@@ -66,7 +66,7 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
     </div><button className="rt-icon" aria-label={t('close')} onClick={requestClose}><IconCloseOutlineRegular size={16}/></button></header>
     <div role="tabpanel" id={id + '-page'} aria-labelledby={id + tab} className="rt-drawer-page" data-page={tab}>
       {tab === 'brief' && <BriefPanel run={team.run} guard={guard}/>}
-      {tab === 'tasks' && <TaskBoard embedded state={tasks} seats={seats} onOwner={onOwner} close={close}/>}
+      {tab === 'tasks' && <TaskBoard embedded state={tasks} seats={seats} allSeats={team.seats} onOwner={onOwner} close={close}/>}
       {tab === 'schedules' && <SchedulePanel runId={team.run.runId} active={team.run.status === 'active'} available={available} tasks={schedules}/>}
     </div>
   </aside>

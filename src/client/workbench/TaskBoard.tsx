@@ -8,9 +8,9 @@ const groups = ['in_progress', 'pending', 'completed'] as const
 const nothing = () => undefined
 const noopSubscribe = () => () => {}
 
-export function taskOwner(task: TeamTaskView, seats: Seat[]) {
+export function taskOwner(task: TeamTaskView, seats: Seat[], allSeats: Seat[] = seats) {
   if (task.ownerId) {
-    const exact = seats.find(s => s.currentSessionId === task.ownerId)
+    const exact = allSeats.find(s => s.currentSessionId === task.ownerId)
     if (exact) return exact
   }
   if (!task.ownerName) return
@@ -58,12 +58,13 @@ export function TeamPreview({ run }: { run: Run }) {
 
 type Filter = typeof groups[number] | 'allTasks'
 
-function TaskRow({ task, tasks, seats, onOwner }: {
-  task: TeamTaskView; tasks: readonly TeamTaskView[]; seats: Seat[]; onOwner: (id: string) => void
+function TaskRow({ task, tasks, seats, allSeats, onOwner }: {
+  task: TeamTaskView; tasks: readonly TeamTaskView[]; seats: Seat[]; allSeats: Seat[]; onOwner: (id: string) => void
 }) {
   const { t } = useUi()
   const [expanded, setExpanded] = useState(false)
-  const owner = taskOwner(task, seats)
+  const owner = taskOwner(task, seats, allSeats)
+  const activeOwner = owner && seats.some(s => s.seatId === owner.seatId) ? owner : undefined
   const dependencies = task.blockedBy.map(id => tasks.find(other => other.id === id))
   const blocked = dependencies.some(dep => dep?.status !== 'completed')
   return <article className="rt-task-row">
@@ -73,8 +74,8 @@ function TaskRow({ task, tasks, seats, onOwner }: {
         <span className="rt-task-subject">{task.subject}</span>
       </button>
       {blocked && <small title={t('blockedBy')}>{t('blocked')}</small>}
-      {owner ? <button className="rt-task-owner" title={owner.displayName} onClick={() => onOwner(owner.seatId)}>{owner.displayName}</button>
-        : <small className="rt-task-owner">{task.ownerName ?? t('unassigned')}</small>}
+      {activeOwner ? <button className="rt-task-owner" title={activeOwner.displayName} onClick={() => onOwner(activeOwner.seatId)}>{activeOwner.displayName}</button>
+        : <small className="rt-task-owner">{owner?.displayName ?? task.ownerName ?? t('unassigned')}</small>}
     </div>
     {expanded && <div className="rt-task-detail">
       <strong>{task.subject}</strong>
@@ -84,8 +85,8 @@ function TaskRow({ task, tasks, seats, onOwner }: {
   </article>
 }
 
-export function TaskBoard({ state, seats, onOwner, close, embedded }: {
-  state: ReturnType<typeof useTeamTasks>; embedded?: boolean; seats: Seat[]; onOwner: (id: string) => void; close: () => void
+export function TaskBoard({ state, seats, allSeats = seats, onOwner, close, embedded }: {
+  state: ReturnType<typeof useTeamTasks>; embedded?: boolean; seats: Seat[]; allSeats?: Seat[]; onOwner: (id: string) => void; close: () => void
 }) {
   const { t } = useUi()
   const { grouped, tasks, error, loading } = state
@@ -95,7 +96,7 @@ export function TaskBoard({ state, seats, onOwner, close, embedded }: {
   const [limit, setLimit] = useState(5)
   const query = search.trim().toLocaleLowerCase()
   const matching = grouped.map(list => list.filter(task =>
-    !query || [task.subject, task.description, taskOwner(task, seats)?.displayName ?? task.ownerName]
+    !query || [task.subject, task.description, taskOwner(task, seats, allSeats)?.displayName ?? task.ownerName]
       .some(text => text?.toLocaleLowerCase().includes(query))))
   function selectFilter(next: Filter) {
     setFilter(next)
@@ -128,7 +129,7 @@ export function TaskBoard({ state, seats, onOwner, close, embedded }: {
             </button>
             {opened[status] && <>
               {(status === 'completed' ? list.slice(0, limit) : list).map(task =>
-                <TaskRow key={task.id} task={task} tasks={tasks} seats={seats} onOwner={onOwner}/>)}
+                <TaskRow key={task.id} task={task} tasks={tasks} seats={seats} allSeats={allSeats} onOwner={onOwner}/>)}
               {status === 'completed' && list.length > limit && <button className="rt-task-more" onClick={() => setLimit(limit + 5)}>{t('moreTasks')}</button>}
             </>}
           </section>

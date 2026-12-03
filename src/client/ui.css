@@ -322,7 +322,7 @@ html[data-platform='darwin'] .rt-top {
   max-width: 100%;
 }
 .rt-chip { max-width: 15em; }
-.rt-picker, .rt-reset-seat { flex: none; }
+.rt-picker, .rt-reset-seat, .rt-seat-menu { flex: none; }
 .rt-seat-name {
   min-width: 0;
   white-space: nowrap;

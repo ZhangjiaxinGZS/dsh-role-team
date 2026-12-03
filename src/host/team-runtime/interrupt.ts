@@ -8,7 +8,7 @@ const input = z.strictObject({ agent: z.string().min(1) })
 export function installInterrupt(team: TeamRuntime, agent: Agent, seat: Seat, english: boolean) {
   const denied = english ? 'Choose one active descendant in your team by its roster address.'
     : '请按花名册地址选择本队的一名活跃下属。'
-  const ready = (s: Seat | undefined) => s?.status === 'active' && !s.joining
+  const ready = (s: Seat | undefined) => s?.status === 'active' && !s.joining && !s.removing
   const canLead = () => {
     const caller = team.index.seats.get(seat.seatId)
     return team.index.runs.get(seat.runId)?.status === 'active' && ready(caller)

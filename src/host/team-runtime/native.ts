@@ -135,10 +135,29 @@ export class NativeTeam {
       )
     return { accepted: true as const, sessionId: id }
   }
+  isArchived(id: string) {
+    return this.ctx.workspaceRegistry.archivedSessionIds.includes(id as SessionId)
+  }
+  isSeatRunning(id: string) {
+    return this.ctx.agents.get(id as SessionId)?.status === 'running'
+  }
   async archive(id: string) {
     const live = this.ctx.agents.get(id as SessionId)
     await this.ctx.workspaceRegistry.archiveSession(id as SessionId, { stopActivity: true })
     await live?.whenIdle()
+  }
+  async archiveIfIdle(id: string) {
+    if (this.isArchived(id)) return
+    await this.ctx.workspaceRegistry.archiveSession(id as SessionId)
+  }
+  async unfinishedTasks(rootId: string, sessionId: string) {
+    const teams = this.ctx.get('agentTeams')
+    if (!teams) return 0
+    const root = await this.root(rootId)
+    return teams
+      .listTasks(root)
+      .filter((t) => t.ownerId === sessionId && (t.status === 'pending' || t.status === 'in_progress'))
+      .length
   }
   async spawn(
     rootId: string,

@@ -98,7 +98,7 @@ export class TeamRuntime {
       }
       return path.join('/')
     }
-    const members = seats.filter(s => s.status === 'active' && (!s.joining || s.seatId === selfSeatId)).map(s => {
+    const members = seats.filter(s => s.status === 'active' && !s.removing && (!s.joining || s.seatId === selfSeatId)).map(s => {
       const role = this.roles.published(s.roleId) ?? this.cache.get(s.roleId + '/' + s.adoptedRoleRev)
       return { seatId: s.seatId, name: s.displayName, duty: role?.role.meta.summary ?? '',
         address: address(s), leader: !s.parentSeatId }
@@ -138,6 +138,7 @@ export class TeamRuntime {
         !s.parentSeatId ||
         s.status !== 'active' ||
         s.joining ||
+        s.removing ||
         s.currentGeneration !== input.generation
       )
         throw new Error('Seat generation is unavailable')
@@ -303,7 +304,7 @@ export class TeamRuntime {
     return this.ordered(input.runId, async () => {
       const run = this.active(input.runId)
       const parent = this.seat(input.parentSeatId ?? run.leaderSeatId)
-      if (parent.runId !== run.runId || parent.status !== 'active')
+      if (parent.runId !== run.runId || parent.status !== 'active' || parent.removing)
         throw new Error('Select an active parent in this team')
       const seat = await this.reserve(
         run.runId,
@@ -325,6 +326,97 @@ export class TeamRuntime {
         throw error
       }
       return this.finishJoin(seat)
+    })
+  }
+  removeMember(input: Input<'removeMember'>) {
+    return this.ordered(input.runId, async () => {
+      const run = this.active(input.runId)
+      const english = run.locale === 'en'
+      const seat = this.seat(input.seatId)
+      if (seat.runId !== run.runId) throw new Error('Seat does not belong to this team')
+      if (seat.status === 'archived' && seat.removedAt && seat.currentGeneration === input.generation)
+        return seat
+      if (!seat.parentSeatId || seat.seatId === run.leaderSeatId)
+        throw new Error(
+          english
+            ? 'The lead owns the team root and cannot be removed.'
+            : '队长负责团队根会话，无法移出团队。',
+        )
+      if (seat.currentGeneration !== input.generation || seat.status !== 'active' || seat.joining)
+        throw new Error('Seat generation is unavailable')
+      if (this.index.seats.list().some((s) => s.parentSeatId === seat.seatId && s.status !== 'archived'))
+        throw new Error(
+          english
+            ? 'This member still has active reports. Remove their reports first.'
+            : '该成员名下仍有活跃下属，请先移出下属后再操作。',
+        )
+      const runningMessage = english
+        ? 'This member is running or has active subagents. Wait until it stops before removing.'
+        : '该成员正在运行或仍有活跃子智能体，请等待其停止后再移出。'
+      const alreadyArchived = this.native.isArchived(seat.currentSessionId)
+      if (!alreadyArchived && this.native.isSeatRunning(seat.currentSessionId))
+        throw new Error(runningMessage)
+      if (!alreadyArchived) {
+        const unfinished = await this.native.unfinishedTasks(run.rootSessionId, seat.currentSessionId)
+        if (unfinished > 0)
+          throw new Error(
+            english
+              ? `This member still has ${unfinished} unfinished tasks. Complete or reassign them before removing.`
+              : `该成员名下还有 ${unfinished} 项未完成任务，请先完成或改派后再移出。`,
+          )
+      }
+      const startedAt = seat.removing?.startedAt ?? new Date().toISOString()
+      const marked = seat.removing
+        ? seat
+        : await this.index.seats.update(seat.seatId, (row) => {
+            if (row.status !== 'active' || row.joining || row.currentGeneration !== input.generation)
+              throw new Error('Seat generation is unavailable')
+            return { ...row, removing: { startedAt } }
+          })
+      try {
+        await this.native.archiveIfIdle(marked.currentSessionId)
+      } catch (error) {
+        if (!this.native.isArchived(marked.currentSessionId)) {
+          await this.index.seats.update(marked.seatId, ({ removing, ...row }) => row)
+        }
+        if (error instanceof Error && error.name === 'WorkspaceActiveSessionError')
+          throw new Error(runningMessage)
+        throw error
+      }
+      const resolved = this.getTeam(run.runId).seats.find((s) => s.seatId === marked.seatId) ?? marked
+      return this.finishRemove(resolved, startedAt)
+    })
+  }
+  private async finishRemove(seat: Seat, removedAt: string) {
+    await this.index.generations.update(generationKey(seat.seatId, seat.currentGeneration), (g) => ({
+      ...g,
+      archivedAt: g.archivedAt ?? removedAt,
+    }))
+    const removed = await this.index.seats.update(seat.seatId, ({ removing, ...row }) => ({
+      ...row,
+      status: 'archived' as const,
+      removedAt: row.removedAt ?? removedAt,
+    }))
+    try {
+      await this.notifyRemoved({ ...removed, displayName: seat.displayName })
+    } catch (error) {
+      this.native.ctx.logger.warn(`Could not announce removed seat ${seat.seatId}: ${String(error)}`)
+    }
+    return removed
+  }
+  private async notifyRemoved(seat: Seat) {
+    const run = this.active(seat.runId)
+    const message =
+      run.locale === 'en'
+        ? `${seat.displayName} (${seat.nativeAgentName}) has been removed from the team and will no longer participate. Do not assign new work to this seat.`
+        : `成员「${seat.displayName}」（协作名称：${seat.nativeAgentName}）已被移出团队，不再参与后续协作，请勿再向其派发任务。`
+    const leader = await this.native.root(run.rootSessionId)
+    await this.native.prompt(leader.id, false, {
+      seatId: run.leaderSeatId,
+      generation: 1,
+      requestId: `remove-${seat.seatId}-${seat.currentGeneration}`,
+      delivery: 'queue',
+      text: message,
     })
   }
   private async finishJoin(seat: Seat) {
@@ -407,6 +499,18 @@ export class TeamRuntime {
           await this.finishJoin(seat)
         })
       }
+      for (const pending of this.getTeam(run.runId).seats.filter((s) => s.removing && s.status === 'active')) {
+        await this.ordered(run.runId, async () => {
+          const seat = this.index.seats.get(pending.seatId)
+          if (!seat?.removing || seat.status !== 'active') return
+          if (this.native.isArchived(seat.currentSessionId)) {
+            const resolved = this.getTeam(run.runId).seats.find((s) => s.seatId === seat.seatId) ?? seat
+            await this.finishRemove(resolved, seat.removing.startedAt)
+          } else {
+            await this.index.seats.update(seat.seatId, ({ removing, ...row }) => row)
+          }
+        })
+      }
     }
   }
   deleteTeam(runId: string) {
@@ -462,7 +566,7 @@ export class TeamRuntime {
     const check = () => {
       const seat = this.seat(input.seatId)
       this.active(seat.runId)
-      if (seat.status !== 'active' || seat.joining || seat.currentGeneration !== input.generation)
+      if (seat.status !== 'active' || seat.joining || seat.removing || seat.currentGeneration !== input.generation)
         throw new Error('Seat generation is unavailable')
       if (input.text.includes('dsh-session:'))
         throw new Error('Cross-session references are unavailable')
@@ -490,7 +594,7 @@ export class TeamRuntime {
         if (!owner) throw new Error('Managed session has no current binding')
         const active = () => {
           const current = this.index.seats.get(owner.seatId)
-          return current?.status === 'active' && current.currentSessionId === parent &&
+          return current?.status === 'active' && !current.removing && current.currentSessionId === parent &&
             this.index.runs.get(owner.runId)?.status === 'active'
         }
         if (!active()) throw new Error('Member generation is unavailable')
@@ -534,7 +638,7 @@ export class TeamRuntime {
         (run?.status === 'active' || run?.status === 'creating') &&
         (row.status === 'resetting'
           ? row.reset?.sessionId === agent.id
-          : row.status === 'active' && row.currentSessionId === agent.id)
+          : row.status === 'active' && !row.removing && row.currentSessionId === agent.id)
       )
     }
     const run = this.getTeam(seat.runId).run

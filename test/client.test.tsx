@@ -9,7 +9,7 @@ import zh from '../locales/zh-CN.json' with { type: 'json' }
 import { Client, type Seat, type Ui } from '../src/client/ui.js'
 import { SchedulePanel } from '../src/client/workbench/SchedulePanel.js'
 import type { ScheduleRow } from '../src/shared/schedules.js'
-import { TeamPreview } from '../src/client/workbench/TaskBoard.js'
+import { taskOwner, TeamPreview } from '../src/client/workbench/TaskBoard.js'
 import { Workbench } from '../src/client/workbench/Workbench.js'
 import {
   type MemberPickerBinding,
@@ -21,7 +21,7 @@ import {
   sessionTarget,
   targetId,
 } from '../src/client/workbench/SessionPane.js'
-import { WorkspaceSessions } from '../src/client/workbench/session-cache.js'
+import { SessionCache, WorkspaceSessions } from '../src/client/workbench/session-cache.js'
 import { registerPreviewWorkspace } from '../src/client/preview.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { createPluginUpdate } from '../src/client/plugin-update.js'
@@ -393,9 +393,12 @@ it('routes each column, limits reset to eligible members, and moves reset into t
   expect(screen.queryByLabelText(en.ui.teamsList)).toBeNull()
   fireEvent.click(screen.getByLabelText(en.ui.expandTeams))
   expect(screen.getByLabelText(en.ui.teamsList)).toBeTruthy()
-  const resetScout = () => screen.getByRole('button', { name: en.ui.resetNamedSeat.replace('{name}', 'scout') })
+  const openScoutReset = () => {
+    fireEvent.click(screen.getByRole('button', { name: `${en.ui.moreActions} · scout` }))
+    fireEvent.click(screen.getByRole('menuitem', { name: en.ui.resetSession }))
+  }
   fireEvent.click(document.getElementById('seat-scout')!)
-  fireEvent.click(resetScout())
+  openScoutReset()
   const dialog = within(screen.getByRole('dialog'))
   expect(dialog.queryByRole('textbox')).toBeNull()
   expect(dialog.getByText(en.ui.resetHint.replace('{name}', 'scout'))).toBeTruthy()
@@ -409,7 +412,7 @@ it('routes each column, limits reset to eligible members, and moves reset into t
   expect(document.querySelector('.rt-column > header')).toBeNull()
   const toolbar = within(document.querySelector<HTMLElement>('.rt-column .rt-session-bar')!)
   expect(toolbar.getByRole('tablist')).toBeTruthy()
-  fireEvent.click(resetScout())
+  openScoutReset()
   expect(screen.getByRole('dialog')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: en.ui.cancel }))
   view.unmount()
@@ -3210,4 +3213,144 @@ it('retries an immediately idle coach just once, without advancing a clock', asy
     expect(screen.getByText(en.ui.migrationUnfinished)).toBeTruthy()
     expect(screen.getByText(en.ui.migrationRetry)).toBeTruthy()
   } finally { view.unmount(); vi.useRealTimers() }
+})
+
+it('removes a member from the seat menu and chip context menu without switching focus or hijacking historical tasks', async () => {
+  const run = {
+    runId: 'team-rm',
+    title: 'Alpha',
+    status: 'active',
+    leaderSeatId: 'lead',
+    rootSessionId: 'lead-session',
+    workspaceCwd: '/workspace/alpha',
+    createdAt: '2026-12-01T00:00:00Z',
+  }
+  const lead = {
+    seatId: 'lead',
+    runId: 'team-rm',
+    parentSeatId: null,
+    roleId: 'lead',
+    displayName: 'Lead',
+    currentGeneration: 1,
+    currentSessionId: 'lead-session',
+    nativeAgentName: 'lead',
+    adoptedRoleRev: 1,
+    adoptedMemoryRev: 1,
+    pendingRoleRev: null,
+    pendingMemoryRev: null,
+    status: 'active',
+  }
+  const scout = {
+    ...lead,
+    seatId: 'scout',
+    parentSeatId: 'lead',
+    roleId: 'scout',
+    displayName: 'Scout',
+    currentSessionId: 'scout-session',
+    nativeAgentName: 'scout',
+  }
+  const builder = {
+    ...lead,
+    seatId: 'builder',
+    parentSeatId: 'lead',
+    roleId: 'builder',
+    displayName: 'Builder',
+    currentSessionId: 'builder-session',
+    nativeAgentName: 'builder',
+  }
+  let seats = [lead, scout, builder]
+  let blockNext = true
+  const call = vi.fn(async (method: string, req?: Record<string, unknown>) => {
+    if (method === 'listTeams') return [{ ...run, memberCount: seats.filter(s => s.status !== 'archived').length }]
+    if (method === 'getTeam') return { run, seats, formalSessionIds: seats.map(s => s.currentSessionId) }
+    if (method === 'listRoles') return []
+    if (method === 'teamSchedules') return []
+    if (method === 'getTeamBrief') return null
+    if (method === 'removeMember') {
+      if (blockNext) {
+        blockNext = false
+        throw new Error(en.ui.removeRunningBlocked)
+      }
+      seats = seats.map(s => s.seatId === req?.seatId ? { ...s, status: 'archived', removedAt: '2026-12-03T00:00:00Z' } : s)
+      return seats.find(s => s.seatId === req?.seatId)
+    }
+    return null
+  })
+  const sessions = new WorkspaceSessions()
+  const h = harness(call)
+  const view = h.mount(
+    <SessionCache.Provider value={sessions}>
+      <Workbench roles={[]} />
+    </SessionCache.Provider>,
+  )
+  fireEvent.click(await screen.findByText(en.ui.columns))
+  await screen.findByText('stream:builder-session')
+
+  // Leader has no seat menu; chips never render a naked remove button.
+  expect(screen.queryByRole('button', { name: `${en.ui.moreActions} · Lead` })).toBeNull()
+  expect(document.querySelector('.rt-chip button')).toBeNull()
+
+  // Focus Scout, then right-click Builder: focus must remain on Scout.
+  const chips = document.querySelectorAll<HTMLButtonElement>('.rt-member-bar .rt-chip')
+  expect(chips).toHaveLength(3)
+  fireEvent.click(chips[1])
+  expect(chips[1].getAttribute('aria-pressed')).toBe('true')
+  fireEvent.contextMenu(chips[2], { clientX: 120, clientY: 40 })
+  expect(chips[1].getAttribute('aria-pressed')).toBe('true')
+  fireEvent.click(screen.getByRole('menuitem', { name: en.ui.removeMember }))
+
+  // Confirmation dialog mentions Builder, focuses Cancel, and surfaces host block error without removing.
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByText(en.ui.removeMemberHint.replace('{name}', 'Builder'))).toBeTruthy()
+  expect(dialog.getByRole('button', { name: en.ui.cancel }).hasAttribute('data-modal-autofocus')).toBe(true)
+  fireEvent.click(dialog.getByRole('button', { name: en.ui.removeMember }))
+  await dialog.findByText(en.ui.removeRunningBlocked)
+  expect(call).toHaveBeenCalledWith('removeMember', { runId: 'team-rm', seatId: 'builder', generation: 1 })
+  expect(document.querySelectorAll('.rt-member-bar .rt-chip')).toHaveLength(3)
+
+  // Retry succeeds, forgets cached session, removes Builder chip while keeping Scout focused.
+  fireEvent.click(dialog.getByRole('button', { name: en.ui.removeMember }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  await waitFor(() => expect(document.querySelectorAll('.rt-member-bar .rt-chip')).toHaveLength(2))
+  expect(h.releases.get('builder-session')).toHaveBeenCalledOnce()
+  expect(document.querySelectorAll('.rt-member-bar .rt-chip')[1].getAttribute('aria-pressed')).toBe('true')
+
+  // Remove focused Scout via the MemberBar ellipsis menu: focus falls back cleanly to Lead.
+  fireEvent.click(screen.getByRole('button', { name: `${en.ui.moreActions} · Scout` }))
+  fireEvent.click(screen.getByRole('menuitem', { name: en.ui.removeMember }))
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: en.ui.removeMember }))
+  await waitFor(() => expect(document.querySelectorAll('.rt-member-bar .rt-chip')).toHaveLength(1))
+  expect(document.querySelectorAll('.rt-member-bar .rt-chip')[0].getAttribute('aria-pressed')).toBe('true')
+  expect(h.releases.get('scout-session')).toHaveBeenCalledOnce()
+
+  // Historical task owned by removed Builder does not match a newly added Builder seat by roleId.
+  const replacement = { ...builder, seatId: 'builder-2', displayName: 'Builder 2', currentSessionId: 'builder-2-session', nativeAgentName: 'builder-2' }
+  const historicalTask = { id: 't1', subject: 'Shipped task', status: 'completed', ownerId: 'builder-session', ownerName: 'builder', blockedBy: [] } as any
+  expect(taskOwner(historicalTask, [lead as any, replacement as any], [lead as any, { ...builder, status: 'archived' } as any, replacement as any])?.displayName).toBe('Builder')
+  view.unmount()
+  sessions.clear()
+
+  // Archived teams never expose seat menus or right-click removal entries for non-leader members.
+  const archivedRun = { ...run, runId: 'team-rm-archived', title: 'Past Alpha', status: 'archived' }
+  const archivedSeats = [
+    { ...lead, runId: archivedRun.runId, status: 'archived' },
+    { ...scout, runId: archivedRun.runId, status: 'archived' },
+  ]
+  const archivedCall = vi.fn(async (method: string) => {
+    if (method === 'listTeams') return [{ ...archivedRun, memberCount: archivedSeats.length }]
+    if (method === 'getTeam') return { run: archivedRun, seats: archivedSeats, formalSessionIds: archivedSeats.map(s => s.currentSessionId) }
+    return []
+  })
+  const archivedView = harness(archivedCall).mount(<Workbench roles={[]} />)
+  await screen.findByText(en.ui.emptyTeams)
+  fireEvent.click(screen.getByText(en.ui.archive))
+  fireEvent.click(screen.getByRole('button', { name: 'Past Alpha' }))
+  await screen.findByText('stream:lead-session')
+  const archivedChips = document.querySelectorAll<HTMLButtonElement>('.rt-member-bar .rt-chip')
+  expect(archivedChips).toHaveLength(2)
+  fireEvent.click(archivedChips[1])
+  expect(screen.queryByRole('button', { name: `${en.ui.moreActions} · Scout` })).toBeNull()
+  fireEvent.contextMenu(archivedChips[1], { clientX: 80, clientY: 40 })
+  expect(screen.queryByRole('menuitem', { name: en.ui.removeMember })).toBeNull()
+  archivedView.unmount()
 })

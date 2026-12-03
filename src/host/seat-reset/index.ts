@@ -12,7 +12,7 @@ export async function replaceSeat(
   let seat = runtime.seat(seatId)
   const run = runtime.active(seat.runId)
   if (!seat.parentSeatId) throw new Error('Only child seats can be replaced')
-  if (seat.currentGeneration !== generation || seat.status === 'archived')
+  if (seat.currentGeneration !== generation || seat.status === 'archived' || seat.removing)
     throw new Error('Stale generation')
   if (index.seats.list().some((s) => s.parentSeatId === seatId && s.status !== 'archived'))
     throw new Error('Replace or archive active descendants first')

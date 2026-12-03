@@ -131,7 +131,7 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   }
 
   @Remote async teamMentionRoster({ sessionId }: Input<'teamMentionRoster'>) {
-    const seat = this.index.seats.list().find(s => s.currentSessionId === sessionId && s.status === 'active')
+    const seat = this.index.seats.list().find(s => s.currentSessionId === sessionId && s.status === 'active' && !s.removing)
     if (!seat || this.index.runs.get(seat.runId)?.status !== 'active') return null
     return this.runtime.mentionRoster(seat.runId)
   }
@@ -212,6 +212,10 @@ export default class RoleTeamService extends TypertRemoteService implements Role
 
   @Remote async addMember(request: Input<'addMember'>) {
     return this.runtime.addMember(request)
+  }
+
+  @Remote async removeMember(request: Input<'removeMember'>) {
+    return this.runtime.removeMember(request)
   }
 
   @Remote async versionDecision(request: Input<'versionDecision'>) {
