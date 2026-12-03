@@ -27,6 +27,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createPluginUpdate } from '../src/client/plugin-update.js'
 import { UpdateNotice } from '../src/client/UpdateNotice.js'
 import { App, LibrarySettings, PreviewToggle } from '../src/client/App.js'
+import { buildCoachPrompt } from '../src/client/coach-roundtrip.js'
+import { rememberNavigation, rememberRoleView } from '../src/client/navigation.js'
 import { DocumentEditor, Documents, EditorBuffers } from '../src/client/roles/DocumentEditor.js'
 import { TeamSetup } from '../src/client/team-setup/TeamSetup.js'
 import { roleMeta } from '../src/shared/index.js'
@@ -61,6 +63,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   IconArchiveOutlineRegular: () => null,
   IconPlusOutlineRegular: () => null,
   IconChevronRightOutlineRegular: () => null,
+  IconChevronLeftOutlineRegular: () => null,
   IconPanelLeftOutlineRegular: () => null,
   IconClockOutlineRegular: () => null,
   IconCloseOutlineRegular: () => null,
@@ -89,28 +92,61 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
     <span title={label}>{children}</span>
   ),
   IconChevronDownOutlineRegular: () => null,
+  MenuItemButton: ({
+    children,
+    disabled,
+    disabledReason,
+    danger,
+    separatorBefore,
+    onSelect,
+  }: {
+    children: ReactNode
+    disabled?: boolean
+    disabledReason?: string
+    danger?: boolean
+    separatorBefore?: boolean
+    onSelect: () => void
+  }) => (
+    <>
+      {separatorBefore && <hr role="separator" />}
+      <button
+        role="menuitem"
+        disabled={disabled}
+        aria-description={disabled ? disabledReason : undefined}
+        title={disabled ? disabledReason : undefined}
+        data-danger={danger || undefined}
+        onClick={() => { if (!disabled) onSelect() }}
+      >
+        {children}
+      </button>
+    </>
+  ),
   Menu: ({
     anchor,
     open,
     items,
+    children,
     onSelect,
   }: {
     anchor: ReactNode
     open: boolean
-    items: { id: string; label: string; submenu?: { id: string; label: string }[] }[]
-    onSelect: (id: string) => void
+    items?: { id: string; type?: string; label?: ReactNode; disabled?: boolean; submenu?: { id: string; label?: ReactNode; disabled?: boolean }[] }[]
+    children?: ReactNode
+    onSelect?: (id: string) => void
   }) => (
     <>
       {anchor}
       {open && (
         <div role="menu">
-          {items
-            .flatMap((i) => i.submenu ?? [i])
+          {(items ?? [])
+            .filter((i) => i.type !== 'separator' && i.type !== 'label')
+            .flatMap((i) => (i.submenu ? i.submenu : [i]))
             .map((i) => (
-              <button key={i.id} role="menuitem" onClick={() => onSelect(i.id)}>
+              <button key={i.id} role="menuitem" disabled={i.disabled} onClick={() => onSelect?.(i.id)}>
                 {i.label}
               </button>
             ))}
+          {children}
         </div>
       )}
     </>
@@ -3353,4 +3389,331 @@ it('removes a member from the seat menu and chip context menu without switching 
   fireEvent.contextMenu(archivedChips[1], { clientX: 80, clientY: 40 })
   expect(screen.queryByRole('menuitem', { name: en.ui.removeMember })).toBeNull()
   archivedView.unmount()
+})
+
+it('exposes seat coaching across leader, archived, and deleted-role states and handles concurrent role deletion', async () => {
+  installTestStorage()
+  rememberNavigation('page', 'teams')
+  rememberNavigation('layout', 'columns')
+  const activeRun = {
+    runId: 'team-coach-1',
+    title: 'Alpha',
+    status: 'active' as const,
+    leaderSeatId: 'lead',
+    rootSessionId: 'lead-session',
+    workspaceCwd: '/workspace/alpha',
+    createdAt: '2026-12-01T00:00:00Z',
+  }
+  const archivedRun = {
+    ...activeRun,
+    runId: 'team-coach-old',
+    title: 'Past Alpha',
+    status: 'archived' as const,
+    rootSessionId: 'old-lead-session',
+  }
+  const lead = { ...seat('lead', null), runId: activeRun.runId, roleId: 'lead', displayName: 'Lead' }
+  const scout = { ...seat('scout', 'lead'), runId: activeRun.runId, roleId: 'scout', displayName: 'Scout' }
+  const retired = { ...seat('retired', 'lead'), runId: activeRun.runId, roleId: 'deleted-role', displayName: 'Retired' }
+  const oldLead = { ...seat('lead', null), runId: archivedRun.runId, roleId: 'lead', displayName: 'Lead', currentSessionId: 'old-lead-session', status: 'archived' as const }
+  const oldScout = { ...seat('scout', 'lead'), runId: archivedRun.runId, roleId: 'scout', displayName: 'Scout', currentSessionId: 'old-scout-session', status: 'archived' as const }
+
+  let roleIds = ['lead', 'scout']
+  const call = vi.fn(async (method: string, req?: Record<string, unknown>) => {
+    if (method === 'listRoles') return roleIds.map((roleId) => ({ roleId, publishedRevision: 1, error: null }))
+    if (method === 'readSnapshot') {
+      const id = String(req)
+      return { role: { meta: { id, name: id === 'lead' ? 'Lead' : 'Scout' }, body: 'Role body' }, memories: [] }
+    }
+    if (method === 'listTrainings') return []
+    if (method === 'listTeams') return [
+      { ...activeRun, memberCount: 3 },
+      { ...archivedRun, memberCount: 2 },
+    ]
+    if (method === 'getTeam') {
+      if (req?.runId === archivedRun.runId) return { run: archivedRun, seats: [oldLead, oldScout] }
+      return { run: activeRun, seats: [lead, scout, retired] }
+    }
+    if (method === 'teamSchedules') return []
+    if (method === 'getTeamBrief') return null
+    return null
+  })
+  const h = harness(call)
+  const view = h.mount(<App />)
+  await screen.findByText('stream:scout-session')
+
+  // 1. Leader in active team: ellipsis menu & chip context menu both show ONLY Coach in role library.
+  fireEvent.click(screen.getByRole('button', { name: `${en.ui.moreActions} · Lead` }))
+  expect(screen.getAllByRole('menuitem').map((el) => el.textContent)).toEqual([en.ui.coachInLibrary])
+  fireEvent.click(screen.getByRole('button', { name: `${en.ui.moreActions} · Lead` }))
+  const chips = document.querySelectorAll<HTMLButtonElement>('.rt-member-bar .rt-chip')
+  fireEvent.contextMenu(chips[0], { clientX: 20, clientY: 20 })
+  expect(screen.getAllByRole('menuitem').map((el) => el.textContent)).toEqual([en.ui.coachInLibrary])
+
+  // 2. Normal member in active team: exact order Coach -> Reset -> separator -> Remove (danger).
+  fireEvent.contextMenu(chips[1], { clientX: 40, clientY: 20 })
+  const menu = screen.getByRole('menu')
+  expect(within(menu).getAllByRole('menuitem').map((el) => el.textContent)).toEqual([
+    en.ui.coachInLibrary,
+    en.ui.resetSession,
+    en.ui.removeMember,
+  ])
+  expect(within(menu).getByRole('separator')).toBeTruthy()
+  expect(within(menu).getByRole('menuitem', { name: en.ui.removeMember }).getAttribute('data-danger')).toBe('true')
+
+  // 3. Retired/deleted role: Coach in role library is disabled with disabledReason.
+  fireEvent.contextMenu(chips[2], { clientX: 60, clientY: 20 })
+  const disabledCoach = screen.getByRole<HTMLButtonElement>('menuitem', { name: en.ui.coachInLibrary })
+  expect(disabledCoach.disabled).toBe(true)
+  expect(disabledCoach.getAttribute('aria-description')).toBe(en.ui.coachRoleDeleted)
+
+  // 4. Concurrent deletion right before launching stays in original team with Notice and does not jump to library.
+  fireEvent.contextMenu(chips[1], { clientX: 40, clientY: 20 })
+  fireEvent.click(screen.getByRole('menuitem', { name: en.ui.coachInLibrary }))
+  const modal = within(screen.getByRole('dialog', { name: en.ui.coachInLibrary }))
+  roleIds = ['lead'] // Scout deleted concurrently on disk before submit.
+  fireEvent.click(modal.getByRole('button', { name: en.ui.coachOpenLibraryOnly }))
+  await screen.findByText(en.ui.coachRoleMissing)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByRole('button', { name: en.ui.teams }).getAttribute('aria-current')).toBe('page')
+  expect(screen.queryByLabelText(en.ui.rolesList)).toBeNull()
+
+  // 5. Archived team (leader & member) both keep ellipsis menu & chip context menu with ONLY Coach in role library.
+  fireEvent.click(screen.getByText(en.ui.archive))
+  fireEvent.click(screen.getByRole('button', { name: 'Past Alpha' }))
+  await screen.findByText('stream:old-lead-session')
+  fireEvent.click(screen.getByRole('button', { name: `${en.ui.moreActions} · Lead` }))
+  expect(screen.getAllByRole('menuitem').map((el) => el.textContent)).toEqual([en.ui.coachInLibrary])
+  const oldChips = document.querySelectorAll<HTMLButtonElement>('.rt-member-bar .rt-chip')
+  fireEvent.contextMenu(oldChips[1], { clientX: 60, clientY: 20 })
+  expect(screen.getAllByRole('menuitem').map((el) => el.textContent)).toEqual([en.ui.coachInLibrary])
+  view.unmount()
+})
+
+it('runs full seat coaching roundtrip with modal prompts, guards, temporary splitView, revision hint, and return cleanup', async () => {
+  installTestStorage()
+  rememberNavigation('page', 'teams')
+  rememberNavigation('layout', 'focus')
+  rememberNavigation('role', 'lead')
+  rememberRoleView('scout', 'settingsOnly')
+
+  // Verify verbatim zh and en prompt templates across all 3 combinations.
+  expect(buildCoachPrompt({
+    language: 'zh', runId: 'r1', teamTitle: 'Alpha', seatId: 's1', seatName: '侦察', note: '先查配置', includeContext: false,
+  })).toBe('先查配置')
+  const zhTier1 = buildCoachPrompt({
+    language: 'zh', runId: 'r1', teamTitle: 'Alpha', seatId: 's1', seatName: '侦察', note: '   ', includeContext: true,
+  })
+  expect(zhTier1).toContain('【团队现场复盘】来源：@[Alpha](role-team-review:r1) · 成员「侦察」（seatId: s1）')
+  expect(zhTier1).toContain('使用 read_team_transcript（传 tail: true）读取该 seatId 末尾最近几轮对话')
+  expect(zhTier1).toContain('先给我确认，不要直接修改档案。')
+  const zhTier2 = buildCoachPrompt({
+    language: 'zh', runId: 'r1', teamTitle: 'Alpha', seatId: 's1', seatName: '侦察', note: '改配置前先核对', includeContext: true,
+  })
+  expect(zhTier2).toContain('用户关注点：改配置前先核对')
+  expect(zhTier2).toContain('请优先沉淀为经验（同主题先修订已有经验，仅长期岗位职责变化才改角色设定）')
+  const enTier1 = buildCoachPrompt({
+    language: 'en', runId: 'r1', teamTitle: 'Alpha', seatId: 's1', seatName: 'Scout', note: '', includeContext: true,
+  })
+  expect(enTier1).toContain('[Team debrief] Source: @[Alpha](role-team-review:r1) · Member “Scout” (seatId: s1)')
+  expect(enTier1).toContain('Wait for my confirmation before saving.')
+  const enTier2 = buildCoachPrompt({
+    language: 'en', runId: 'r1', teamTitle: 'Alpha', seatId: 's1', seatName: 'Scout', note: 'Verify fields first', includeContext: true,
+  })
+  expect(enTier2).toContain('User note: Verify fields first')
+  expect(enTier2).toContain('save it directly')
+
+  const run = {
+    runId: 'team-rt',
+    title: 'Alpha',
+    status: 'active' as const,
+    leaderSeatId: 'lead',
+    rootSessionId: 'lead-session',
+    workspaceCwd: '/workspace/alpha',
+    createdAt: '2026-12-01T00:00:00Z',
+  }
+  const lead = { ...seat('lead', null), runId: run.runId, roleId: 'lead', displayName: 'Lead' }
+  const scout = { ...seat('scout', 'lead'), runId: run.runId, roleId: 'scout', displayName: 'Scout' }
+  let scoutRevision = 1
+  let scoutDocText = serializeMarkdown({ id: 'scout', name: 'Scout' }, 'Initial body')
+  let scoutDocHash = 'a'.repeat(64)
+  let teamDeleted = false
+  let briefText = 'Initial brief'
+  let briefHash: string | null = 'b'.repeat(64)
+  let existingTrainings: { trainingId: string; roleId: string; sessionId: string; mode: string; status: string; createdAt: string; updatedAt: string }[] = []
+
+  const call = vi.fn(async (method: string, req?: Record<string, unknown>) => {
+    if (method === 'listRoles') return [
+      { roleId: 'lead', publishedRevision: 1, error: null },
+      { roleId: 'scout', publishedRevision: scoutRevision, error: null },
+    ]
+    if (method === 'readSnapshot') {
+      const id = String(req)
+      return { role: { meta: { id, name: id === 'lead' ? 'Lead' : 'Scout' }, body: 'Body' }, memories: [] }
+    }
+    if (method === 'listTrainings') {
+      return req?.roleId ? existingTrainings.filter((t) => t.roleId === req.roleId) : existingTrainings
+    }
+    if (method === 'openTraining') {
+      const row = existingTrainings.find((t) => t.roleId === req?.roleId) ?? {
+        trainingId: 'tr-scout-1',
+        roleId: String(req?.roleId),
+        sessionId: 'rt-training-scout-1',
+        mode: 'coach',
+        status: 'active',
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+      }
+      if (!existingTrainings.some((t) => t.trainingId === row.trainingId)) existingTrainings = [row]
+      return row
+    }
+    if (method === 'createTraining') {
+      const fresh = {
+        trainingId: 'tr-scout-fresh',
+        roleId: String(req?.roleId),
+        sessionId: 'rt-training-scout-fresh',
+        mode: String(req?.mode ?? 'debrief'),
+        status: 'active',
+        createdAt: '2026-12-03T00:00:00Z',
+        updatedAt: '2026-12-03T00:00:00Z',
+      }
+      existingTrainings = [fresh]
+      return fresh
+    }
+    if (method === 'listTeams') return teamDeleted ? [] : [{ ...run, memberCount: 2 }]
+    if (method === 'getTeam') return { run, seats: [lead, scout] }
+    if (method === 'teamSchedules') return []
+    if (method === 'getTeamBrief') return { text: briefText, hash: briefHash, updatedAt: '2026-12-01T00:00:00Z', updatedBy: 'user' }
+    if (method === 'saveTeamBrief') {
+      briefText = String(req?.text ?? '')
+      briefHash = 'c'.repeat(64)
+      return { ok: true, brief: { text: briefText, hash: briefHash, updatedAt: '2026-12-03T00:00:00Z', updatedBy: 'user' } }
+    }
+    if (method === 'listMemories') return []
+    if (method === 'readDocument') return { text: scoutDocText, hash: scoutDocHash }
+    if (method === 'saveDocument') {
+      scoutRevision = 2
+      scoutDocText = String(req?.text ?? scoutDocText)
+      scoutDocHash = 'd'.repeat(64)
+      return { ok: true, status: { roleId: 'scout', publishedRevision: scoutRevision, error: null }, hash: scoutDocHash }
+    }
+    return null
+  })
+
+  const h = harness(call)
+  const view = h.mount(<App />)
+  await screen.findByText('stream:lead-session')
+
+  // Focus Scout chip, open TeamDrawer and create an unsaved Brief edit.
+  const chips = document.querySelectorAll<HTMLButtonElement>('.rt-member-bar .rt-chip')
+  fireEvent.click(chips[1])
+  await screen.findByText('stream:scout-session')
+  fireEvent.click(screen.getByRole('button', { name: en.ui.teamPanel }))
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.edit }))
+  fireEvent.change(screen.getByRole('textbox', { name: en.ui.teamBrief }), { target: { value: 'Updated brief draft' } })
+
+  // Open CoachModal for Scout via ellipsis menu.
+  fireEvent.click(screen.getByRole('button', { name: `${en.ui.moreActions} · Scout` }))
+  fireEvent.click(screen.getByRole('menuitem', { name: en.ui.coachInLibrary }))
+  const modal = within(screen.getByRole('dialog', { name: en.ui.coachInLibrary }))
+  expect(modal.getByText(en.ui.coachFrom.replace('{team}', 'Alpha').replace('{seat}', 'Scout'))).toBeTruthy()
+  // No prior trainings => freshChat checkbox is hidden.
+  expect(modal.queryByLabelText(en.ui.coachFreshChat)).toBeNull()
+
+  // Unchecking includeContext with blank note disables submit button.
+  const includeBox = modal.getByLabelText<HTMLInputElement>(en.ui.coachIncludeContext)
+  const submitBtn = modal.getByRole<HTMLButtonElement>('button', { name: en.ui.coachSubmit })
+  expect(includeBox.checked).toBe(true)
+  expect(submitBtn.disabled).toBe(false)
+  fireEvent.click(includeBox)
+  expect(submitBtn.disabled).toBe(true)
+
+  // Re-check includeContext, fill note, submit => BriefGuard intercepts unsaved brief without stacking modals.
+  fireEvent.click(includeBox)
+  fireEvent.change(modal.getByLabelText(en.ui.coachPromptLabel), { target: { value: 'Check config schema first' } })
+  fireEvent.click(submitBtn)
+  const briefDialog = within(await screen.findByRole('dialog', { name: en.ui.briefUnsaved }))
+  expect(screen.queryByRole('dialog', { name: en.ui.coachInLibrary })).toBeNull()
+  fireEvent.click(briefDialog.getByRole('button', { name: en.ui.briefSaveAndLeave }))
+
+  // Lands directly on Scout (never opened Lead's training), temporary splitView without overwriting settingsOnly preference.
+  const backButton = await screen.findByRole('button', { name: en.ui.coachReturnTeam.replace('{title}', 'Alpha') })
+  expect(backButton).toBeTruthy()
+  expect(call).toHaveBeenCalledWith('saveTeamBrief', expect.objectContaining({ text: 'Updated brief draft' }))
+  expect(call).not.toHaveBeenCalledWith('openTraining', { roleId: 'lead' })
+  expect(vi.mocked(h.ui.sendTrainingMessage)).toHaveBeenCalledWith(
+    'rt-training-scout-1',
+    expect.stringContaining('@[Alpha](role-team-review:team-rt)'),
+  )
+  expect(vi.mocked(h.ui.sendTrainingMessage).mock.calls[0][1]).toContain('User note: Check config schema first')
+  expect(document.querySelector('.rt-split')?.getAttribute('data-view')).toBe('splitView')
+  expect(localStorage.getItem('dsh.roleTeam.navigation.roleView.scout')).toBe('settingsOnly')
+  expect(screen.queryByText(/Updated to v/)).toBeNull()
+
+  // Edit Scout profile: test leaveProfile unsaved guard, save to publish v2, and see the v2 hint on return bar.
+  await screen.findByText('Initial body')
+  fireEvent.click(screen.getByRole('button', { name: en.ui.edit }))
+  const bodyBox = screen.getByRole('textbox', { name: en.ui.body })
+  fireEvent.change(bodyBox, { target: { value: 'Always verify config schema first.' } })
+  fireEvent.click(backButton)
+  // ProfileGuard intercepts departure!
+  const unsavedProfile = within(await screen.findByRole('dialog'))
+  fireEvent.click(unsavedProfile.getByRole('button', { name: en.ui.keepEditing }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: en.ui.save }))
+  await screen.findByText(en.ui.coachUpdatedHint.replace('{n}', '2'))
+
+  // Return to team: restores exact team, Scout focus, Focus layout, and open TeamDrawer!
+  fireEvent.click(screen.getByRole('button', { name: en.ui.coachReturnTeam.replace('{title}', 'Alpha') }))
+  await screen.findByText('stream:scout-session')
+  expect(document.querySelectorAll('.rt-member-bar .rt-chip')[1].getAttribute('aria-pressed')).toBe('true')
+  expect(screen.getByRole('button', { name: en.ui.focus }).getAttribute('aria-pressed')).toBe('true')
+  expect(screen.getByRole('button', { name: en.ui.teamPanel }).getAttribute('aria-expanded')).toBe('true')
+
+  // Second trip: existing training history now reveals freshChat checkbox; test freshChat + unchecking includeContext (no @team token).
+  vi.mocked(h.ui.sendTrainingMessage).mockClear()
+  fireEvent.click(screen.getByRole('button', { name: `${en.ui.moreActions} · Scout` }))
+  fireEvent.click(screen.getByRole('menuitem', { name: en.ui.coachInLibrary }))
+  const modal2 = within(screen.getByRole('dialog', { name: en.ui.coachInLibrary }))
+  const freshBox = await modal2.findByLabelText<HTMLInputElement>(en.ui.coachFreshChat)
+  expect(freshBox.checked).toBe(false)
+  fireEvent.click(freshBox)
+  fireEvent.click(modal2.getByLabelText(en.ui.coachIncludeContext))
+  fireEvent.change(modal2.getByLabelText(en.ui.coachPromptLabel), { target: { value: 'Remember to run typecheck' } })
+  fireEvent.click(modal2.getByRole('button', { name: en.ui.coachSubmit }))
+  await screen.findByRole('button', { name: en.ui.coachReturnTeam.replace('{title}', 'Alpha') })
+  expect(call).toHaveBeenCalledWith('createTraining', { roleId: 'scout', mode: 'debrief', sourceRunId: 'team-rt' })
+  expect(vi.mocked(h.ui.sendTrainingMessage)).toHaveBeenCalledWith('rt-training-scout-fresh', 'Remember to run typecheck')
+  expect(vi.mocked(h.ui.sendTrainingMessage).mock.calls[0][1]).not.toContain('role-team-review:')
+
+  // Switching to another role clears the return bar.
+  fireEvent.click(within(screen.getByLabelText(en.ui.rolesList)).getByRole('button', { name: 'Lead' }))
+  expect(screen.queryByRole('button', { name: en.ui.coachReturnTeam.replace('{title}', 'Alpha') })).toBeNull()
+
+  // Go back via top nav, test "Open role library only" (no sendTrainingMessage/createTraining), then return after team deletion.
+  fireEvent.click(screen.getByRole('button', { name: en.ui.teams }))
+  await screen.findByText('stream:lead-session')
+  vi.mocked(h.ui.sendTrainingMessage).mockClear()
+  const createCallsBefore = call.mock.calls.filter(([m]) => m === 'createTraining').length
+  fireEvent.click(screen.getByRole('button', { name: `${en.ui.moreActions} · Lead` }))
+  fireEvent.click(screen.getByRole('menuitem', { name: en.ui.coachInLibrary }))
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: en.ui.coachOpenLibraryOnly }))
+  const leadBack = await screen.findByRole('button', { name: en.ui.coachReturnTeam.replace('{title}', 'Alpha') })
+  expect(vi.mocked(h.ui.sendTrainingMessage)).not.toHaveBeenCalled()
+  expect(call.mock.calls.filter(([m]) => m === 'createTraining')).toHaveLength(createCallsBefore)
+
+  // Dismiss button clears return bar explicitly; switching back via top nav and launching again restores it.
+  fireEvent.click(screen.getByRole('button', { name: en.ui.coachDismissReturn }))
+  expect(screen.queryByRole('button', { name: en.ui.coachReturnTeam.replace('{title}', 'Alpha') })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: en.ui.teams }))
+  await screen.findByText('stream:lead-session')
+  fireEvent.click(screen.getByRole('button', { name: `${en.ui.moreActions} · Lead` }))
+  fireEvent.click(screen.getByRole('menuitem', { name: en.ui.coachInLibrary }))
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: en.ui.coachOpenLibraryOnly }))
+  const leadBack2 = await screen.findByRole('button', { name: en.ui.coachReturnTeam.replace('{title}', 'Alpha') })
+
+  // Return when team was deleted shows Notice fallback.
+  teamDeleted = true
+  fireEvent.click(leadBack2)
+  await screen.findByText(en.ui.coachTeamDeleted.replace('{title}', 'Alpha'))
+  view.unmount()
 })

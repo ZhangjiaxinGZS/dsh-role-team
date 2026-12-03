@@ -6,23 +6,26 @@ import { PaneDivider, paneStyle, usePaneWidths } from '../PaneDivider.js'
 import { useNavigation } from '../navigation.js'
 import {
   IconChevronRightOutlineRegular,
+  IconEditOutlineRegular,
   IconPanelLeftOutlineRegular,
   IconPlusOutlineRegular,
   Tooltip,
   HoverCard,
   Menu,
+  MenuItemButton,
   IconChevronDownOutlineRegular,
   IconEllipsisOutlineRegular,
   IconSettingsOutlineRegular,
   IconFlatListOutlineRegular,
   IconRefreshOutlineRegular,
   IconTrashOutlineRegular,
-  type MenuEntry,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useActivity, useReadReceipt } from './activity.js'
 import { ActivityLabel } from './ActivityLabel.js'
-import { Fragment, useContext, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { SessionCache } from './session-cache.js'
+import { MissingRoleError, type CoachLaunch, type TeamRestore } from '../coach-roundtrip.js'
+import { SeatCoachModal } from './SeatCoachModal.js'
 import {
   MoreMenu,
   Modal,
@@ -38,19 +41,37 @@ import {
 import { TeamSetup, type RoleChoice } from '../team-setup/TeamSetup.js'
 import { SessionPane, sessionTarget } from './SessionPane.js'
 
-export function Workbench({ roles }: { roles: RoleChoice[] }) {
+export function Workbench({
+  roles,
+  onCoachSeat,
+  restore,
+  onRestoreHandled,
+}: {
+  roles: RoleChoice[]
+  onCoachSeat?: (launch: CoachLaunch) => Promise<void>
+  restore?: TeamRestore
+  onRestoreHandled?: (token: number) => void
+}) {
   const { call, t } = useUi(),
     runs = useLoad('runs', () => call('listTeams', { includeMemberCounts: true }), 5000)
   const [selected, setSelected] = useNavigation('team'),
     [setup, setSetup] = useState(false)
   const [collapsed, setCollapsed] = useState(false),
-    [confirm, setConfirm] = useState<{ run: Run; method: 'archiveTeam' | 'deleteTeam' }>()
+    [confirm, setConfirm] = useState<{ run: Run; method: 'archiveTeam' | 'deleteTeam' }>(),
+    [restoreNotice, setRestoreNotice] = useState('')
   const archiveId = confirm?.method === 'archiveTeam' ? confirm.run.runId : ''
   const impact = useLoad(archiveId, () => archiveId ? call('teamArchiveImpact', { runId: archiveId }) : Promise.resolve(0), archiveId ? 2500 : 0)
   const action = useAction()
   const list = runs.data ?? [],
     active = list.filter((r) => r.status === 'active')
   const id = selected === '' ? undefined : list.find((r) => r.runId === selected)?.runId ?? active[0]?.runId
+  useEffect(() => {
+    if (!restore || !runs.data) return
+    if (!runs.data.some((r) => r.runId === restore.runId)) {
+      setRestoreNotice(t('coachTeamDeleted').replace('{title}', () => restore.runTitle))
+      onRestoreHandled?.(restore.token)
+    }
+  }, [restore, runs.data, onRestoreHandled, t])
   const toggle = (
     <button
       className="rt-icon"
@@ -68,7 +89,7 @@ export function Workbench({ roles }: { roles: RoleChoice[] }) {
     return (
       <div key={r.runId} className="rt-list-row">
         <HoverCard openDelayMs={350} anchor={<button className="rt-team-select" title={r.title}
-          aria-current={id === r.runId ? 'page' : undefined} onClick={() => setSelected(r.runId)}>
+          aria-current={id === r.runId ? 'page' : undefined} onClick={() => { setRestoreNotice(''); setSelected(r.runId) }}>
           <ActivityLabel title={r.title} ids={r.memberSessionIds ?? []} leader={r.rootSessionId} />
         </button>} content={<TeamPreview run={r} />} />
         {r.memberCount !== undefined && <small title={t('members')} className="rt-member-count">{r.memberCount}</small>}
@@ -108,9 +129,18 @@ export function Workbench({ roles }: { roles: RoleChoice[] }) {
       )}
       {!collapsed && <PaneDivider label={t('teamsList')} kind="list" pane="list" resize={listSize.resize} />}
       <div className="rt-board">
-        <Notice>{runs.error}</Notice>
+        <Notice>{runs.error || restoreNotice}</Notice>
         {id ? (
-          <TeamBoard key={id} run={list.find(r => r.runId === id)!} roles={roles} toggle={toggle} onMembersChanged={runs.refresh} />
+          <TeamBoard
+            key={id}
+            run={list.find(r => r.runId === id)!}
+            roles={roles}
+            toggle={toggle}
+            onMembersChanged={runs.refresh}
+            onCoachSeat={onCoachSeat}
+            restore={restore?.runId === id ? restore : undefined}
+            onRestoreHandled={onRestoreHandled}
+          />
         ) : (
           <>
             <div className="rt-controls">{toggle}</div>
@@ -188,8 +218,14 @@ function dominantSeat(board: HTMLElement) {
   return winner
 }
 
-function TeamBoard({ run, roles, toggle, onMembersChanged }: {
-  run: Run; roles: RoleChoice[]; toggle: React.ReactNode; onMembersChanged: () => void
+function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore, onRestoreHandled }: {
+  run: Run
+  roles: RoleChoice[]
+  toggle: React.ReactNode
+  onMembersChanged: () => void
+  onCoachSeat?: (launch: CoachLaunch) => Promise<void>
+  restore?: TeamRestore
+  onRestoreHandled?: (token: number) => void
 }) {
   const id = run.runId
   const tasks = useTeamTasks(run)
@@ -197,16 +233,18 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
   const { call, t } = useUi(),
     team = useLoad(id, () => call('getTeam', { runId: id }), 2500)
   const [layout, setLayout] = useNavigation('layout'),
-    [focus, setFocus] = useState(''),
+    [focus, setFocus] = useState(() => restore?.seatId ?? ''),
     [add, setAdd] = useState(false)
   const single = layout === 'focus'
-  const [drawerOpen, showDrawer] = useState(false)
+  const [drawerOpen, showDrawer] = useState(() => restore?.drawerOpen ?? false)
   const taskButton = useRef<HTMLButtonElement>(null)
   const drawer = useRef<DrawerHandle>(null)
   const [settings, showSettings] = useState(false)
   const board = useRef<HTMLDivElement>(null)
   const [reset, setReset] = useState<Seat>()
   const [remove, setRemove] = useState<Seat>()
+  const [coach, setCoach] = useState<Seat>()
+  const [coachError, setCoachError] = useState('')
   const sessions = useContext(SessionCache)
   const focusGesture = useRef(false)
   useLayoutEffect(() => {
@@ -253,6 +291,21 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
   const viewedId = visibleSeats.some(s => s.seatId === focus) ? focus : loaded?.run.leaderSeatId
   const viewed = visibleSeats.find(s => s.seatId === viewedId)
   useReadReceipt(loaded?.run.status === 'active' ? viewed?.currentSessionId : undefined)
+  useLayoutEffect(() => {
+    if (!restore || !loaded) return
+    const nextSeat = visibleSeats.some((s) => s.seatId === restore.seatId) ? restore.seatId : loaded.run.leaderSeatId
+    setFocus(nextSeat)
+    showDrawer(restore.drawerOpen)
+    if (restore.layout !== layout) setLayout(restore.layout)
+    if (restore.layout !== 'focus') {
+      const col = Array.from(board.current?.children ?? []).find((el) => el.getAttribute('data-seat') === nextSeat)
+      if (col) {
+        keepSelection()
+        col.scrollIntoView?.({ block: 'nearest', inline: 'start', behavior: 'instant' })
+      }
+    }
+    onRestoreHandled?.(restore.token)
+  }, [restore, loaded])
   if (!team.data)
     return (
       <div className="rt-pane-status">
@@ -271,9 +324,43 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
     seats = data.seats.filter((s) => s.status !== 'archived' || !active),
     target = seats.some(s => s.seatId === focus) ? focus : data.run.leaderSeatId
   const selected = seats.find(s => s.seatId === target)
+  const canCoachSeat = (_seat: Seat) => Boolean(onCoachSeat)
+  const hasRoleInLibrary = (seat: Seat) => roles.some((r) => r.id === seat.roleId)
   const canResetSeat = (seat: Seat) => active && seat.status === 'active' && !seat.joining &&
     seats.some(s => s.seatId === seat.parentSeatId) && !seats.some(s => s.parentSeatId === seat.seatId && s.status !== 'archived')
   const canRemoveSeat = (seat: Seat) => active && seat.status === 'active' && !seat.joining && seat.parentSeatId !== null
+  async function performCoachLaunch(payload: CoachLaunch) {
+    if (!onCoachSeat) return
+    setCoachError('')
+    try {
+      await onCoachSeat(payload)
+      setCoach(undefined)
+    } catch (error) {
+      if (error instanceof MissingRoleError) {
+        setCoach(undefined)
+        setCoachError(error.message)
+        return
+      }
+      throw error
+    }
+  }
+  async function handleCoachLaunch(payload: CoachLaunch) {
+    if (!drawer.current) return performCoachLaunch(payload)
+    let inSyncCall = true
+    let syncPromise: Promise<void> | undefined
+    drawer.current.requestLeave(() => {
+      if (inSyncCall) {
+        syncPromise = performCoachLaunch(payload)
+      } else {
+        void performCoachLaunch(payload).catch((error) => {
+          setCoachError(error instanceof Error ? error.message : String(error))
+        })
+      }
+    })
+    inSyncCall = false
+    if (syncPromise) return syncPromise
+    setCoach(undefined)
+  }
   function pickSeat(seatId: string) {
     setFocus(seatId)
     if (single) return
@@ -292,7 +379,7 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
   }
   return (
     <>
-      <Notice>{team.error}</Notice>
+      <Notice>{team.error || coachError}</Notice>
       <header className="rt-controls">
         <div className="rt-team-navigation">
           {toggle}
@@ -321,7 +408,18 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
         </button>
       </header>
       <MemberBar seats={seats} active={active} target={target} selected={selected} pickSeat={pickSeat}
-        canReset={canResetSeat} canRemove={canRemoveSeat} onReset={setReset} onRemove={setRemove} />
+        canCoach={canCoachSeat} hasRole={hasRoleInLibrary} canReset={canResetSeat} canRemove={canRemoveSeat}
+        onCoach={(seat) => {
+          setCoachError('')
+          if (!hasRoleInLibrary(seat)) {
+            setCoachError(t('coachRoleMissing'))
+            return
+          }
+          setCoach(seat)
+        }}
+        onReset={setReset} onRemove={setRemove} />
+      {coach && <SeatCoachModal run={data.run} seat={coach} layout={layout} drawerOpen={drawerOpen}
+        close={() => setCoach(undefined)} launch={handleCoachLaunch} />}
       {reset && <SeatResetModal seat={reset} close={() => setReset(undefined)} done={() => {
         setReset(undefined)
         team.refresh()
@@ -422,10 +520,13 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
     </>
   )
 }
-function MemberBar({ seats, active, target, selected, pickSeat, canReset, canRemove, onReset, onRemove }: {
+function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRole, canReset, canRemove, onCoach, onReset, onRemove }: {
   selected?: Seat
+  canCoach: (seat: Seat) => boolean
+  hasRole: (seat: Seat) => boolean
   canReset: (seat: Seat) => boolean
   canRemove: (seat: Seat) => boolean
+  onCoach: (seat: Seat) => void
   onReset: (seat: Seat) => void
   onRemove: (seat: Seat) => void
   seats: Seat[]; active: boolean; target: string; pickSeat: (id: string) => void
@@ -439,22 +540,44 @@ function MemberBar({ seats, active, target, selected, pickSeat, canReset, canRem
   const [picker, showPicker] = useState(false)
   const [seatMenu, showSeatMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ seat: Seat; point: { x: number; y: number }; trigger: HTMLElement }>()
-  function seatActions(seat: Seat): MenuEntry[] {
-    const items: MenuEntry[] = []
-    if (canReset(seat))
-      items.push({ id: 'resetSession', label: t('resetSession'), icon: <IconRefreshOutlineRegular size={16} /> })
-    if (canRemove(seat)) {
-      if (items.length) items.push({ type: 'separator', id: 'seat-danger-sep' })
-      items.push({ id: 'removeMember', label: t('removeMember'), icon: <IconTrashOutlineRegular size={16} />, danger: true })
-    }
-    return items
+  const hasSeatActions = (seat: Seat) => canCoach(seat) || canReset(seat) || canRemove(seat)
+  function renderSeatMenuItems(seat: Seat, close: () => void) {
+    const showCoach = canCoach(seat)
+    const roleMissing = showCoach && !hasRole(seat)
+    const showReset = canReset(seat)
+    const showRemove = canRemove(seat)
+    return <>
+      {showCoach && (
+        <MenuItemButton
+          icon={<IconEditOutlineRegular size={16} />}
+          disabled={roleMissing}
+          disabledReason={roleMissing ? t('coachRoleDeleted') : undefined}
+          onSelect={() => { close(); onCoach(seat) }}
+        >
+          {t('coachInLibrary')}
+        </MenuItemButton>
+      )}
+      {showReset && (
+        <MenuItemButton
+          icon={<IconRefreshOutlineRegular size={16} />}
+          onSelect={() => { close(); onReset(seat) }}
+        >
+          {t('resetSession')}
+        </MenuItemButton>
+      )}
+      {showRemove && (
+        <MenuItemButton
+          icon={<IconTrashOutlineRegular size={16} />}
+          danger
+          separatorBefore={showCoach || showReset}
+          onSelect={() => { close(); onRemove(seat) }}
+        >
+          {t('removeMember')}
+        </MenuItemButton>
+      )}
+    </>
   }
-  function triggerAction(actionId: string, seat: Seat) {
-    if (actionId === 'resetSession') onReset(seat)
-    else if (actionId === 'removeMember') onRemove(seat)
-  }
-  const selectedItems = selected ? seatActions(selected) : []
-  const hasMenu = selectedItems.length > 0
+  const hasMenu = selected ? hasSeatActions(selected) : false
   useLayoutEffect(() => {
     const strip = chips.current!, content = track.current!, bar = row.current!
     const edges = () => {
@@ -503,7 +626,7 @@ function MemberBar({ seats, active, target, selected, pickSeat, canReset, canRem
             <button key={s.seatId} className="rt-chip" data-seat={s.seatId} title={s.displayName}
               aria-pressed={target === s.seatId} onClick={() => select(s.seatId)}
               onContextMenu={e => {
-                if (!seatActions(s).length) return
+                if (!hasSeatActions(s)) return
                 e.preventDefault()
                 showSeatMenu(false)
                 setContextMenu({ seat: s, point: { x: e.clientX, y: e.clientY }, trigger: e.currentTarget })
@@ -527,20 +650,16 @@ function MemberBar({ seats, active, target, selected, pickSeat, canReset, canRem
           aria-haspopup="menu" aria-expanded={seatMenu} onClick={() => { setContextMenu(undefined); showSeatMenu(!seatMenu) }}>
           <IconEllipsisOutlineRegular size={16} />
         </button>}
-        items={seatMenu ? selectedItems : []}
-        onClose={() => showSeatMenu(false)}
-        onSelect={actionId => { showSeatMenu(false); triggerAction(actionId, selected) }} />}
+        onClose={() => showSeatMenu(false)}>
+        {seatMenu ? renderSeatMenuItems(selected, () => showSeatMenu(false)) : null}
+      </Menu>}
       <Menu open={!!contextMenu} contextual portal autoFocus
         anchor={<span aria-hidden />}
         anchorPoint={contextMenu?.point}
         returnFocus={() => contextMenu?.trigger ?? null}
-        items={contextMenu ? seatActions(contextMenu.seat) : []}
-        onClose={() => setContextMenu(undefined)}
-        onSelect={actionId => {
-          const seat = contextMenu?.seat
-          setContextMenu(undefined)
-          if (seat) triggerAction(actionId, seat)
-        }} />
+        onClose={() => setContextMenu(undefined)}>
+        {contextMenu ? renderSeatMenuItems(contextMenu.seat, () => setContextMenu(undefined)) : null}
+      </Menu>
     </nav>
   )
 }

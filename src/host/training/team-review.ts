@@ -12,7 +12,7 @@ import type { TeamRuntime } from '../team-runtime/index.js'
 type Training = IndexRecord<'training_sessions'>
 const overviewInput = z.strictObject({ runId: z.string().min(1).max(128) })
 const transcriptInput = overviewInput.extend({ seatId: z.string().min(1).max(256).optional(),
-  fromTurn: z.int().min(1).optional(), limit: z.int().min(1).max(15).optional() })
+  fromTurn: z.int().min(1).optional(), limit: z.int().min(1).max(15).optional(), tail: z.boolean().optional() })
 // Tool outputs use the host's enforced JSON Schema subset (oneOf, no Zod anyOf/minimum keywords).
 function objectResult(properties: Record<string, JsonSchemaNode>, optional: string[] = []): JsonSchemaNode {
   return { type: 'object', properties, additionalProperties: false, required: Object.keys(properties).filter(k => !optional.includes(k)) }
@@ -98,7 +98,13 @@ function appendMessage(turn: Turn, label: string, message: Message) {
   }
 }
 
-function transcript(events: readonly SessionEvent[], start: number, from: number, limit: number, seatId: string, generation: number) {
+function transcript(events: readonly SessionEvent[], start: number, fromTurn: number | undefined, limit: number, seatId: string, generation: number, tail = false) {
+  let from = fromTurn ?? 1
+  if (tail && fromTurn === undefined) {
+    let total = 0
+    for (let i = start; i < events.length; i++) if (events[i].type === 'turn/start') total++
+    from = Math.max(1, total - limit + 1)
+  }
   let count = 0, turn: Turn | undefined
   const turns: Turn[] = []
   for (let i = start; i < events.length; i++) {
@@ -198,13 +204,13 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
     const overviewTool = name === 'inspect_team_overview'
     agent.ctx.tools.register({ name,
       description: overviewTool ? 'Inspect all seats, generations, brief and tasks in a team explicitly mentioned by the user (read only).'
-        : 'Read a page of conversation from one seat in a team explicitly mentioned by the user. Defaults to its leader and current generation; fromTurn is 1-based, limit is 1–15.',
+        : 'Read a page of conversation from one seat in a team explicitly mentioned by the user. Defaults to its leader and current generation; fromTurn is 1-based, limit is 1–15. Pass tail: true (without fromTurn) to read the most recent limit turns directly.',
       parameters: { ...z.toJSONSchema(overviewTool ? overviewInput : transcriptInput) },
       output: { schema: overviewTool ? overviewOutput : transcriptOutput, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       execute: async (args, exec) => {
         exec.signal.throwIfAborted()
         const input: z.infer<typeof transcriptInput> = overviewTool ? overviewInput.parse(args) : transcriptInput.parse(args)
-        const { runId, seatId, fromTurn = 1, limit = 5 } = input
+        const { runId, seatId, fromTurn, limit = 5, tail = false } = input
         if (exec.agent !== agent || !team.training.current(row.roleId).some(r => r.trainingId === row.trainingId)
           || !grants.has(runId) || !canRead(team, runId, grants.get(runId)))
           throw new Error(english ? 'Team review access denied. Mention this team with @ in this coaching chat.' : '无权读取该团队。请先在当前培养对话中用 @ 引用该团队。')
@@ -213,7 +219,7 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
         const seat = seats.find(s => s.seatId === (seatId ?? run.leaderSeatId))
         if (!seat) throw new Error(english ? 'Seat does not belong to the mentioned team.' : '该席位不属于所引用的团队。')
         return withEvents(team, seat.currentSessionId, (events, start) =>
-          transcript(events, start, fromTurn, limit, seat.seatId, seat.currentGeneration), exec.signal)
+          transcript(events, start, fromTurn, limit, seat.seatId, seat.currentGeneration, tail), exec.signal)
       },
     })
   }
