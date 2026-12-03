@@ -788,6 +788,14 @@ it('archives a child, transfers open tasks, preserves audit history and serializ
       expect.objectContaining({ id: done.id, ownerId: oldId }),
     ]),
   )
+  expect(model.requests.filter((r) => r.sessionId === updated.currentSessionId)).toHaveLength(0)
+  await service.promptSeat({
+    seatId: updated.seatId,
+    generation: updated.currentGeneration,
+    text: 'resume with handoff',
+    delivery: 'queue',
+    requestId: crypto.randomUUID(),
+  })
   await vi.waitFor(() =>
     expect(JSON.stringify(request(updated.currentSessionId).messages)).toContain('only-handoff'),
   )
@@ -879,8 +887,16 @@ it('carries a role model and effort across training, team admission and restart'
   await vi.waitFor(() => expect(service.index.models.get(roleId)?.selection).toEqual(choice))
   const a = await newTeam('甲')
   const child = await service.addMember({ runId: a.run.runId, roleId })
+  expect(model.requests.filter((r) => r.sessionId === child.currentSessionId)).toHaveLength(0)
+  await service.promptSeat({
+    seatId: child.seatId,
+    generation: 1,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: 'Check model route',
+  })
   await vi.waitFor(() => expect(request(child.currentSessionId).model).toBe('authoring'))
-  expect(ctx.agents.get(child.currentSessionId as SessionId)?.model.current()).toEqual(choice)
+  expect(request(child.currentSessionId).reasoningEffort).toBe('high')
   // Both providers publish the same model ID and caption. Persist the exact route.
   ctx.llm.registerAdapter(['second-fixture'], model)
   const next = { provider: 'second-fixture', model: choice.model, reasoningEffort: 'high' }
@@ -906,60 +922,81 @@ it('applies the leader permission but not a member permission, and restores the 
   expect(presets.current(root.session)).toBe('read-only')
   expect(run.permissionPreset).toBe('read-only')
   const child = await service.addMember({ runId: run.runId, roleId: editor.status.roleId })
-  const live = ctx.agents.get(child.currentSessionId as SessionId)!
-  expect(presets.current(live.session)).toBe('read-only')
-  expect(live.model.current()).toEqual(defaultModel)
+  expect(model.requests).toHaveLength(0)
+  let observedModel: unknown, observedPreset: unknown
+  let targetSessionId = child.currentSessionId
+  model.pause = async (req) => {
+    if (req.sessionId !== targetSessionId) return
+    const live = ctx.agents.get(req.sessionId as SessionId)
+    if (live) {
+      observedModel = live.model.current()
+      observedPreset = presets.current(live.session)
+    }
+  }
+  await service.promptSeat({
+    seatId: child.seatId,
+    generation: 1,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: 'Check initial permission and model',
+  })
+  await vi.waitFor(() => expect(request(child.currentSessionId).model).toBe('authoring'))
+  expect(observedPreset).toBe('read-only')
+  expect(observedModel).toEqual(defaultModel)
   await ctx.subagents.waitForTreeWork(root)
   const selected = { provider: 'fixture', model: 'fixture' }
   await service.selectSeatModel({ seatId: child.seatId, generation: 1, selection: selected })
   expect(service.index.models.get(editor.status.roleId)).toBeUndefined()
   const replacement = await service.resetSeat({ seatId: child.seatId, generation: 1, handoff: '' })
-  const next = ctx.agents.get(replacement.currentSessionId as SessionId)!
-  expect(next.model.current()).toEqual(selected)
-  expect(presets.current(next.session)).toBe('read-only')
+  expect(model.requests.filter((r) => r.sessionId === replacement.currentSessionId)).toHaveLength(0)
+  observedModel = observedPreset = undefined
+  targetSessionId = replacement.currentSessionId
+  await service.promptSeat({
+    seatId: replacement.seatId,
+    generation: replacement.currentGeneration,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: 'Check reset permission and model',
+  })
+  await vi.waitFor(() => expect(request(replacement.currentSessionId).model).toBe('fixture'))
+  expect(observedModel).toEqual(selected)
+  expect(observedPreset).toBe('read-only')
   await ctx.subagents.waitForTreeWork(root)
 })
-it('includes the joining child in its first system message and makes it public before notifying the lead', async () => {
+it('admits a joining child silently without waking the lead and publishes its roster before returning', async () => {
   const { run } = await newTeam('Admission order')
-  const firstSystem = Promise.withResolvers<string>()
-  let noticeRoster: ReturnType<typeof service.teamMentionRoster> | undefined
-  ctx.on('session/event', (session, event) => {
-    if (session.id.startsWith('rt-child-') && event.type === 'system/message' && event.data.turn === 1) {
-      const text = event.data.message.content.flatMap(b => b.type === 'text' ? [b.text] : []).join('\n')
-      firstSystem.resolve(text)
-    }
-    if (session.id === run.rootSessionId && !noticeRoster &&
-        (event.type === 'user/message' || event.type === 'agent/inbox/spliced') &&
-        JSON.stringify(event.data).includes('已加入团队并就绪')) {
-      noticeRoster = service.teamMentionRoster({ sessionId: run.rootSessionId })
-    }
-  })
-  // Hold admission open until the child's actual first system/message has been recorded.
   const start = ctx.subagents.startActivation.bind(ctx.subagents)
   let pendingRoster: Awaited<ReturnType<typeof service.teamMentionRoster>> | undefined
   vi.spyOn(ctx.subagents, 'startActivation').mockImplementation(async spec => {
-    const activation = await start(spec)
-    await firstSystem.promise
     pendingRoster = await service.teamMentionRoster({ sessionId: run.rootSessionId })
-    return activation
+    return start(spec)
   })
   const child = await service.addMember({ runId: run.runId, roleId })
-  const rosterLine = (await firstSystem.promise).split('\n').find(line => line.startsWith('{"runId":'))
-  expect(rosterLine).toBeDefined()
-  expect(JSON.parse(rosterLine!)).toMatchObject({ runId: run.runId, selfSeatId: child.seatId,
-    members: expect.arrayContaining([expect.objectContaining({ seatId: child.seatId, address: child.nativeAgentName })]) })
   expect(pendingRoster?.members.map(s => s.seatId)).toEqual([run.leaderSeatId])
-  await vi.waitFor(() => expect(noticeRoster).toBeDefined())
-  expect((await noticeRoster)?.members.map(s => s.seatId)).toContain(child.seatId)
+  expect(model.requests).toHaveLength(0)
+  expect(ctx.agents.get(run.rootSessionId as SessionId)?.status).toBe('idle')
+  const publicRoster = await service.teamMentionRoster({ sessionId: run.rootSessionId })
+  expect(publicRoster?.members.map(s => s.seatId)).toContain(child.seatId)
+  await service.promptSeat({
+    seatId: child.seatId,
+    generation: 1,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: 'First real task',
+  })
+  await vi.waitFor(() => expect(model.requests.some(r => r.sessionId === child.currentSessionId)).toBe(true))
+  const systemText = JSON.stringify(request(child.currentSessionId).messages.filter(m => m.role === 'system'))
+  expect(systemText).toContain(child.seatId)
+  expect(systemText).toContain(child.nativeAgentName)
+  expect(JSON.stringify(request(child.currentSessionId).messages)).not.toContain('role-team-admit:')
 })
 
-it('keeps an admitted child ready after a notification failure and recovers a legacy joining flag', async () => {
+it('admits without leader messaging and recovers a legacy joining flag across restart', async () => {
   const { run } = await newTeam('Recover admission')
-  const offline = new Error('Join notice delivery unavailable')
-  const send = vi.spyOn(ctx.subagents, 'sendMessage').mockRejectedValue(offline)
-  const fallback = vi.spyOn(ctx.sessionController, 'prompt').mockRejectedValue(offline)
+  const send = vi.spyOn(ctx.subagents, 'sendMessage')
+  const fallback = vi.spyOn(ctx.sessionController, 'prompt')
   const child = await service.addMember({ runId: run.runId, roleId })
-  expect(send.mock.calls.length + fallback.mock.calls.length).toBeGreaterThan(0)
+  expect(send.mock.calls.length + fallback.mock.calls.length).toBe(0)
   expect(child.joining).toBeUndefined()
   expect(service.index.seats.get(child.seatId)?.status).toBe('active')
   send.mockRestore()
@@ -977,7 +1014,7 @@ it('keeps an admitted child ready after a notification failure and recovers a le
     .toContain(child.seatId)
 })
 
-it('delivers a localized membership notice and mirrors the lead permission to live and new children', async () => {
+it('exposes joined members in the lead roster without waking it and mirrors the lead permission to live and new children', async () => {
   ctx.provide('shell', { sandboxMode: 'workspace-write' } as never)
   ctx.provide('approval', { config: { policy: 'ask' } } as never)
   await ctx.plugin(Permissions, {})
@@ -993,18 +1030,23 @@ it('delivers a localized membership notice and mirrors the lead permission to li
     ),
   })
   const first = await service.addMember({ runId: team.run.runId, roleId: memberId, displayName: '审稿' })
-  await ctx.subagents.waitForTreeWork(root)
-  await root.whenIdle()
-  expect(JSON.stringify(request(root.id).messages)).toContain('成员「审稿」已加入团队并就绪')
+  expect(model.requests).toHaveLength(0)
   expect(first.nativeAgentName).toBe('new-editor')
+  await prompt(root.id, '检查团队名单')
+  expect(JSON.stringify(request(root.id).messages)).toContain('Editor')
+  expect(JSON.stringify(request(root.id).messages)).toContain('new-editor')
   expect(JSON.stringify(request(root.id).messages)).toContain('核对引文')
   expect(JSON.stringify(request(root.id).messages)).not.toContain('UNSHARED_EDITOR_DETAILS')
   const started = Promise.withResolvers<void>(),
     finish = Promise.withResolvers<void>()
+  let secondPreset: unknown
   model.pause = async (req) => {
     if (req.sessionId === first.currentSessionId) {
       started.resolve()
       await finish.promise
+    } else if (req.sessionId !== root.id) {
+      const liveChild = ctx.agents.get(req.sessionId as SessionId)
+      if (liveChild) secondPreset = ctx.permissionPresets.current(liveChild.session)
     }
   }
   await service.promptSeat({
@@ -1027,9 +1069,14 @@ it('delivers a localized membership notice and mirrors the lead permission to li
       displayName: '审稿',
     })
     expect(second.nativeAgentName).toBe('new-editor-2')
-    expect(
-      ctx.permissionPresets.current(ctx.agents.get(second.currentSessionId as SessionId)!.session),
-    ).toBe('danger-full-access')
+    await service.promptSeat({
+      seatId: second.seatId,
+      generation: 1,
+      requestId: crypto.randomUUID(),
+      delivery: 'queue',
+      text: 'check mirrored permission',
+    })
+    await vi.waitFor(() => expect(secondPreset).toBe('danger-full-access'))
     ctx.permissionPresets.set(root.session, 'workspace-write')
     await vi.waitFor(() => expect(ctx.permissionPresets.current(live.session)).toBe('workspace-write'))
   } finally {
@@ -1925,21 +1972,41 @@ it('stores isolated team briefs atomically and enforces CAS, file boundaries and
     await expect(service.createTeam({ roleId, title: 'bad', workspaceCwd: target })).rejects.toThrow(/separate/)
   }
   const member = await service.addMember({ runId, roleId })
-  // Use registered tools so a failure cannot be mistaken for "unknown tool".
-  for (const name of ['glob', 'grep', 'apply_patch']) {
-    if (ctx.agents.get(member.currentSessionId as SessionId)!.ctx.tools.definitions(ctx.agents.get(member.currentSessionId as SessionId)!).some(t => t.name === name)) continue
-    ctx.tools.register({ name, description: name, parameters: { type: 'object' },
-      output: { schema: { type: 'string' }, render: () => [] }, execute: async () => 'unexpected' })
+  const memberReady = Promise.withResolvers<void>(), memberDone = Promise.withResolvers<void>()
+  model.pause = async (req) => {
+    if (req.sessionId === member.currentSessionId) {
+      memberReady.resolve()
+      await memberDone.promise
+    }
   }
-  for (const [name, args] of [
-    ['read', { file_path: path }], ['write', { file_path: path, content: 'bad' }],
-    ['edit', { file_path: path, old_string: current.text, new_string: 'bad' }],
-    ['apply_patch', { input: `*** Begin Patch\n*** Delete File: ${path}\n*** End Patch` }],
-    ['glob', { path: dirname(path), pattern: '*' }], ['grep', { path: path, pattern: 'first' }],
-  ] as const) {
-    const result = await tool(member.currentSessionId, name, args)
-    expect(result.isError, name).toBe(true)
-    expect(JSON.stringify(result.content), name).toMatch(/受保护|private role/)
+  await service.promptSeat({
+    seatId: member.seatId,
+    generation: 1,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: 'hold member for isolation check',
+  })
+  await memberReady.promise
+  try {
+    // Use registered tools so a failure cannot be mistaken for "unknown tool".
+    for (const name of ['glob', 'grep', 'apply_patch']) {
+      if (ctx.agents.get(member.currentSessionId as SessionId)!.ctx.tools.definitions(ctx.agents.get(member.currentSessionId as SessionId)!).some(t => t.name === name)) continue
+      ctx.tools.register({ name, description: name, parameters: { type: 'object' },
+        output: { schema: { type: 'string' }, render: () => [] }, execute: async () => 'unexpected' })
+    }
+    for (const [name, args] of [
+      ['read', { file_path: path }], ['write', { file_path: path, content: 'bad' }],
+      ['edit', { file_path: path, old_string: current.text, new_string: 'bad' }],
+      ['apply_patch', { input: `*** Begin Patch\n*** Delete File: ${path}\n*** End Patch` }],
+      ['glob', { path: dirname(path), pattern: '*' }], ['grep', { path: path, pattern: 'first' }],
+    ] as const) {
+      const result = await tool(member.currentSessionId, name, args)
+      expect(result.isError, name).toBe(true)
+      expect(JSON.stringify(result.content), name).toMatch(/受保护|private role/)
+    }
+  } finally {
+    memberDone.resolve()
+    await ctx.subagents.waitForTreeWork(ctx.agents.get(run.rootSessionId as SessionId)!)
   }
   expect(await service.getTeamBrief({ runId })).toEqual(current)
   expect(await save('   ', current.hash)).toEqual({ ok: true, brief: null })
@@ -2105,11 +2172,7 @@ it('synchronizes one brief suffix per generation, restores after compaction, and
   expect(notices()).toHaveLength(2)
   expect(JSON.stringify(notices()[1])).toContain('unique-brief-two')
   const member = await service.addMember({ runId, roleId })
-  await ctx.subagents.waitForTreeWork(ctx.agents.get(id as SessionId)!)
-  const childRequest = request(member.currentSessionId)
-  expect(JSON.stringify(childRequest.messages)).toContain('unique-brief-two')
-  expect(childRequest.tools?.map(t => t.name)).toContain('read_team_brief')
-  expect(childRequest.tools?.map(t => t.name)).not.toContain('update_team_brief')
+  expect(model.requests.filter(r => r.sessionId === member.currentSessionId)).toHaveLength(0)
   let denied = false
   model.pause = async req => {
     if (req.sessionId === member.currentSessionId)
@@ -2118,9 +2181,15 @@ it('synchronizes one brief suffix per generation, restores after compaction, and
   await service.promptSeat({ seatId:member.seatId, generation:1, requestId:crypto.randomUUID(), delivery:'queue',text:'test member scope' })
   await ctx.subagents.waitForTreeWork(ctx.agents.get(id as SessionId)!)
   model.pause = undefined
+  const childRequest = request(member.currentSessionId)
+  expect(JSON.stringify(childRequest.messages)).toContain('unique-brief-two')
+  expect(childRequest.tools?.map(t => t.name)).toContain('read_team_brief')
+  expect(childRequest.tools?.map(t => t.name)).not.toContain('update_team_brief')
   expect(denied).toBe(true)
   expect((await service.getTeamBrief({ runId }))?.text).toBe('unique-brief-two')
   const next = await service.resetSeat({ seatId:member.seatId, generation:1, handoff:'' })
+  expect(model.requests.filter(r => r.sessionId === next.currentSessionId)).toHaveLength(0)
+  await service.promptSeat({ seatId:next.seatId, generation:next.currentGeneration, requestId:crypto.randomUUID(), delivery:'queue', text:'after reset' })
   await ctx.subagents.waitForTreeWork(ctx.agents.get(id as SessionId)!)
   expect(JSON.stringify(model.requests.find(r => r.sessionId === next.currentSessionId)?.messages)).toContain('unique-brief-two')
   await ctx.subagents.waitForTreeWork(ctx.agents.get(id as SessionId)!)
@@ -2585,13 +2654,21 @@ it('M3 serves adopted experience bodies through the native scoped registry along
   await service.saveDocument({ roleId: childRole, text: serializeMarkdown({ id: childRole, name: 'Editor' }, ''), expectedHash: null })
   await note('editor_rule', childRole, 'private to editor')
   const member = await service.addMember({ runId: a.run.runId, parentSeatId: a.run.leaderSeatId, roleId: childRole })
-  const second = ctx.agents.get(member.currentSessionId as SessionId)!
-  const opened = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
+  const opened = Promise.withResolvers<void>(), secondOpened = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
   model.pause = async req => {
     if (req.sessionId === first.id) { opened.resolve(); await resume.promise }
+    if (req.sessionId === member.currentSessionId) { secondOpened.resolve(); await resume.promise }
   }
   const running = prompt(first.id, 'start')
-  await opened.promise
+  await service.promptSeat({
+    seatId: member.seatId,
+    generation: 1,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: 'start child',
+  })
+  await Promise.all([opened.promise, secondOpened.promise])
+  const second = ctx.agents.get(member.currentSessionId as SessionId)!
   try {
     const catalog = await ctx.skills.list({ scope: first })
     const card = catalog.find(s => s.provider === 'role-team-experience')!
@@ -2615,6 +2692,7 @@ it('M3 serves adopted experience bodies through the native scoped registry along
   } finally {
     resume.resolve()
     await running
+    await ctx.subagents.waitForTreeWork(first)
   }
   await prompt(first.id, 'next turn')
   expect((await ctx.skills.get('role-exp-claim-2', { scope: first }))?.content).toBe('PDF form\nadopted next turn')
@@ -2622,15 +2700,24 @@ it('M3 serves adopted experience bodies through the native scoped registry along
   await service.rememberExperience({ ...memoryFields, roleId: childRole, title: 'Always', body: 'x'.repeat(17000), load: 'always' })
   await note('editor_rule', childRole, 'revision for reset')
   const replacement = await service.resetSeat({ seatId: member.seatId, generation: 1, handoff: 'resume editing' })
-  const reset = ctx.agents.get(replacement.currentSessionId as SessionId)!
-  const card = (await ctx.skills.list({ scope: reset })).find(s => s.provider === 'role-team-experience')!
-  expect((await ctx.skills.get(card.name, { scope: reset }))?.content).toBe('PDF form\nrevision for reset')
+  const resetOpened = Promise.withResolvers<void>(), resetResume = Promise.withResolvers<void>()
+  model.pause = async req => {
+    if (req.sessionId === replacement.currentSessionId) { resetOpened.resolve(); await resetResume.promise }
+  }
   await service.promptSeat({ seatId: replacement.seatId, generation: replacement.currentGeneration,
     delivery: 'queue', requestId: crypto.randomUUID(), text: 'resume' })
-  await reset.whenIdle()
+  await resetOpened.promise
+  const reset = ctx.agents.get(replacement.currentSessionId as SessionId)!
+  try {
+    const card = (await ctx.skills.list({ scope: reset })).find(s => s.provider === 'role-team-experience')!
+    expect((await ctx.skills.get(card.name, { scope: reset }))?.content).toBe('PDF form\nrevision for reset')
+  } finally {
+    resetResume.resolve()
+    await reset.whenIdle()
+  }
   const resetPrompt = JSON.stringify(request(reset.id).messages)
   expect(resetPrompt.match(/x{100,}/)?.[0]).toHaveLength(16000 - 'Always — Checking fixtures\n'.length)
-  expect(resetPrompt).toContain('另有 1 条 role-exp-* 角色经验，命中适用场景时先用 skill 查阅全文。')
+  expect(resetPrompt).toContain('另有 1 条 role-exp-* 角色经验。先查看当前任务输入确认具体场景，再仅对描述命中的条目用 skill 查阅全文。')
   expect(resetPrompt).toContain('resume editing')
 })
 
@@ -2869,4 +2956,166 @@ it('reads trailing seat turns with read_team_transcript tail: true without break
     nextTurn: 3,
     turns: [{ turn: 1 }, { turn: 2 }],
   })
+})
+
+it('admits 10 members silently with zero model calls, zero leader wakeups, and no active-slot exhaustion', async () => {
+  const { run } = await newTeam('Silent bulk admission')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const added = []
+  for (let i = 1; i <= 10; i++) {
+    added.push(await service.addMember({ runId: run.runId, roleId, displayName: `Member ${i}` }))
+  }
+  expect(model.requests).toHaveLength(0)
+  expect(root.status).toBe('idle')
+  expect(added.every((s) => s.status === 'active' && s.joining === undefined)).toBe(true)
+  expect(await ctx.subagents.listDescendants(run.rootSessionId as SessionId)).toHaveLength(10)
+  const roster = await service.teamMentionRoster({ sessionId: run.rootSessionId })
+  expect(roster?.members).toHaveLength(11)
+})
+
+it('resumes a silently admitted member with delivery=parent so real work settlement wakes the idle lead', async () => {
+  const { run } = await newTeam('Delivery parent after silent admission')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const scout = await service.addMember({ runId: run.runId, roleId, displayName: 'Scout' })
+  expect(model.requests).toHaveLength(0)
+  const childStarted = Promise.withResolvers<void>()
+  const releaseChild = Promise.withResolvers<void>()
+  model.pause = async (req) => {
+    if (req.sessionId === scout.currentSessionId) {
+      childStarted.resolve()
+      await releaseChild.promise
+      model.reply = 'Scout report: all green'
+    } else {
+      model.reply = 'Lead acknowledged'
+    }
+  }
+  model.nextTool = {
+    name: 'send_message',
+    args: { agent: scout.nativeAgentName, message: 'Check deployment status' },
+  }
+  await prompt(root.id, 'Delegate status check to Scout')
+  await childStarted.promise
+  // Lead finishes turn 1 and is now idle while Scout is still executing its real task.
+  expect(root.status).toBe('idle')
+  const leadRequestsBeforeSettlement = model.requests.filter((r) => r.sessionId === root.id).length
+  releaseChild.resolve()
+  await vi.waitFor(() => {
+    const leadReqs = model.requests.filter((r) => r.sessionId === root.id)
+    expect(leadReqs.length).toBeGreaterThan(leadRequestsBeforeSettlement)
+    expect(JSON.stringify(leadReqs.at(-1)!.messages)).toContain('Scout report: all green')
+    expect(JSON.stringify(leadReqs.at(-1)!.messages)).toContain(`Background subagent ${scout.nativeAgentName} finished`)
+  })
+  await ctx.subagents.waitForTreeWork(root)
+  await root.whenIdle()
+})
+
+it('exposes a member added mid-turn during a lead tool call in the very next step request', async () => {
+  const reviewerRole = 'mid-turn-reviewer'
+  await service.saveDocument({
+    roleId: reviewerRole,
+    expectedHash: null,
+    text: serializeMarkdown({ id: reviewerRole, name: 'MidReviewer', summary: 'Audit SQL queries' }, 'Check indexes.'),
+  })
+  const { run } = await newTeam('Mid-turn admission')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const inTool = Promise.withResolvers<void>()
+  const finishTool = Promise.withResolvers<void>()
+  ctx.tools.register({
+    name: 'hold_step',
+    description: 'Pause mid-turn so a member can join before the next step',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'held' }] },
+    execute: async () => {
+      inTool.resolve()
+      await finishTool.promise
+      return 'held'
+    },
+  })
+  model.nextTool = { name: 'hold_step', args: {} }
+  const turn = prompt(root.id, 'Run hold_step then inspect roster')
+  await inTool.promise
+  const added = await service.addMember({ runId: run.runId, roleId: reviewerRole, displayName: 'MidReviewer' })
+  expect(model.requests.filter((r) => r.sessionId === added.currentSessionId)).toHaveLength(0)
+  finishTool.resolve()
+  await turn
+  const leadReqs = model.requests.filter((r) => r.sessionId === root.id)
+  expect(leadReqs).toHaveLength(2)
+  expect(JSON.stringify(leadReqs[0].messages)).not.toContain(added.seatId)
+  const step2System = JSON.stringify(leadReqs[1].messages.filter((m) => m.role === 'system'))
+  expect(step2System).toContain(added.seatId)
+  expect(step2System).toContain(added.nativeAgentName)
+  expect(step2System).toContain('Audit SQL queries')
+})
+
+it('does not swallow a real message whose text resembles the internal silent-boot marker', async () => {
+  const { run } = await newTeam('No false boot match')
+  const child = await service.addMember({ runId: run.runId, roleId })
+  expect(model.requests).toHaveLength(0)
+  const literal = 'role-team-admit:00000000-0000-0000-0000-000000000000'
+  await service.promptSeat({
+    seatId: child.seatId,
+    generation: 1,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: literal,
+  })
+  await vi.waitFor(() => expect(model.requests.filter((r) => r.sessionId === child.currentSessionId)).toHaveLength(1))
+  expect(JSON.stringify(request(child.currentSessionId).messages)).toContain(literal)
+})
+
+it('surfaces a member added between turns on the lead’s next user turn without waking it in between', async () => {
+  const auditorRole = 'between-turns-auditor'
+  await service.saveDocument({
+    roleId: auditorRole,
+    expectedHash: null,
+    text: serializeMarkdown({ id: auditorRole, name: 'Auditor', summary: 'Verify invoices' }, 'Inspect receipts.'),
+  })
+  const { run } = await newTeam('Between turns')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  await prompt(root.id, 'First user turn')
+  const before = model.requests.length
+  const auditor = await service.addMember({ runId: run.runId, roleId: auditorRole, displayName: 'Auditor' })
+  expect(model.requests).toHaveLength(before)
+  expect(root.status).toBe('idle')
+  await prompt(root.id, 'Second user turn')
+  const secondTurn = request(root.id)
+  const serialized = JSON.stringify(secondTurn.messages)
+  expect(serialized).toContain(auditor.seatId)
+  expect(serialized).toContain('Verify invoices')
+  expect(serialized).not.toContain('已加入团队并就绪')
+  expect(serialized).not.toContain('has joined and is ready')
+})
+
+it('emits input-first selective skill hints in en without leaking internal boot tokens', async () => {
+  await ctx.plugin(SkillRegistry)
+  registerSkillTool()
+  const analystRole = 'en-analyst'
+  await service.saveDocument({
+    roleId: analystRole,
+    expectedHash: null,
+    text: serializeMarkdown({ id: analystRole, name: 'Analyst', summary: 'Check ledgers' }, ''),
+  })
+  await service.rememberExperience({
+    roleId: analystRole,
+    title: 'Legacy escrow rule',
+    when: 'Billing: bay return before 2025-07-01',
+    load: 'on_demand',
+    body: 'Use original escrow reserve.',
+  })
+  const { run } = await service.createTeam({ title: 'EN Team', roleId, workspaceCwd: cwd, locale: 'en' })
+  const member = await service.addMember({ runId: run.runId, roleId: analystRole })
+  expect(model.requests).toHaveLength(0)
+  await service.promptSeat({
+    seatId: member.seatId,
+    generation: 1,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: 'Review the invoice',
+  })
+  await vi.waitFor(() => expect(model.requests.some((r) => r.sessionId === member.currentSessionId)).toBe(true))
+  const serialized = JSON.stringify(request(member.currentSessionId).messages)
+  expect(serialized).toContain(
+    'There are 1 role-exp-* experiences. Inspect the task inputs first, then use skill only for entries whose descriptions match.',
+  )
+  expect(serialized).not.toContain('role-team-admit:')
 })

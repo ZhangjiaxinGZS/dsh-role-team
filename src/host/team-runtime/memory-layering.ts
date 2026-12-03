@@ -74,8 +74,8 @@ export function installMemoryLayering(agent: Agent, memory: () => Snapshot, loca
     context() {
       const { inline, onDemand } = plan()
       const hint = !onDemand.length ? '' : locale === 'en'
-        ? `Use skill to read the full text of the ${onDemand.length} role-exp-* experiences when their descriptions match.`
-        : `另有 ${onDemand.length} 条 role-exp-* 角色经验，命中适用场景时先用 skill 查阅全文。`
+        ? `There are ${onDemand.length} role-exp-* experiences. Inspect the task inputs first, then use skill only for entries whose descriptions match.`
+        : `另有 ${onDemand.length} 条 role-exp-* 角色经验。先查看当前任务输入确认具体场景，再仅对描述命中的条目用 skill 查阅全文。`
       return [inline.map(inlineText).join('\n').slice(0, 16000), hint].filter(Boolean).join('\n')
     },
   }

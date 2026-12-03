@@ -419,37 +419,8 @@ export class TeamRuntime {
       text: message,
     })
   }
-  private async finishJoin(seat: Seat) {
-    const ready = await this.index.seats.update(seat.seatId, ({ joining, ...row }) => row)
-    try {
-      await this.notifyJoined(ready)
-    } catch (error) {
-      this.native.ctx.logger.warn(`Could not announce joined seat ${seat.seatId}: ${String(error)}`)
-    }
-    return ready
-  }
-  private async notifyJoined(seat: Seat) {
-    const run = this.active(seat.runId)
-    const snap = await this.snapshot(seat.roleId, seat.adoptedRoleRev)
-    const duty = snap.role.meta.summary || (run.locale === 'en' ? 'Awaiting assignment' : '待队长安排')
-    const message =
-      run.locale === 'en'
-        ? `${seat.displayName} (${seat.nativeAgentName}) has joined and is ready. Responsibilities: ${duty}.`
-        : `成员「${seat.displayName}」已加入团队并就绪。职责：${duty}。协作名称：${seat.nativeAgentName}。`
-    const leader = await this.native.root(run.rootSessionId)
-    const child = this.native.ctx.agents.get(seat.currentSessionId as SessionId)
-    if (child)
-      await this.native.ctx.subagents.sendMessage(child, leader.id, [{ type: 'text', text: message }], {
-        signal: new AbortController().signal,
-      })
-    else
-      await this.native.prompt(leader.id, false, {
-        seatId: run.leaderSeatId,
-        generation: 1,
-        requestId: seat.seatId,
-        delivery: 'queue',
-        text: message,
-      })
+  private finishJoin(seat: Seat) {
+    return this.index.seats.update(seat.seatId, ({ joining, ...row }) => row)
   }
   /** Restore interrupted creation intents before the next UI operation addresses their seats. */
   async recover() {
@@ -658,6 +629,20 @@ export class TeamRuntime {
         agent,
         this.getTeam(seat.runId).run.permissionPreset,
       )
+    agent.ctx.on(
+      'agent/pre-step',
+      async (payload, next) => {
+        if (
+          payload.agent === agent &&
+          payload.turn === 1 &&
+          payload.step === 1 &&
+          this.native.consumeSilentBoot(agent.id, payload.messages)
+        )
+          return { kind: 'enter', messages: [] }
+        return next()
+      },
+      { prepend: true },
+    )
     isolate(agent, this.roles.root, active, run.locale, seat.parentSeatId ? 'member' : 'leader')
     installInterrupt(this, agent, seat, run.locale === 'en')
     this.briefs.install(agent, seat.runId, !seat.parentSeatId, agent.ctx, run.locale ?? 'zh')

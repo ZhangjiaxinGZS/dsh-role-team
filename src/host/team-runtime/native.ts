@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent-team'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
@@ -13,6 +15,19 @@ import type {} from '@deepseek-ai/dsh-workspace'
 export class NativeTeam {
   constructor(readonly ctx: Context) {}
   private readonly deferredPresets = new Set<string>()
+  private readonly silentBoot = new Map<string, string>()
+  consumeSilentBoot(sessionId: string, messages: readonly UserMessage[]) {
+    const token = this.silentBoot.get(sessionId)
+    if (!token || messages.length !== 1) return false
+    const [message] = messages
+    if (
+      (message.source.kind !== 'agent-message' && message.source.kind !== 'user') ||
+      !message.content.some((block) => block.type === 'text' && block.text === token)
+    )
+      return false
+    this.silentBoot.delete(sessionId)
+    return true
+  }
   async prepareLegacySession(id: string) {
     try {
       await this.migrateLegacyPreset(id)
@@ -175,7 +190,7 @@ export class NativeTeam {
         return
       throw new Error('Reserved session has conflicting native membership')
     }
-    if (parentId === rootId) return this.spawnChild(root, childId, name, label, locale)
+    if (parentId === rootId) return this.spawnChild(root, childId, name, label)
 
     // A continuable member can unload as soon as its reply settles. Wake it through
     // the native tree and hold normal settlement only until child admission completes.
@@ -191,37 +206,35 @@ export class NativeTeam {
       )
       const parent = this.ctx.agents.get(parentId as SessionId)
       if (!parent || this.ctx.subagents.rootOf(parent) !== root) throw new Error('Team parent is unavailable')
-      await this.spawnChild(parent, childId, name, label, locale)
+      await this.spawnChild(parent, childId, name, label)
     } finally {
       admission.resolve()
       detach()
     }
   }
 
-  private async spawnChild(parent: Agent, childId: string, name: string, label: string, locale: 'zh' | 'en') {
+  private async spawnChild(parent: Agent, childId: string, name: string, label: string) {
     const provider = this.ctx.subagents.getProvider('spawn')
     if (!provider?.prepareContinuable || provider.inheritsParentContext !== false)
       throw new Error('Fresh continuable spawn provider required')
-    const activation = await this.ctx.subagents.startActivation({
-      parent,
-      childId: childId as SessionId,
-      name,
-      label,
-      provider: 'spawn',
-      delivery: 'parent',
-      maxDepth: 8,
-      signal: new AbortController().signal,
-      prompt: [
-        {
-          type: 'text',
-          text:
-            locale === 'zh'
-              ? '你已加入团队，请用中文简短报到，并等待队长安排。'
-              : 'You have joined the team. Acknowledge briefly in English and wait for your assignment.',
-        },
-      ],
-    })
-    void activation.result.catch((error) => this.ctx.logger.warn(String(error)))
+    const token = `role-team-admit:${randomUUID()}`
+    this.silentBoot.set(childId, token)
+    try {
+      const activation = await this.ctx.subagents.startActivation({
+        parent,
+        childId: childId as SessionId,
+        name,
+        label,
+        provider: 'spawn',
+        delivery: 'caller',
+        maxDepth: 8,
+        signal: new AbortController().signal,
+        prompt: [{ type: 'text', text: token }],
+      })
+      await activation.result
+    } finally {
+      this.silentBoot.delete(childId)
+    }
   }
   async transfer(rootId: string, oldId: string, newId: string) {
     const teams = this.ctx.get('agentTeams')
