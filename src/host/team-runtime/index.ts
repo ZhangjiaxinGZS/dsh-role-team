@@ -14,6 +14,7 @@ import { NativeTeam } from './native.js'
 
 import { policyNotice } from './policy.js'
 import { TeamBriefs, briefContents, briefNotice } from './briefs.js'
+import { removedNotice, seatAddress } from './roster.js'
 import { installInterrupt } from './interrupt.js'
 import { TeamSchedules } from './schedules.js'
 
@@ -87,21 +88,10 @@ export class TeamRuntime {
   }
   mentionRoster(runId: string, selfSeatId?: string) {
     const { seats } = this.getTeam(runId)
-    const byId = new Map(seats.map(s => [s.seatId, s]))
-    const address = (seat: Seat): string => {
-      if (!seat.parentSeatId) return 'lead'
-      const path = [seat.nativeAgentName]
-      let parent = byId.get(seat.parentSeatId)
-      while (parent?.parentSeatId) {
-        path.unshift(parent.nativeAgentName)
-        parent = byId.get(parent.parentSeatId)
-      }
-      return path.join('/')
-    }
     const members = seats.filter(s => s.status === 'active' && !s.removing && (!s.joining || s.seatId === selfSeatId)).map(s => {
       const role = this.roles.published(s.roleId) ?? this.cache.get(s.roleId + '/' + s.adoptedRoleRev)
       return { seatId: s.seatId, name: s.displayName, duty: role?.role.meta.summary ?? '',
-        address: address(s), leader: !s.parentSeatId }
+        address: seatAddress(seats, s), leader: !s.parentSeatId }
     })
     return { runId, members }
   }
@@ -181,6 +171,16 @@ export class TeamRuntime {
     ctx.on('session/event', (session, event) => {
       if (!session.id.startsWith('rt-')) return
       const source = event.type === 'user/message' ? event.data.source : undefined
+      if (source?.kind === 'team-roster') {
+        const g = this.index.generations.list().find(g => g.sessionId === session.id)
+        if (g) void this.ordered('seen/' + session.id, () => this.index.generations.update(
+          generationKey(g.seatId, g.generation), row => ({
+            ...row,
+            seenRemovedIds: [...new Set([...(row.seenRemovedIds ?? []), ...source.removedSeatIds])],
+          }),
+        )).catch(e => ctx.logger.warn(String(e)))
+        return
+      }
       if (event.type === 'compaction/summary' || source?.kind === 'team-brief' || source?.kind === 'team-policy') {
         const seen = source?.kind === 'team-brief' ? { seenBriefHash: source.briefHash }
           : source?.kind === 'team-policy' ? { seenPolicyHash: source.policyHash }
@@ -397,27 +397,42 @@ export class TeamRuntime {
       status: 'archived' as const,
       removedAt: row.removedAt ?? removedAt,
     }))
-    try {
-      await this.notifyRemoved({ ...removed, displayName: seat.displayName })
-    } catch (error) {
-      this.native.ctx.logger.warn(`Could not announce removed seat ${seat.seatId}: ${String(error)}`)
-    }
+    this.notifyRunningRemoved(removed.runId)
     return removed
   }
-  private async notifyRemoved(seat: Seat) {
-    const run = this.active(seat.runId)
-    const message =
-      run.locale === 'en'
-        ? `${seat.displayName} (${seat.nativeAgentName}) has been removed from the team and will no longer participate. Do not assign new work to this seat.`
-        : `成员「${seat.displayName}」（协作名称：${seat.nativeAgentName}）已被移出团队，不再参与后续协作，请勿再向其派发任务。`
-    const leader = await this.native.root(run.rootSessionId)
-    await this.native.prompt(leader.id, false, {
-      seatId: run.leaderSeatId,
-      generation: 1,
-      requestId: `remove-${seat.seatId}-${seat.currentGeneration}`,
-      delivery: 'queue',
-      text: message,
-    })
+  private removedMembers(runId: string) {
+    const { seats } = this.getTeam(runId)
+    return seats
+      .filter((s) => s.status === 'archived' && s.removedAt)
+      .map((s) => ({ seatId: s.seatId, displayName: s.displayName, address: seatAddress(seats, s) }))
+  }
+  private notifyRunningRemoved(runId: string) {
+    const { ctx } = this.native
+    const agents = ctx.get('agents')
+    if (!agents) return
+    const { run, seats } = this.getTeam(runId)
+    if (run.status !== 'active') return
+    const removed = this.removedMembers(runId)
+    if (!removed.length) return
+    for (const seat of seats) {
+      if (seat.status !== 'active' || seat.joining || seat.removing) continue
+      const agent = agents.get(seat.currentSessionId as SessionId)
+      if (
+        agent?.status !== 'running' ||
+        !agent.session.requestHeader() ||
+        agent.inbox.nextStep.some((message) => message.source.kind === 'team-roster')
+      )
+        continue
+      const gen = this.index.generations.get(generationKey(seat.seatId, seat.currentGeneration))
+      const seen = new Set(gen?.seenRemovedIds ?? [])
+      const unseen = removed.filter((m) => !seen.has(m.seatId))
+      if (!unseen.length) continue
+      try {
+        agent.inject(removedNotice(unseen, run.locale === 'en'))
+      } catch (error) {
+        ctx.logger.warn('Could not deliver roster update to ' + seat.currentSessionId + ': ' + String(error))
+      }
+    }
   }
   private finishJoin(seat: Seat) {
     return this.index.seats.update(seat.seatId, ({ joining, ...row }) => row)
@@ -667,7 +682,7 @@ export class TeamRuntime {
         const recipient = index.seats
           .list()
           .find((s) => s.runId === seat.runId && s.currentSessionId === id)
-        if (recipient?.status !== 'active')
+        if (recipient?.status !== 'active' || recipient.removing)
           return {
             kind: 'deny',
             reason:
@@ -677,6 +692,46 @@ export class TeamRuntime {
           }
       }
       return next()
+    })
+    agent.ctx.on('tools/post-execute', async (exec, result, next) => {
+      if (exec.agent !== agent || exec.name !== 'list_agents' || result.isError) return next()
+      const decision = await next()
+      if (decision.kind !== 'accept' || decision.content !== undefined) return decision
+      const entries = decision.value ?? result.value
+      if (!Array.isArray(entries)) return decision
+      const activeAddresses = new Set(this.mentionRoster(seat.runId, seat.seatId).members.map((m) => m.address))
+      const seats = this.getTeam(seat.runId).seats
+      const seatIds = new Set(seats.map((s) => s.seatId))
+      const activeSessions = new Set(
+        seats.filter((s) => s.status === 'active' && !s.removing).map((s) => s.currentSessionId),
+      )
+      const knownSeatSessions = new Set(
+        index.generations.list().filter((g) => seatIds.has(g.seatId)).map((g) => g.sessionId),
+      )
+      const kept = []
+      for (const item of entries) {
+        if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.name !== 'string') {
+          kept.push(item)
+          continue
+        }
+        const name = item.name
+        if (name === 'lead' || activeAddresses.has(name)) {
+          kept.push(item)
+          continue
+        }
+        const resolved = await this.native.ctx.subagents
+          .resolveName(agent, name, exec.signal)
+          .catch(() => undefined)
+        const id = resolved ?? name
+        if (this.native.isArchived(id) || (knownSeatSessions.has(id) && !activeSessions.has(id))) continue
+        kept.push(item)
+      }
+      if (kept.length === entries.length) return decision
+      return {
+        kind: 'accept',
+        value: kept,
+        ...(decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {}),
+      }
     })
     const generation =
       seat.reset?.sessionId === agent.id ? seat.currentGeneration + 1 : seat.currentGeneration
@@ -778,8 +833,31 @@ export class TeamRuntime {
           const notice = policyNotice(team.run, gen?.seenPolicyHash)
           if (notice) notices.push(notice)
         }
-        if (notices.length || decision.messages.some(m => m.source.kind === 'team-brief')) {
-          const messages = decision.messages.filter(m => m.source.kind !== 'team-brief')
+        const removed = this.removedMembers(seat.runId)
+        if (removed.length) {
+          const seen = new Set(gen?.seenRemovedIds ?? [])
+          const unseen = removed.filter((m) => !seen.has(m.seatId))
+          if (unseen.length) {
+            if (agent.session.requestHeader()) {
+              notices.push(removedNotice(unseen, run.locale === 'en'))
+            } else {
+              const allIds = [...new Set([...seen, ...unseen.map((m) => m.seatId)])]
+              await this.ordered('seen/' + agent.id, () =>
+                index.generations.update(generationKey(seat.seatId, generation), (g) => ({
+                  ...g,
+                  seenRemovedIds: allIds,
+                })),
+              )
+            }
+          }
+        }
+        if (
+          notices.length ||
+          decision.messages.some((m) => m.source.kind === 'team-brief' || m.source.kind === 'team-roster')
+        ) {
+          const messages = decision.messages.filter(
+            (m) => m.source.kind !== 'team-brief' && m.source.kind !== 'team-roster',
+          )
           return { ...decision, messages: [...messages, ...notices] }
         }
       }

@@ -169,6 +169,7 @@ export const indexRecords = {
     roleSnapshotHash: hash,
     seenBriefHash: hash.nullable().optional(),
     seenPolicyHash: hash.nullable().optional(),
+    seenRemovedIds: z.array(key).optional(),
     memoryIds: z.array(fileId),
     handoffNote: z.string().nullable(),
     archivedAt: timestamp.nullable(),

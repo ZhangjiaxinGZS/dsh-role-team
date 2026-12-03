@@ -2833,18 +2833,21 @@ it('soft-removes an idle leaf member, blocks unsafe removals without force-stopp
   expect(ctx.workspaceRegistry.archivedSessionIds).not.toContain(report.currentSessionId)
   expect(service.index.seats.get(report.seatId)?.removing).toBeUndefined()
 
-  // 5. Removing idle leaf succeeds cleanly, archives native session, records removedAt, and notifies leader.
+  // 5. Removing idle leaf succeeds cleanly, archives native session, records removedAt, and does NOT wake an idle leader.
+  const requestsBeforeRemove = model.requests.length
   const removed = await service.removeMember({ runId: run.runId, seatId: report.seatId, generation: 1 })
   await ctx.subagents.waitForTreeWork(root)
   expect(removed).toMatchObject({ seatId: report.seatId, status: 'archived', removedAt: expect.any(String) })
   expect(removed.removing).toBeUndefined()
+  expect(root.status).toBe('idle')
+  expect(model.requests).toHaveLength(requestsBeforeRemove)
   expect(ctx.workspaceRegistry.archivedSessionIds).toContain(report.currentSessionId)
   expect((await service.listGenerations({ seatId: report.seatId }))[0]?.archivedAt).toBe(removed.removedAt)
 
   // Idempotent retry of the exact same removal returns the removed seat.
   expect(await service.removeMember({ runId: run.runId, seatId: report.seatId, generation: 1 })).toEqual(removed)
 
-  // Removed seat cannot be prompted, have model changed, or accept new child seats; disappears from active roster & counts.
+  // Removed seat cannot be prompted, have model changed, or accept new child seats; disappears from active roster, list_agents & counts.
   await expect(service.promptSeat({ seatId: report.seatId, generation: 1, requestId: crypto.randomUUID(), delivery: 'queue', text: 'wake up' }))
     .rejects.toThrow('Seat generation is unavailable')
   await expect(service.addMember({ runId: run.runId, roleId, parentSeatId: report.seatId }))
@@ -2853,11 +2856,17 @@ it('soft-removes an idle leaf member, blocks unsafe removals without force-stopp
   expect(roster?.members.map(m => m.seatId)).not.toContain(report.seatId)
   const listed = await service.listTeams({ includeMemberCounts: true })
   expect(listed.find(r => r.runId === run.runId)).toMatchObject({ memberCount: 2 })
-
-  // Leader receives the localized removal notice.
-  const rootHistory = await ctx.sessionQuery.readSession(run.rootSessionId as SessionId)
-  const rootText = JSON.stringify(rootHistory.events)
-  expect(rootText).toContain(`（协作名称：${report.nativeAgentName}）已被移出团队`)
+  const listedAgents = await tool(run.rootSessionId, 'list_agents', {})
+  expect(listedAgents.isError).toBe(false)
+  const agentNames = (listedAgents.value as { name: string }[]).map(e => e.name)
+  expect(agentNames).toContain('lead')
+  expect(agentNames).toContain(manager.nativeAgentName)
+  expect(agentNames).not.toContain(`${manager.nativeAgentName}/${report.nativeAgentName}`)
+  const deniedSend = await tool(run.rootSessionId, 'send_message', {
+    agent: `${manager.nativeAgentName}/${report.nativeAgentName}`,
+    message: 'ping removed member',
+  })
+  expect(deniedSend.isError).toBe(true)
 
   // History preservation: formalSessionIds, teamMessageSender, and role library remain intact, and the role can rejoin as a fresh seat.
   const snapshotTeam = await service.getTeam({ runId: run.runId })
@@ -3118,4 +3127,162 @@ it('emits input-first selective skill hints in en without leaking internal boot 
     'There are 1 role-exp-* experiences. Inspect the task inputs first, then use skill only for entries whose descriptions match.',
   )
   expect(serialized).not.toContain('role-team-admit:')
+})
+
+it('piggybacks a one-time removal notice on the lead’s next turn without waking it while idle, and hides removed seats from list_agents', async () => {
+  const { run } = await newTeam('Piggyback removal notice')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const manager = await service.addMember({ runId: run.runId, roleId, displayName: 'Manager' })
+  const report = await service.addMember({ runId: run.runId, roleId, parentSeatId: manager.seatId, displayName: 'Scout' })
+  const fullAddress = `${manager.nativeAgentName}/${report.nativeAgentName}`
+
+  // Lead completes Turn 1 so it has real prior history with manager and report.
+  await prompt(root.id, 'Initial planning turn')
+  const beforeRemove = model.requests.length
+
+  // Remove report while lead is idle: zero LLM calls, lead stays idle.
+  await service.removeMember({ runId: run.runId, seatId: report.seatId, generation: 1 })
+  expect(root.status).toBe('idle')
+  expect(model.requests).toHaveLength(beforeRemove)
+
+  // list_agents must filter out the archived/removed seat while keeping active seats.
+  const listResult = await tool(root.id, 'list_agents', {})
+  expect(listResult.isError).toBe(false)
+  const listedNames = (listResult.value as { name: string }[]).map((e) => e.name)
+  expect(listedNames).toEqual(['lead', manager.nativeAgentName])
+
+  // send_message to the removed address is denied.
+  const sendResult = await tool(root.id, 'send_message', { agent: fullAddress, message: 'Still there?' })
+  expect(sendResult.isError).toBe(true)
+
+  // Turn 2: lead receives the piggybacked <team-roster-update> with hierarchical address and updated system roster.
+  await prompt(root.id, 'Second planning turn')
+  const turn2 = request(root.id)
+  const turn2System = JSON.stringify(turn2.messages.filter((m) => m.role === 'system'))
+  const turn2User = JSON.stringify(turn2.messages.filter((m) => m.role === 'user'))
+  expect(turn2System).not.toContain(report.seatId)
+  expect(turn2System).toContain(manager.seatId)
+  expect(turn2User).toContain('<team-roster-update>')
+  expect(turn2User).toContain(`（地址：${fullAddress}）`)
+
+  // Turn 3: the same removal notice is NOT duplicated (persisted via seenRemovedIds).
+  await prompt(root.id, 'Third planning turn')
+  const turn3 = request(root.id)
+  const turn3Notices = turn3.messages.filter(
+    (m) => m.role === 'user' && JSON.stringify(m).includes('<team-roster-update>'),
+  )
+  // Historical Turn 2 message remains in the conversation log, but no new notice is added on Turn 3.
+  expect(turn3Notices).toHaveLength(1)
+})
+
+it('injects a removal notice into the next step when a member is removed mid-turn while the lead is running', async () => {
+  const { run } = await newTeam('Mid-turn removal')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const worker = await service.addMember({ runId: run.runId, roleId, displayName: 'Worker' })
+
+  // Establish Turn 1 so lead already has prior history.
+  await prompt(root.id, 'Establish initial context')
+
+  const inTool = Promise.withResolvers<void>()
+  const finishTool = Promise.withResolvers<void>()
+  ctx.tools.register({
+    name: 'hold_for_removal',
+    description: 'Pause mid-turn so a member can be removed before the next step',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'resumed' }] },
+    execute: async () => {
+      inTool.resolve()
+      await finishTool.promise
+      return 'resumed'
+    },
+  })
+
+  const reqCountBeforeTurn2 = model.requests.filter((r) => r.sessionId === root.id).length
+  model.nextTool = { name: 'hold_for_removal', args: {} }
+  const turn2 = prompt(root.id, 'Run tool and check team')
+  await inTool.promise
+  await service.removeMember({ runId: run.runId, seatId: worker.seatId, generation: 1 })
+  finishTool.resolve()
+  await turn2
+
+  const leadReqs = model.requests.filter((r) => r.sessionId === root.id).slice(reqCountBeforeTurn2)
+  expect(leadReqs).toHaveLength(2)
+  const step1System = JSON.stringify(leadReqs[0].messages.filter((m) => m.role === 'system'))
+  expect(step1System).toContain(worker.seatId)
+  const step2System = JSON.stringify(leadReqs[1].messages.filter((m) => m.role === 'system'))
+  const step2User = JSON.stringify(leadReqs[1].messages.filter((m) => m.role === 'user'))
+  expect(step2System).not.toContain(worker.seatId)
+  expect(step2User).toContain('<team-roster-update>')
+  expect(step2User).toContain(`（地址：${worker.nativeAgentName}）`)
+
+  // Subsequent turn does not emit a second <team-roster-update>.
+  await prompt(root.id, 'Follow-up after mid-turn removal')
+  const turn3 = request(root.id)
+  const rosterNotices = turn3.messages.filter(
+    (m) => m.role === 'user' && JSON.stringify(m).includes('<team-roster-update>'),
+  )
+  expect(rosterNotices).toHaveLength(1)
+})
+
+it('does not emit spurious removal notices when a member is removed before the lead’s first turn', async () => {
+  const { run } = await newTeam('Pre-first-turn removal')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const ephemeral = await service.addMember({ runId: run.runId, roleId, displayName: 'Ephemeral' })
+  await service.removeMember({ runId: run.runId, seatId: ephemeral.seatId, generation: 1 })
+  expect(model.requests).toHaveLength(0)
+
+  await prompt(root.id, 'Very first message to lead')
+  expect(JSON.stringify(request(root.id).messages)).not.toContain('<team-roster-update>')
+
+  await prompt(root.id, 'Second message to lead')
+  expect(JSON.stringify(request(root.id).messages)).not.toContain('<team-roster-update>')
+})
+
+it('delivers English removal notices to active peers on their next real turn and filters replaced generations from list_agents', async () => {
+  const { run } = await service.createTeam({ title: 'EN Removal Team', roleId, workspaceCwd: cwd, locale: 'en' })
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const alpha = await service.addMember({ runId: run.runId, roleId, displayName: 'Alpha' })
+  const beta = await service.addMember({ runId: run.runId, roleId, displayName: 'Beta' })
+
+  // Alpha completes one real turn so it has prior history; Beta stays idle.
+  await service.promptSeat({
+    seatId: alpha.seatId,
+    generation: 1,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: 'Initial peer work',
+  })
+  await ctx.subagents.waitForTreeWork(root)
+  await root.whenIdle()
+
+  const beforeRemove = model.requests.length
+  await service.removeMember({ runId: run.runId, seatId: beta.seatId, generation: 1 })
+  expect(model.requests).toHaveLength(beforeRemove)
+
+  // Next real turn on Alpha piggybacks the English removal notice.
+  await service.promptSeat({
+    seatId: alpha.seatId,
+    generation: 1,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: 'Continue without Beta',
+  })
+  await ctx.subagents.waitForTreeWork(root)
+  const alphaReq = JSON.stringify(request(alpha.currentSessionId).messages)
+  expect(alphaReq).toContain('<team-roster-update>')
+  expect(alphaReq).toContain(`(${beta.nativeAgentName})`)
+  expect(alphaReq).toContain('have been removed from the team')
+
+  // Resetting Alpha to generation 2 archives generation 1; list_agents must only show lead + generation 2.
+  const reset = await service.resetSeat({
+    seatId: alpha.seatId,
+    generation: 1,
+    handoff: 'Fresh generation',
+  })
+  const listResult = await tool(root.id, 'list_agents', {})
+  expect(listResult.isError).toBe(false)
+  const listedNames = (listResult.value as { name: string }[]).map((e) => e.name)
+  expect(listedNames).toEqual(['lead', reset.nativeAgentName])
+  expect(listedNames).not.toContain(alpha.nativeAgentName)
+  expect(listedNames).not.toContain(beta.nativeAgentName)
 })
