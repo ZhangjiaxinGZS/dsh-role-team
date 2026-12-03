@@ -224,6 +224,8 @@
     "teamsList": "Teams",
     "expandTeams": "Expand team list",
     "collapseTeams": "Collapse team list",
+    "renameTeam": "Rename",
+    "teamName": "Team name",
     "archiveTeam": "Archive team",
     "deleteTeam": "Delete permanently",
     "deleteTeamHint": "Permanently remove this team, its seats and their history from the workspace? Role settings, experience and native session logs are kept.",

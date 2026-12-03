@@ -2083,6 +2083,89 @@ it('sizes the loading and empty preview text independently of the app shell', as
   } finally { style.remove() }
 })
 
+function renameWorkbench(status: 'active' | 'archived' = 'active') {
+  installTestStorage()
+  localStorage.setItem('dsh.roleTeam.navigation.team', 'a')
+  const runs = ['a', 'b'].map(id => ({ runId: id, title: id.toUpperCase(), status,
+    leaderSeatId: id, rootSessionId: id + '-session', workspaceCwd: '/project/' + id }))
+  const rename = vi.fn(async ({ runId, title }: { runId: string; title: string }) => {
+    const i = runs.findIndex(r => r.runId === runId)
+    return runs[i] = { ...runs[i], title }
+  })
+  const call = vi.fn(async (method: string, input: any) => {
+    if (method === 'listTeams') return [...runs]
+    if (method === 'getTeam') return { run: runs.find(r => r.runId === input.runId), seats: [seat(input.runId, null)] }
+    if (method === 'renameTeam') return rename(input)
+    return []
+  })
+  harness(call).mount(<Workbench roles={[]} />)
+  return { rename, call }
+}
+
+it.each(['active', 'archived'] as const)('explicitly saves the %s team name and keeps failed settings edits', async status => {
+  const { rename } = renameWorkbench(status)
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.boardSettings }))
+  const dialog = within(screen.getByRole('dialog'))
+  const input = dialog.getByRole<HTMLInputElement>('textbox', { name: en.ui.teamName })
+  const save = dialog.getByRole<HTMLButtonElement>('button', { name: en.ui.save })
+  expect(input.value).toBe('A')
+  expect(input.maxLength).toBe(160)
+  for (const value of [' A ', '   ', 'a'.repeat(161)]) {
+    fireEvent.change(input, { target: { value } })
+    expect(save.disabled).toBe(true)
+    fireEvent.submit(input.form!)
+  }
+  fireEvent.change(input, { target: { value: '  Renamed  ' } })
+  fireEvent.blur(input)
+  expect(rename).not.toHaveBeenCalled()
+  rename.mockRejectedValueOnce(Error('not writable'))
+  fireEvent.click(save)
+  expect((await dialog.findByRole('alert')).textContent).toBe('not writable')
+  expect(input.value).toBe('  Renamed  ')
+  const pending = Promise.withResolvers<void>()
+  const original = rename.getMockImplementation()!
+  rename.mockImplementationOnce(async req => { await pending.promise; return original(req) })
+  fireEvent.submit(input.form!)
+  fireEvent.submit(input.form!)
+  expect(save.disabled).toBe(true)
+  expect(rename).toHaveBeenCalledTimes(2)
+  expect(rename).toHaveBeenLastCalledWith({ runId: 'a', title: 'Renamed' })
+  await act(async () => pending.resolve())
+  await waitFor(() => expect(input.value).toBe('Renamed'))
+  expect(document.querySelector('.rt-team-navigation strong')?.textContent).toBe('Renamed')
+  expect(document.querySelector('.rt-team-select[aria-current]')?.textContent).toBe('Renamed')
+  expect(save.disabled).toBe(true)
+})
+
+it.each(['active', 'archived'] as const)('renames an unselected %s row from either menu without switching teams', async status => {
+  const { rename, call } = renameWorkbench(status)
+  await screen.findByRole('button', { name: en.ui.boardSettings })
+  if (status === 'archived') fireEvent.click(screen.getByText(en.ui.archive, { selector: 'summary' }))
+  for (const via of ['context', 'more']) {
+    const name = via === 'context' ? 'B' : 'context'
+    if (via === 'context') fireEvent.contextMenu(screen.getByRole('button', { name }), { clientX: 45, clientY: 80 })
+    else fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · ' + name }))
+    expect(screen.getAllByRole('menuitem').map(el => el.textContent)).toEqual([
+      en.ui.renameTeam, status === 'active' ? en.ui.archiveTeam : en.ui.deleteTeam,
+    ])
+    fireEvent.click(screen.getByRole('menuitem', { name: en.ui.renameTeam }))
+    const dialog = within(screen.getByRole('dialog', { name: en.ui.renameTeam }))
+    const input = dialog.getByRole<HTMLInputElement>('textbox', { name: en.ui.teamName })
+    expect(input.value).toBe(name)
+    expect(input.hasAttribute('data-modal-autofocus')).toBe(true)
+    fireEvent.focus(input)
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, name.length])
+    fireEvent.change(input, { target: {value: via} })
+    fireEvent.submit(input.form!)
+    await screen.findByRole('button', { name: via })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(rename).toHaveBeenLastCalledWith({runId: 'b', title: via})
+    expect(document.querySelector('.rt-team-navigation strong')?.textContent).toBe('A')
+    expect(screen.getByRole('button', { name: 'A' }).getAttribute('aria-current')).toBe('page')
+    expect(call).not.toHaveBeenCalledWith('getTeam', {runId: 'b'})
+  }
+})
+
 it('submits a weekly schedule to the selected team and shows the archive impact before confirmation', async () => {
   const run = {
     runId: 'a',

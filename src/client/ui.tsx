@@ -191,8 +191,9 @@ export function Modal({
     </NativeModal>
   )
 }
-type MenuAction = 'deleteRole' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
+type MenuAction = 'deleteRole' | 'renameTeam' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
 const actionIcons = {
+  renameTeam: IconEditOutlineRegular,
   deleteRole: IconTrashOutlineRegular,
   deleteTeam: IconTrashOutlineRegular,
   archiveTeam: IconArchiveOutlineRegular,
@@ -202,16 +203,20 @@ const actionIcons = {
 export function MoreMenu({
   name,
   actions,
+  children,
 }: {
   name: string
   actions: Partial<Record<MenuAction, () => void>>
+  children?: ReactNode
 }) {
   const { t } = useUi()
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState<boolean | { x: number; y: number }>(false)
   const label = t('moreActions') + ' · ' + name
-  return (
+  const menu = (
     <Menu
-      open={open}
+      open={!!open}
+      anchorPoint={typeof open === 'object' ? open : undefined}
+      contextual={typeof open === 'object'}
       align="end"
       portal
       autoFocus
@@ -222,7 +227,7 @@ export function MoreMenu({
           aria-label={label}
           title={label}
           aria-haspopup="menu"
-          aria-expanded={open}
+          aria-expanded={!!open}
           onClick={() => setOpen(!open)}
         >
           <IconEllipsisOutlineRegular size={16} />
@@ -244,6 +249,11 @@ export function MoreMenu({
       }}
     />
   )
+  if (!children) return menu
+  return <div className="rt-list-row" onContextMenu={e => {
+    e.preventDefault()
+    setOpen({ x: e.clientX, y: e.clientY })
+  }}>{children}{menu}</div>
 }
 export function PathInput({ value, onChange }: { value: string; onChange: (path: string) => void }) {
   const { t, pick } = useUi(),

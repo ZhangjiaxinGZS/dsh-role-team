@@ -40,7 +40,8 @@ export function Workbench({ roles }: { roles: RoleChoice[] }) {
   const [selected, setSelected] = useNavigation('team'),
     [setup, setSetup] = useState(false)
   const [collapsed, setCollapsed] = useState(false),
-    [confirm, setConfirm] = useState<{ run: Run; method: 'archiveTeam' | 'deleteTeam' }>()
+    [confirm, setConfirm] = useState<{ run: Run; method: 'archiveTeam' | 'deleteTeam' }>(),
+    [renaming, setRenaming] = useState<Run>()
   const archiveId = confirm?.method === 'archiveTeam' ? confirm.run.runId : ''
   const impact = useLoad(archiveId, () => archiveId ? call('teamArchiveImpact', { runId: archiveId }) : Promise.resolve(0), archiveId ? 2500 : 0)
   const action = useAction()
@@ -62,17 +63,16 @@ export function Workbench({ roles }: { roles: RoleChoice[] }) {
   const teamRow = (r: (typeof list)[number]) => {
     const method = r.status === 'active' ? 'archiveTeam' : 'deleteTeam'
     return (
-      <div key={r.runId} className="rt-list-row">
+      <MoreMenu key={r.runId} name={r.title} actions={{
+        renameTeam: () => setRenaming(r),
+        [method]: () => { action.clear(); setConfirm({ run: r, method }) },
+      }}>
         <HoverCard openDelayMs={350} anchor={<button className="rt-team-select" title={r.title}
           aria-current={id === r.runId ? 'page' : undefined} onClick={() => setSelected(r.runId)}>
           <ActivityLabel title={r.title} ids={r.memberSessionIds ?? []} leader={r.rootSessionId} />
         </button>} content={<TeamPreview run={r} />} />
         {r.memberCount !== undefined && <small title={t('members')} className="rt-member-count">{r.memberCount}</small>}
-        <MoreMenu
-          name={r.title}
-          actions={{ [method]: () => { action.clear(); setConfirm({ run: r, method }) } }}
-        />
-      </div>
+      </MoreMenu>
     )
   }
   return (
@@ -119,6 +119,7 @@ export function Workbench({ roles }: { roles: RoleChoice[] }) {
           </>
         )}
       </div>
+      {renaming && <TeamNameForm run={renaming} refresh={runs.refresh} close={() => setRenaming(undefined)} />}
       {confirm && (
         <Modal title={t(confirm.method)} close={() => setConfirm(undefined)} locked={action.busy}>
           <p>{confirm.run.title} · {t(confirm.method === 'deleteTeam' ? 'deleteTeamHint' : 'archiveTeamHint')}</p>
@@ -284,7 +285,7 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
       <header className="rt-controls">
         <div className="rt-team-navigation">
           {toggle}
-          <strong title={data.run.title}>{data.run.title}</strong>
+          <strong title={run.title}>{run.title}</strong>
           <div className="rt-segment">
             {(['columns', 'focus'] as const).map(k => (
               <button aria-pressed={layout === k} key={k} onClick={() => setLayout(k)}>
@@ -315,7 +316,10 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
         team.refresh()
       }} />}
       {settings && <Modal title={t('boardSettings')} close={() => showSettings(false)}>
-        <WorkspacePathField path={data.run.workspaceCwd} />
+        <div className="rt-team-identity">
+          <TeamNameForm run={run} refresh={onMembersChanged} />
+          <WorkspacePathField path={data.run.workspaceCwd} />
+        </div>
         <div className="rt-width-settings">
           <label htmlFor="rt-column-width">{t('columnWidth')} <output htmlFor="rt-column-width">{width} px</output></label>
           <input id="rt-column-width" type="range" min={320} max={960} step={10} value={width}
@@ -566,6 +570,33 @@ export function SeatResetModal({
       </form>
     </Modal>
   )
+}
+
+function TeamNameForm({ run, refresh, close }: { run: Run; refresh(): void; close?: () => void }) {
+  const { call, t } = useUi()
+  const [draft, setDraft] = useState<string>()
+  const action = useAction()
+  const value = draft ?? run.title, title = value.trim()
+  const canSave = !!title && title.length <= 160 && title !== run.title && !action.busy
+  const form = <form onSubmit={e => {
+    e.preventDefault()
+    if (canSave) void action.run(async () => {
+      await call('renameTeam', { runId: run.runId, title })
+      setDraft(undefined)
+      refresh()
+      close?.()
+    })
+  }}>
+    <label>{t('teamName')}
+      <input value={value} required maxLength={160} disabled={action.busy}
+        data-modal-autofocus={close ? true : undefined} onFocus={close ? e => e.currentTarget.select() : undefined}
+        onChange={e => { setDraft(e.target.value); action.clear() }} />
+    </label>
+    <Notice>{action.error}</Notice>
+    <footer>{close && <button type="button" disabled={action.busy} onClick={close}>{t('cancel')}</button>}
+      <button className="rt-primary" disabled={!canSave}>{t('save')}</button></footer>
+  </form>
+  return close ? <Modal title={t('renameTeam')} locked={action.busy} close={close}>{form}</Modal> : form
 }
 
 function WorkspacePathField({ path }: { path?: string }) {
