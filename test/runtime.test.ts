@@ -2701,3 +2701,103 @@ it('saves a trimmed coaching title and rejects leaked titles', async () => {
   const [memoryId] = await service.listMemories(roleId)
   expect((await service.readDocument({ roleId, memoryId }))?.text).toContain('title: ' + title)
 })
+
+it('soft-removes an idle leaf member, blocks unsafe removals without force-stopping, and preserves history', async () => {
+  const { run, seats: initialSeats } = await newTeam('Removal Team')
+  const leaderSeat = initialSeats[0]
+  const manager = await service.addMember({ runId: run.runId, roleId })
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  await ctx.subagents.waitForTreeWork(root)
+  const report = await service.addMember({ runId: run.runId, roleId, parentSeatId: manager.seatId })
+  await ctx.subagents.waitForTreeWork(root)
+
+  // 1. Leader cannot be removed.
+  await expect(service.removeMember({ runId: run.runId, seatId: leaderSeat.seatId, generation: 1 }))
+    .rejects.toThrow('队长负责团队根会话，无法移出团队。')
+
+  // 2. Seat with active reports cannot be removed.
+  await expect(service.removeMember({ runId: run.runId, seatId: manager.seatId, generation: 1 }))
+    .rejects.toThrow('该成员名下仍有活跃下属，请先移出下属后再操作。')
+
+  // 3. Seat with unfinished board task cannot be removed (and is not partially archived).
+  const teams = ctx.get('agentTeams')!
+  const task = await teams.createTask(root, { subject: 'Pending work', description: 'finish first' })
+  await teams.updateTask(root, { action: 'reassign', taskId: task.id, expectedRevision: task.revision, owner: report.currentSessionId as SessionId })
+  await expect(service.removeMember({ runId: run.runId, seatId: report.seatId, generation: 1 }))
+    .rejects.toThrow('该成员名下还有 1 项未完成任务，请先完成或改派后再移出。')
+  expect(ctx.workspaceRegistry.archivedSessionIds).not.toContain(report.currentSessionId)
+  expect(service.index.seats.get(report.seatId)?.status).toBe('active')
+
+  // Complete the task so it no longer blocks removal.
+  const latestTask = teams.listTasks(root).find(t => t.id === task.id)!
+  await teams.updateTask(root, { action: 'complete', taskId: latestTask.id, expectedRevision: latestTask.revision })
+
+  // 4. Running seat (or active subagent admission rejection) is refused without force-stopping or partial archive.
+  const detachActivity = ctx.on('workspace/session-activity', async (req, next) => {
+    const rest = await next()
+    return req.sessionId === report.currentSessionId ? [{ kind: 'subagent' as const, label: 'running child' }, ...rest] : rest
+  })
+  try {
+    await expect(service.removeMember({ runId: run.runId, seatId: report.seatId, generation: 1 }))
+      .rejects.toThrow('该成员正在运行或仍有活跃子智能体，请等待其停止后再移出。')
+  } finally {
+    detachActivity()
+  }
+  expect(ctx.workspaceRegistry.archivedSessionIds).not.toContain(report.currentSessionId)
+  expect(service.index.seats.get(report.seatId)?.removing).toBeUndefined()
+
+  // 5. Removing idle leaf succeeds cleanly, archives native session, records removedAt, and notifies leader.
+  const removed = await service.removeMember({ runId: run.runId, seatId: report.seatId, generation: 1 })
+  await ctx.subagents.waitForTreeWork(root)
+  expect(removed).toMatchObject({ seatId: report.seatId, status: 'archived', removedAt: expect.any(String) })
+  expect(removed.removing).toBeUndefined()
+  expect(ctx.workspaceRegistry.archivedSessionIds).toContain(report.currentSessionId)
+  expect((await service.listGenerations({ seatId: report.seatId }))[0]?.archivedAt).toBe(removed.removedAt)
+
+  // Idempotent retry of the exact same removal returns the removed seat.
+  expect(await service.removeMember({ runId: run.runId, seatId: report.seatId, generation: 1 })).toEqual(removed)
+
+  // Removed seat cannot be prompted, have model changed, or accept new child seats; disappears from active roster & counts.
+  await expect(service.promptSeat({ seatId: report.seatId, generation: 1, requestId: crypto.randomUUID(), delivery: 'queue', text: 'wake up' }))
+    .rejects.toThrow('Seat generation is unavailable')
+  await expect(service.addMember({ runId: run.runId, roleId, parentSeatId: report.seatId }))
+    .rejects.toThrow('Select an active parent in this team')
+  const roster = await service.teamMentionRoster({ sessionId: run.rootSessionId })
+  expect(roster?.members.map(m => m.seatId)).not.toContain(report.seatId)
+  const listed = await service.listTeams({ includeMemberCounts: true })
+  expect(listed.find(r => r.runId === run.runId)).toMatchObject({ memberCount: 2 })
+
+  // Leader receives the localized removal notice.
+  const rootHistory = await ctx.sessionQuery.readSession(run.rootSessionId as SessionId)
+  const rootText = JSON.stringify(rootHistory.events)
+  expect(rootText).toContain(`（协作名称：${report.nativeAgentName}）已被移出团队`)
+
+  // History preservation: formalSessionIds, teamMessageSender, and role library remain intact, and the role can rejoin as a fresh seat.
+  const snapshotTeam = await service.getTeam({ runId: run.runId })
+  expect(snapshotTeam.formalSessionIds).toContain(report.currentSessionId)
+  expect(await service.teamMessageSender({ sessionId: run.rootSessionId, senderId: report.currentSessionId }))
+    .toMatchObject({ name: expect.any(String) })
+  expect((await service.listRoles()).some(r => r.roleId === roleId && r.publishedRevision !== null)).toBe(true)
+  const rejoined = await service.addMember({ runId: run.runId, roleId })
+  await ctx.subagents.waitForTreeWork(root)
+  expect(rejoined.seatId).not.toBe(report.seatId)
+  expect(rejoined.status).toBe('active')
+
+  // Crash recovery of write-ahead `removing` intent:
+  // (a) unarchived native session clears `removing` and stays active;
+  // (b) already-archived native session finishes soft removal on restart.
+  const startedAt = '2026-12-03T01:02:03.000Z'
+  await service.index.seats.update(rejoined.seatId, (s) => ({ ...s, removing: { startedAt } }))
+  await ctx.fiber.dispose()
+  await boot()
+  expect(service.index.seats.get(rejoined.seatId)?.status).toBe('active')
+  expect(service.index.seats.get(rejoined.seatId)?.removing).toBeUndefined()
+
+  await ctx.workspaceRegistry.archiveSession(rejoined.currentSessionId as SessionId)
+  await service.index.seats.update(rejoined.seatId, (s) => ({ ...s, removing: { startedAt } }))
+  await ctx.fiber.dispose()
+  await boot()
+  expect(service.index.seats.get(rejoined.seatId)).toMatchObject({ status: 'archived', removedAt: startedAt })
+  expect(service.index.seats.get(rejoined.seatId)?.removing).toBeUndefined()
+  expect((await service.listGenerations({ seatId: rejoined.seatId }))[0]?.archivedAt).toBe(startedAt)
+})

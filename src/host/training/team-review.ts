@@ -66,8 +66,9 @@ export async function reviewTeams(team: TeamRuntime, sessionId: string, principa
     for (const s of seats) updated = Math.max(updated, activity.get(s.currentSessionId) ?? 0)
     for (const g of generations) if (ids.has(g.seatId))
       updated = Math.max(updated, activity.get(g.sessionId) ?? 0, g.archivedAt ? Date.parse(g.archivedAt) : 0)
+    const listed = run.status === 'archived' ? seats : seats.filter(s => s.status !== 'archived')
     return { updated, runId: run.runId, title: run.title, status: run.status === 'archived' ? 'archived' as const : 'active' as const,
-      includesRole: seats.some(s => s.roleId === row.roleId), memberCount: seats.length, memberNames: seats.map(s => s.displayName) }
+      includesRole: seats.some(s => s.roleId === row.roleId), memberCount: listed.length, memberNames: listed.map(s => s.displayName) }
   }).sort((a, b) => Number(b.includesRole) - Number(a.includesRole) || b.updated - a.updated || a.runId.localeCompare(b.runId))
     .map(({ updated, ...candidate }) => candidate)
 }

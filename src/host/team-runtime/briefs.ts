@@ -103,7 +103,7 @@ export class TeamBriefs {
     if (!agents) return
     const { run, seats } = this.team.getTeam(runId)
     for (const seat of seats) {
-      if (seat.status !== 'active' || seat.joining || (brief?.updatedBy === 'leader' && seat.seatId === run.leaderSeatId)) continue
+      if (seat.status !== 'active' || seat.joining || seat.removing || (brief?.updatedBy === 'leader' && seat.seatId === run.leaderSeatId)) continue
       const agent = agents.get(seat.currentSessionId as SessionId)
       if (agent?.status !== 'running' || agent.inbox.nextStep.some(message => message.source.kind === 'team-brief')) continue
       // Keep an open turn alive for the new brief. Pre-step resolves the newest committed revision.

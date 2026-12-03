@@ -90,6 +90,10 @@ export const runtimeMethods = {
     run.extend({ roleId: fileId, parentSeatId: id.optional(), displayName: title.optional() }),
     indexRecords.team_seats,
   ],
+  removeMember: [
+    run.extend({ seatId: id, generation: revision }),
+    indexRecords.team_seats,
+  ],
   versionDecision: [
     seat.extend({ revision, decision: z.enum(['next-turn', 'keep']) }),
     indexRecords.team_seats,

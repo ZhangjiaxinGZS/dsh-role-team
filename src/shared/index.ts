@@ -155,6 +155,8 @@ export const indexRecords = {
     reset: z
       .strictObject({ sessionId: key, revision, handoff: z.string(), startedAt: timestamp })
       .optional(),
+    removing: z.strictObject({ startedAt: timestamp }).optional(),
+    removedAt: timestamp.optional(),
     pendingRoleRev: revision.nullable(),
     pendingMemoryRev: revision.nullable(),
     status: z.enum(['active', 'resetting', 'archived']),

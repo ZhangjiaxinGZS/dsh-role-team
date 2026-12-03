@@ -12,13 +12,17 @@ import {
   HoverCard,
   Menu,
   IconChevronDownOutlineRegular,
+  IconEllipsisOutlineRegular,
   IconSettingsOutlineRegular,
   IconFlatListOutlineRegular,
   IconRefreshOutlineRegular,
+  IconTrashOutlineRegular,
+  type MenuEntry,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useActivity, useReadReceipt } from './activity.js'
 import { ActivityLabel } from './ActivityLabel.js'
-import { Fragment, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useContext, useLayoutEffect, useRef, useState } from 'react'
+import { SessionCache } from './session-cache.js'
 import {
   MoreMenu,
   Modal,
@@ -203,6 +207,8 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
   const [settings, showSettings] = useState(false)
   const board = useRef<HTMLDivElement>(null)
   const [reset, setReset] = useState<Seat>()
+  const [remove, setRemove] = useState<Seat>()
+  const sessions = useContext(SessionCache)
   const focusGesture = useRef(false)
   useLayoutEffect(() => {
     let timer: number
@@ -241,8 +247,13 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
   const defaults = usePaneWidths('workbench')
   const width = Math.min(960, Math.max(320, defaults.widths.column ?? 480))
   const columns = usePaneWidths('team.' + id + '.members')
-  const viewed = team.data?.seats.find(s => s.seatId === (focus || team.data?.run.leaderSeatId))
-  useReadReceipt(team.data?.run.status === 'active' ? viewed?.currentSessionId : undefined)
+  const loaded = team.data
+  const visibleSeats = loaded
+    ? loaded.seats.filter((s) => s.status !== 'archived' || loaded.run.status !== 'active')
+    : []
+  const viewedId = visibleSeats.some(s => s.seatId === focus) ? focus : loaded?.run.leaderSeatId
+  const viewed = visibleSeats.find(s => s.seatId === viewedId)
+  useReadReceipt(loaded?.run.status === 'active' ? viewed?.currentSessionId : undefined)
   if (!team.data)
     return (
       <div className="rt-pane-status">
@@ -261,8 +272,9 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
     seats = data.seats.filter((s) => s.status !== 'archived' || !active),
     target = seats.some(s => s.seatId === focus) ? focus : data.run.leaderSeatId
   const selected = seats.find(s => s.seatId === target)
-  const canReset = active && selected?.status === 'active' && !selected.joining &&
-    seats.some(s => s.seatId === selected.parentSeatId) && !seats.some(s => s.parentSeatId === target && s.status !== 'archived')
+  const canResetSeat = (seat: Seat) => active && seat.status === 'active' && !seat.joining &&
+    seats.some(s => s.seatId === seat.parentSeatId) && !seats.some(s => s.parentSeatId === seat.seatId && s.status !== 'archived')
+  const canRemoveSeat = (seat: Seat) => active && seat.status === 'active' && !seat.joining && seat.parentSeatId !== null
   function pickSeat(seatId: string) {
     setFocus(seatId)
     if (single) return
@@ -309,11 +321,24 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
           <IconSettingsOutlineRegular size={16} />
         </button>
       </header>
-      <MemberBar seats={seats} active={active} target={target} pickSeat={pickSeat}
-        resetSeat={canReset ? selected : undefined} onReset={setReset} />
+      <MemberBar seats={seats} active={active} target={target} selected={selected} pickSeat={pickSeat}
+        canReset={canResetSeat} canRemove={canRemoveSeat} onReset={setReset} onRemove={setRemove} />
       {reset && <SeatResetModal seat={reset} close={() => setReset(undefined)} done={() => {
         setReset(undefined)
         team.refresh()
+      }} />}
+      {remove && <SeatRemoveModal runId={data.run.runId} seat={remove} close={() => setRemove(undefined)} done={() => {
+        const removed = remove
+        setRemove(undefined)
+        sessions?.forget('seat/' + removed.seatId, removed.currentSessionId)
+        if (target === removed.seatId) {
+          const idx = seats.findIndex(s => s.seatId === removed.seatId)
+          const remaining = seats.filter(s => s.seatId !== removed.seatId)
+          const next = remaining[idx] ?? remaining[idx - 1] ?? remaining.find(s => s.seatId === data.run.leaderSeatId)
+          setFocus(next?.seatId ?? data.run.leaderSeatId)
+        }
+        team.refresh()
+        onMembersChanged()
       }} />}
       {settings && <Modal title={t('boardSettings')} close={() => showSettings(false)}>
         <div className="rt-team-identity">
@@ -401,17 +426,39 @@ function TeamBoard({ run, roles, toggle, onMembersChanged }: {
     </>
   )
 }
-function MemberBar({ seats, active, target, pickSeat, resetSeat, onReset }: {
-  resetSeat?: Seat; onReset: (seat: Seat) => void
+function MemberBar({ seats, active, target, selected, pickSeat, canReset, canRemove, onReset, onRemove }: {
+  selected?: Seat
+  canReset: (seat: Seat) => boolean
+  canRemove: (seat: Seat) => boolean
+  onReset: (seat: Seat) => void
+  onRemove: (seat: Seat) => void
   seats: Seat[]; active: boolean; target: string; pickSeat: (id: string) => void
 }) {
   const { t } = useUi()
   const chips = useRef<HTMLDivElement>(null)
   const track = useRef<HTMLDivElement>(null)
   const row = useRef<HTMLElement>(null)
-  const resetButton = useRef<HTMLButtonElement>(null)
+  const menuButton = useRef<HTMLButtonElement>(null)
   const [overflow, setOverflow] = useState(false)
   const [picker, showPicker] = useState(false)
+  const [seatMenu, showSeatMenu] = useState(false)
+  const [contextMenu, setContextMenu] = useState<{ seat: Seat; point: { x: number; y: number }; trigger: HTMLElement }>()
+  function seatActions(seat: Seat): MenuEntry[] {
+    const items: MenuEntry[] = []
+    if (canReset(seat))
+      items.push({ id: 'resetSession', label: t('resetSession'), icon: <IconRefreshOutlineRegular size={16} /> })
+    if (canRemove(seat)) {
+      if (items.length) items.push({ type: 'separator', id: 'seat-danger-sep' })
+      items.push({ id: 'removeMember', label: t('removeMember'), icon: <IconTrashOutlineRegular size={16} />, danger: true })
+    }
+    return items
+  }
+  function triggerAction(actionId: string, seat: Seat) {
+    if (actionId === 'resetSession') onReset(seat)
+    else if (actionId === 'removeMember') onRemove(seat)
+  }
+  const selectedItems = selected ? seatActions(selected) : []
+  const hasMenu = selectedItems.length > 0
   useLayoutEffect(() => {
     const strip = chips.current!, content = track.current!, bar = row.current!
     const edges = () => {
@@ -420,7 +467,7 @@ function MemberBar({ seats, active, target, pickSeat, resetSeat, onReset }: {
     }
     const measure = () => {
       // Compare against the whole row so the menu cannot cause its own overflow.
-      const exceeds = content.scrollWidth > bar.clientWidth - (resetButton.current?.offsetWidth ?? 0)
+      const exceeds = content.scrollWidth > bar.clientWidth - (menuButton.current?.offsetWidth ?? 0)
       setOverflow(exceeds)
       if (!exceeds) showPicker(false)
       edges()
@@ -442,22 +489,29 @@ function MemberBar({ seats, active, target, pickSeat, resetSeat, onReset }: {
       strip.removeEventListener('scroll', edges)
       strip.removeEventListener('wheel', wheel)
     }
-  }, [!!resetSeat])
+  }, [hasMenu])
   useLayoutEffect(() => {
     track.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
-  }, [target, overflow, !!resetSeat])
+  }, [target, overflow, hasMenu])
   function select(id: string) {
     showPicker(false)
+    showSeatMenu(false)
     pickSeat(id)
   }
-  const resetLabel = t('resetNamedSeat').replace('{name}', () => resetSeat?.displayName ?? '')
+  const menuLabel = selected ? t('moreActions') + ' · ' + selected.displayName : ''
   return (
     <nav ref={row} className="rt-member-bar" aria-label={t('members')}>
       <div className="rt-chips" ref={chips}>
         <div className="rt-chip-track" ref={track}>
           {seats.map(s => (
             <button key={s.seatId} className="rt-chip" data-seat={s.seatId} title={s.displayName}
-              aria-pressed={target === s.seatId} onClick={() => select(s.seatId)}>
+              aria-pressed={target === s.seatId} onClick={() => select(s.seatId)}
+              onContextMenu={e => {
+                if (!seatActions(s).length) return
+                e.preventDefault()
+                showSeatMenu(false)
+                setContextMenu({ seat: s, point: { x: e.clientX, y: e.clientY }, trigger: e.currentTarget })
+              }}>
               <SeatLabel seat={s} active={active} />
             </button>
           ))}
@@ -472,10 +526,25 @@ function MemberBar({ seats, active, target, pickSeat, resetSeat, onReset }: {
           label: <span className="rt-menu-member"><SeatLabel seat={s} active={active} /></span>,
         })) : []}
         onClose={() => showPicker(false)} onSelect={select} />}
-      {resetSeat && <Tooltip label={resetLabel} side="bottom" portal>
-        <button ref={resetButton} type="button" className="rt-icon rt-reset-seat" aria-label={resetLabel}
-          onClick={() => onReset(resetSeat)}><IconRefreshOutlineRegular size={16} /></button>
-      </Tooltip>}
+      {hasMenu && selected && <Menu open={seatMenu} align="end" portal autoFocus
+        anchor={<button ref={menuButton} type="button" className="rt-icon rt-seat-menu" aria-label={menuLabel} title={menuLabel}
+          aria-haspopup="menu" aria-expanded={seatMenu} onClick={() => { setContextMenu(undefined); showSeatMenu(!seatMenu) }}>
+          <IconEllipsisOutlineRegular size={16} />
+        </button>}
+        items={seatMenu ? selectedItems : []}
+        onClose={() => showSeatMenu(false)}
+        onSelect={actionId => { showSeatMenu(false); triggerAction(actionId, selected) }} />}
+      <Menu open={!!contextMenu} contextual portal autoFocus
+        anchor={<span aria-hidden />}
+        anchorPoint={contextMenu?.point}
+        returnFocus={() => contextMenu?.trigger ?? null}
+        items={contextMenu ? seatActions(contextMenu.seat) : []}
+        onClose={() => setContextMenu(undefined)}
+        onSelect={actionId => {
+          const seat = contextMenu?.seat
+          setContextMenu(undefined)
+          if (seat) triggerAction(actionId, seat)
+        }} />
     </nav>
   )
 }
@@ -565,6 +634,49 @@ export function SeatResetModal({
           </button>
           <button className="rt-primary" disabled={a.busy}>
             {t(a.busy ? 'working' : 'reset')}
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  )
+}
+
+export function SeatRemoveModal({
+  runId,
+  seat,
+  close,
+  done,
+}: {
+  runId: string
+  seat: Seat
+  close: () => void
+  done: () => void
+}) {
+  const { t, call } = useUi(),
+    a = useAction()
+  return (
+    <Modal title={t('removeMember')} close={close} locked={a.busy}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          void a.run(async () => {
+            await call('removeMember', {
+              runId,
+              seatId: seat.seatId,
+              generation: seat.currentGeneration,
+            })
+            done()
+          })
+        }}
+      >
+        <p>{t('removeMemberHint').replace('{name}', () => seat.displayName)}</p>
+        <Notice>{a.error}</Notice>
+        <footer>
+          <button type="button" data-modal-autofocus onClick={close} disabled={a.busy}>
+            {t('cancel')}
+          </button>
+          <button className="rt-destructive" disabled={a.busy}>
+            {t(a.busy ? 'working' : 'removeMember')}
           </button>
         </footer>
       </form>
