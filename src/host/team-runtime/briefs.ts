@@ -37,7 +37,7 @@ export function briefNotice(brief: TeamBrief | null, english: boolean) {
   return createUserMessage({
     source: {
       kind: 'team-brief', form: 'notice', briefHash: brief?.hash ?? null,
-      summary: boundContextSummary(english ? 'Team brief updated' : '团队简报已更新'),
+      summary: boundContextSummary(english ? 'Team brief loaded' : '已载入团队简报'),
       updatedAt, updatedBy,
     },
     content: [{ type: 'text', text: [
@@ -134,6 +134,7 @@ export class TeamBriefs {
       }
       return { ok: true, brief: null }
     }
+    if (current && current.text === text) return { ok: true, brief: current }
     const updatedAt = new Date().toISOString()
     const body = `---\nupdatedAt: "${updatedAt}"\nupdatedBy: "${updatedBy}"\n---\n${text}`
     const stage = await stageText(join(dir, 'brief.md'), body)

@@ -1,7 +1,7 @@
 import type {} from '@deepseek-ai/dsh-compaction'
 import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { installMemoryLayering } from './memory-layering.js'
 import { roleNameKey, type IndexRecord, type Snapshot, type ModelChoice } from '../../shared/index.js'
 import type { Input } from '../../shared/runtime.js'
@@ -19,6 +19,51 @@ import { installInterrupt } from './interrupt.js'
 import { TeamSchedules } from './schedules.js'
 
 export type Seat = IndexRecord<'team_seats'>
+
+function survivesCompaction(
+  events: readonly SessionEvent[],
+  newlyShadowed: ReadonlySet<number>,
+  range: { start: number; end: number } | undefined,
+  kind: 'team-brief' | 'team-policy',
+  seenHash: string | null | undefined,
+): boolean {
+  if (seenHash == null || newlyShadowed.size === 0) return true
+  const allShadowed = new Set<number>(newlyShadowed)
+  for (const e of events) {
+    if (e.type === 'compaction/summary') {
+      for (const s of e.data.shadowedSeqs) allShadowed.add(s)
+    }
+  }
+  const hasLiveNotice = events.some(
+    (e) =>
+      !allShadowed.has(e.seq) &&
+      e.type === 'user/message' &&
+      ((kind === 'team-brief' && e.data.source.kind === 'team-brief' && e.data.source.briefHash === seenHash) ||
+        (kind === 'team-policy' && e.data.source.kind === 'team-policy' && e.data.source.policyHash === seenHash)),
+  )
+  if (hasLiveNotice) return true
+  const lo = range ? Math.min(range.start, range.end) : Number.POSITIVE_INFINITY
+  const hi = range ? Math.max(range.start, range.end) : Number.NEGATIVE_INFINITY
+  const inCompactedSpan = (seq: number) => newlyShadowed.has(seq) || (seq >= lo && seq <= hi)
+  const touchedRelevant = events.some((e) => {
+    if (!inCompactedSpan(e.seq)) return false
+    if (e.type === 'user/message' && e.data.source.kind === kind) return true
+    if (kind === 'team-brief') {
+      if (e.type === 'tool/call' && e.data.name === 'update_team_brief') return true
+      if (
+        e.type === 'tool/ptc-dispatch-start' &&
+        typeof e.data === 'object' &&
+        e.data !== null &&
+        'name' in e.data &&
+        e.data.name === 'update_team_brief'
+      )
+        return true
+    }
+    return false
+  })
+  return !touchedRelevant
+}
+
 export class TeamRuntime {
   readonly briefs = new TeamBriefs(this)
   readonly schedules = new TeamSchedules(this)
@@ -181,10 +226,30 @@ export class TeamRuntime {
         )).catch(e => ctx.logger.warn(String(e)))
         return
       }
-      if (event.type === 'compaction/summary' || source?.kind === 'team-brief' || source?.kind === 'team-policy') {
-        const seen = source?.kind === 'team-brief' ? { seenBriefHash: source.briefHash }
-          : source?.kind === 'team-policy' ? { seenPolicyHash: source.policyHash }
-          : { seenBriefHash: null, seenPolicyHash: null }
+      if (event.type === 'compaction/summary') {
+        const g = this.index.generations.list().find(g => g.sessionId === session.id)
+        if (g) {
+          const events = session.ownEvents()
+          const newlyShadowed = new Set<number>(event.data.shadowedSeqs)
+          const range = event.data.shadowedRange
+          void this.ordered('seen/' + session.id, () => this.index.generations.update(
+            generationKey(g.seatId, g.generation), row => {
+              const keepBrief = survivesCompaction(events, newlyShadowed, range, 'team-brief', row.seenBriefHash)
+              const keepPolicy = survivesCompaction(events, newlyShadowed, range, 'team-policy', row.seenPolicyHash)
+              if (keepBrief && keepPolicy) return row
+              return {
+                ...row,
+                ...(keepBrief ? {} : { seenBriefHash: null }),
+                ...(keepPolicy ? {} : { seenPolicyHash: null }),
+              }
+            },
+          )).catch(e => ctx.logger.warn(String(e)))
+        }
+        return
+      }
+      if (source?.kind === 'team-brief' || source?.kind === 'team-policy') {
+        const seen = source.kind === 'team-brief' ? { seenBriefHash: source.briefHash }
+          : { seenPolicyHash: source.policyHash }
         const g = this.index.generations.list().find(g => g.sessionId === session.id)
         if (g) void this.ordered('seen/' + session.id, () => this.index.generations.update(
           generationKey(g.seatId, g.generation), row => ({ ...row, ...seen }),
@@ -773,14 +838,14 @@ export class TeamRuntime {
         view().role.role.meta.summary,
         view().role.role.body,
         run.locale === 'en'
-          ? 'Match role-team:RUN/SEAT by stable seat ID. Clarify unclear, absent or foreign @names. /all or @Everyone means all active seats. Mentions and board entries alone send nothing. Do your part. Use send_message only for action due now (assignment, handoff, blocker decision, agreed sample or milestone approval, final delivery). Use exact addresses (lead for leader). Hand off only to the next actor without copying parent or lead. The host notifies the direct parent on settlement. Never wake a stopped seat just to acknowledge. Relay user changes immediately to all affected seats, even those needing to resume. Never interrupt normal progress. Use interrupt_agent on one affected descendant only when the user stops or redirects its current work, or it is clearly off track or stuck. Send revised instructions directly with send_message.'
-          : 'role-team:团队ID/席位ID 按花名册稳定 ID 匹配。@名 重名、缺席或跨队先澄清。/all 或 @全体成员 指全体活跃席位。标签与板项不投递。承担本职，仅需对方立即行动才用 send_message 按准确 address 派单、交接、遇阻裁决、约定的校样或首阶段审批、最终交付（队长用 lead）。交接只发给接棒者，本轮不抄送上级或队长。下属停工由宿主通知直接上级，勿用“收到”“谢谢”唤醒已停工席位。用户改令立即通知每位受影响成员，包括需复工者。正常推进严禁打断；仅当用户叫停、改向使在途工作作废，或成员明显跑偏、卡死时，用 interrupt_agent 停止单个受影响下属，直接用 send_message 发送新指令。',
+          ? 'Match role-team:RUN/SEAT by stable seat ID. Clarify unclear, absent or foreign @names. /all or @Everyone means all active seats. Mentions and board entries alone send nothing. Do your part. When delivering your final result to your direct parent, put the complete report in your final reply and stop—the host delivers it to your direct parent automatically, so do not also send_message them. Use send_message only for immediate action: assignments, peer handoffs, blocker decisions, or agreed sample/milestone approvals (use exact addresses, lead for leader). Hand off only to the next actor without copying parent or lead, and keep your closing note brief after a peer handoff. Never wake a stopped seat just to acknowledge. Relay user changes immediately to all affected seats, even those needing to resume. Never interrupt normal progress. Use interrupt_agent on one affected descendant only when the user stops or redirects its current work, or it is clearly off track or stuck. Send revised instructions directly with send_message.'
+          : 'role-team:团队ID/席位ID 按花名册稳定 ID 匹配。@名 重名、缺席或跨队先澄清。/all 或 @全体成员 指全体活跃席位。标签与板项不投递。承担本职；向直接上级交付最终结果时，直接把完整终稿作为本轮最终回复并停工，宿主会自动送达直接上级，勿再额外用 send_message 重复发送。仅需对方立即行动时才用 send_message 按准确 address 派单、同级交接、遇阻裁决或约定的校样/阶段审批（队长用 lead）。同级交接只发给接棒者、本轮不抄送上级或队长，交接后收尾回复保持简短。勿用“收到”“谢谢”唤醒已停工席位。用户改令立即通知每位受影响成员，包括需复工者。正常推进严禁打断；仅当用户叫停、改向使在途工作作废，或成员明显跑偏、卡死时，用 interrupt_agent 停止单个受影响下属，直接用 send_message 发送新指令。',
         run.locale === 'en'
           ? 'Send scheduling requests to lead. Only the leader manages schedules. Before creating one, confirm time, zone, frequency and exact instructions explicitly with the user. On delivery execute the confirmed work and delegate as needed without rescheduling it.'
           : '定时或延时需求交队长。仅队长管理定时任务，创建前须就时间、时区、频率和具体指令获用户明确确认。定时投递后执行已确认的任务，按需委派，不得据此再次排程。',
         run.locale === 'en'
-          ? 'Leaders and subteam leads create board tasks. Others need authorization. If you own an item, read its latest revision before stopping and use team_task_update complete when done or release when blocked. Never leave stopped work in_progress. Mark only existing matching todo_write entries completed or pending, keeping others. Without a board item, report directly. Give lead the artifact location or failure reference, evidence against acceptance criteria (data, result or exact error), open issues, risks and next step. Leaders check the latest member reports and completion notices before reconciling stale items or reassigning. Await running members’ final reports or settlement without nudging. Follow up only when all relevant seats are inactive and delivery is missing.'
-          : '队长或子队负责人建单拆解，其他成员仅获授权才建单。停工前若有自己负责的任务板条目，读取最新修订号，用 team_task_update 在完成时 complete、遇阻时 release，不能留在 in_progress。仅当 todo_write 已有对应项才标为 completed 或 pending，保留其余项。无任务板条目可直接汇报。向队长汇报时附上产物位置或失败记录引用、对照验收项的依据（数据、核对结果或原样错误）、未决项、风险与下一步。队长先核对最新成员汇报与结束通知，再核实滞后板项或重新分派。成员仍在运行就等结束通知或终态汇报，不催促。仅相关成员均已停工且缺交付才追问。',
+          ? 'Use the shared task board only when multi-stage or dependent work needs tracking (leaders and subteam leads create board tasks; others need authorization); direct single-step assignments do not need board tasks. Only when your assignment actually references or owns a board item, read its latest revision before stopping and use team_task_update complete when done or release when blocked so stopped work never stays in_progress; otherwise skip polling the board and report directly. Mark only existing matching todo_write entries completed or pending, keeping others. Give lead the artifact location or failure reference, evidence against acceptance criteria (data, result or exact error), open issues, risks and next step. Leaders check the latest member reports and completion notices before reconciling stale items or reassigning. Await running members’ final reports or settlement without nudging. Follow up only when all relevant seats are inactive and delivery is missing.'
+          : '仅当多阶段、有依赖或长程协作需要跟踪进度时，由队长或子队负责人建任务板拆解（其他成员仅获授权才建单）；单轮直派可直接派工。仅当本次任务实际涉及或归属了任务板条目时，停工前再读取最新修订号，用 team_task_update 在完成时 complete、遇阻时 release，不能留在 in_progress；未建单时无需空查任务板，直接汇报。仅当 todo_write 已有对应项才标为 completed 或 pending，保留其余项。向队长汇报时附上产物位置或失败记录引用、对照验收项的依据（数据、核对结果或原样错误）、未决项、风险与下一步。队长先核对最新成员汇报与结束通知，再核实滞后板项或重新分派。成员仍在运行就等结束通知或终态汇报，不催促。仅相关成员均已停工且缺交付才追问。',
         run.locale === 'en'
           ? `All members can read_team_brief. Only the leader and user may update_team_brief. ${briefContents.en} Changes sync incrementally. The user’s latest direct instruction takes precedence.`
           : `团队简报：成员可用 read_team_brief 查看，仅队长和用户可用 update_team_brief 更新。${briefContents.zh} 变更增量同步，以用户最新直接指令为准。`,

@@ -2349,20 +2349,27 @@ it.each(['en', 'zh'] as const)('delivers the %s collaboration contract and allow
     expect(briefTool?.description).toContain(anchor)
   }
   const contract = en
-    ? ['subteam leads create board tasks. Others need authorization', 'If you own an item, read its latest revision',
-      'complete when done or release when blocked', 'only existing matching todo_write entries', 'Without a board item, report directly',
+    ? ['multi-stage or dependent work needs tracking (leaders and subteam leads create board tasks; others need authorization)',
+      'Only when your assignment actually references or owns a board item, read its latest revision',
+      'complete when done or release when blocked', 'skip polling the board and report directly',
+      'only existing matching todo_write entries',
       'artifact location or failure reference', 'evidence against acceptance criteria', 'open issues, risks and next step']
-    : ['子队负责人建单拆解，其他成员仅获授权才建单', '若有自己负责的任务板条目，读取最新修订号',
-      '完成时 complete、遇阻时 release', '仅当 todo_write 已有对应项', '无任务板条目可直接汇报',
+    : ['多阶段、有依赖或长程协作需要跟踪进度时，由队长或子队负责人建任务板拆解（其他成员仅获授权才建单）',
+      '仅当本次任务实际涉及或归属了任务板条目时，停工前再读取最新修订号',
+      '完成时 complete、遇阻时 release', '未建单时无需空查任务板，直接汇报',
+      '仅当 todo_write 已有对应项',
       '产物位置或失败记录引用', '对照验收项的依据', '未决项、风险与下一步']
   const wakePolicy = en
-    ? ['only for action due now', 'blocker decision, agreed sample or milestone approval, final delivery',
-      'only to the next actor without copying parent or lead', 'direct parent on settlement',
+    ? ['final result to your direct parent, put the complete report in your final reply and stop',
+      'do not also send_message them', 'Use send_message only for immediate action: assignments, peer handoffs, blocker decisions, or agreed sample/milestone approvals',
+      'only to the next actor without copying parent or lead', 'keep your closing note brief after a peer handoff',
       'Never wake a stopped seat just to acknowledge', 'immediately to all affected seats, even those needing to resume',
       'Never interrupt normal progress', 'one affected descendant', 'Send revised instructions directly with send_message',
       'Await running members’ final reports or settlement without nudging', 'only when all relevant seats are inactive and delivery is missing']
-    : ['仅需对方立即行动', '遇阻裁决、约定的校样或首阶段审批、最终交付', '只发给接棒者，本轮不抄送上级或队长',
-      '宿主通知直接上级', '勿用“收到”“谢谢”唤醒', '立即通知每位受影响成员，包括需复工者',
+    : ['向直接上级交付最终结果时，直接把完整终稿作为本轮最终回复并停工',
+      '勿再额外用 send_message 重复发送', '仅需对方立即行动时才用 send_message 按准确 address 派单、同级交接、遇阻裁决或约定的校样/阶段审批',
+      '只发给接棒者、本轮不抄送上级或队长', '交接后收尾回复保持简短',
+      '勿用“收到”“谢谢”唤醒', '立即通知每位受影响成员，包括需复工者',
       '正常推进严禁打断', '停止单个受影响下属', '直接用 send_message 发送新指令',
       '仍在运行就等结束通知或终态汇报，不催促', '仅相关成员均已停工且缺交付才追问']
   for (const rule of [...contract, ...wakePolicy]) expect(system).toContain(rule)
@@ -3285,4 +3292,173 @@ it('delivers English removal notices to active peers on their next real turn and
   expect(listedNames).toEqual(['lead', reset.nativeAgentName])
   expect(listedNames).not.toContain(alpha.nativeAgentName)
   expect(listedNames).not.toContain(beta.nativeAgentName)
+})
+
+it('does not re-inject live brief or policy notices on unrelated partial compactions, and restores once only when actually evicted', async () => {
+  const { run } = await newTeam('Partial compaction guard')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const member = await service.addMember({ runId: run.runId, roleId, displayName: 'Worker' })
+  const rootNotices: SessionEvent[] = []
+  const childNotices: SessionEvent[] = []
+  ctx.on('session/event', (session, event) => {
+    if (event.type !== 'user/message') return
+    if (session.id === root.id && (event.data.source.kind === 'team-brief' || event.data.source.kind === 'team-policy'))
+      rootNotices.push(event)
+    if (session.id === member.currentSessionId && event.data.source.kind === 'team-brief')
+      childNotices.push(event)
+  })
+
+  // Turn 1 establishes early history before the brief is created.
+  await prompt(root.id, 'Early baseline message')
+  const earlySeq = root.session.ownEvents().find((e) => e.type === 'user/message' && e.data.source.kind === 'user')!.seq
+  const policySeq = rootNotices.find((e) => e.type === 'user/message' && e.data.source.kind === 'team-policy')!.seq
+
+  // Save brief and deliver once to root and once to member.
+  const saved = await service.saveTeamBrief({ runId: run.runId, text: 'Pinned production brief', expectedHash: null })
+  expect(saved.ok).toBe(true)
+  await prompt(root.id, 'Receive brief on root')
+  expect(rootNotices.filter((e) => e.type === 'user/message' && e.data.source.kind === 'team-brief')).toHaveLength(1)
+  expect(rootNotices.filter((e) => e.type === 'user/message' && e.data.source.kind === 'team-policy')).toHaveLength(1)
+  const rootBriefEvent = rootNotices.find((e) => e.type === 'user/message' && e.data.source.kind === 'team-brief')!
+  expect(rootBriefEvent.type === 'user/message' && rootBriefEvent.data.source.kind === 'team-brief' && rootBriefEvent.data.source.summary).toContain('已载入团队简报')
+
+  // Simulate repeated partial-span compactions (including reverse-order shadowedRange and 1-seq checkpoint re-compactions)
+  // that shadow ONLY the early turn and NEVER touch rootBriefEvent.seq or policySeq.
+  const rootGen = () => service.index.generations.list().find((g) => g.sessionId === root.id)
+  expect(saved.ok && saved.brief).toBeTruthy()
+  const expectedBriefHash = saved.ok ? saved.brief!.hash : ''
+  await vi.waitFor(() => {
+    expect(rootGen()?.seenBriefHash).toBe(expectedBriefHash)
+    expect(rootGen()?.seenPolicyHash).toBeTruthy()
+  })
+  const initialBriefHash = rootGen()?.seenBriefHash
+  const initialPolicyHash = rootGen()?.seenPolicyHash
+  for (let i = 0; i < 3; i++) {
+    const compactionId = crypto.randomUUID() as import('@deepseek-ai/dsh-compaction/types').CompactionId
+    root.session.append('compaction/start', { compactionId, turn: null })
+    root.session.append('compaction/summary', {
+      compactionId,
+      summary: [{ type: 'text', text: `partial checkpoint ${i}` }],
+      shadowedRange: { start: earlySeq, end: earlySeq },
+      shadowedSeqs: [earlySeq],
+      shadowedTokenCount: 100,
+      provider: 'fixture',
+      model: 'fixture',
+    })
+    root.session.append('compaction/end', { compactionId, turn: null })
+  }
+  await prompt(root.id, 'After 3 unrelated partial compactions')
+  expect(rootGen()?.seenBriefHash).toBe(initialBriefHash)
+  expect(rootGen()?.seenPolicyHash).toBe(initialPolicyHash)
+  expect(rootNotices.filter((e) => e.type === 'user/message' && e.data.source.kind === 'team-brief')).toHaveLength(1)
+  expect(rootNotices.filter((e) => e.type === 'user/message' && e.data.source.kind === 'team-policy')).toHaveLength(1)
+
+  // Now actually evict ONLY rootBriefEvent.seq (policySeq stays live): brief restores ONCE, policy does NOT duplicate.
+  const evictBriefId = crypto.randomUUID() as import('@deepseek-ai/dsh-compaction/types').CompactionId
+  root.session.append('compaction/start', { compactionId: evictBriefId, turn: null })
+  root.session.append('compaction/summary', {
+    compactionId: evictBriefId,
+    summary: [{ type: 'text', text: 'evicted brief' }],
+    shadowedRange: { start: rootBriefEvent.seq, end: earlySeq },
+    shadowedSeqs: [rootBriefEvent.seq],
+    shadowedTokenCount: 200,
+    provider: 'fixture',
+    model: 'fixture',
+  })
+  root.session.append('compaction/end', { compactionId: evictBriefId, turn: null })
+  await vi.waitFor(() => expect(rootGen()?.seenBriefHash).toBeNull())
+  expect(rootGen()?.seenPolicyHash).toBe(initialPolicyHash)
+  await prompt(root.id, 'Restore evicted brief once')
+  await prompt(root.id, 'Do not duplicate restored brief')
+  expect(rootNotices.filter((e) => e.type === 'user/message' && e.data.source.kind === 'team-brief')).toHaveLength(2)
+  expect(rootNotices.filter((e) => e.type === 'user/message' && e.data.source.kind === 'team-policy')).toHaveLength(1)
+  expect(policySeq).toBeGreaterThanOrEqual(0)
+
+  // Also verify identical-text brief re-save is a no-op: preserves hash/updatedAt and never spams a running member.
+  await service.promptSeat({
+    seatId: member.seatId,
+    generation: 1,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: 'Initial member turn',
+  })
+  await ctx.subagents.waitForTreeWork(root)
+  expect(childNotices).toHaveLength(1)
+
+  const currentBrief = (await service.getTeamBrief({ runId: run.runId }))!
+  const inStep = Promise.withResolvers<void>()
+  const releaseStep = Promise.withResolvers<void>()
+  model.pause = async (req) => {
+    if (req.sessionId === member.currentSessionId) {
+      inStep.resolve()
+      await releaseStep.promise
+    }
+  }
+  const secondTurn = service.promptSeat({
+    seatId: member.seatId,
+    generation: 1,
+    requestId: crypto.randomUUID(),
+    delivery: 'queue',
+    text: 'Second member turn during no-op save',
+  })
+  await inStep.promise
+  const noopUser = await service.saveTeamBrief({ runId: run.runId, text: 'Pinned production brief', expectedHash: currentBrief.hash })
+  const noopLeader = await tool(root.id, 'update_team_brief', { text: '  Pinned production brief  ' })
+  releaseStep.resolve()
+  model.pause = undefined
+  await secondTurn
+  await ctx.subagents.waitForTreeWork(root)
+
+  expect(noopUser).toEqual({ ok: true, brief: currentBrief })
+  expect(noopLeader.isError).toBeFalsy()
+  expect((await service.getTeamBrief({ runId: run.runId }))).toEqual(currentBrief)
+  expect(childNotices).toHaveLength(1)
+})
+
+it('preserves leader-authored brief across unrelated partial compactions and restores it when its update span is compacted', async () => {
+  const { run } = await newTeam('Leader brief partial compaction')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const briefNotices: SessionEvent[] = []
+  ctx.on('session/event', (session, event) => {
+    if (session.id === root.id && event.type === 'user/message' && event.data.source.kind === 'team-brief')
+      briefNotices.push(event)
+  })
+
+  await prompt(root.id, 'First user prompt')
+  const earlySeq = root.session.ownEvents().find((e) => e.type === 'user/message' && e.data.source.kind === 'user')!.seq
+  model.nextTool = { name: 'update_team_brief', args: { text: 'Leader-owned revision' } }
+  await prompt(root.id, 'Update shared brief via tool call')
+  const updateSeq = root.session.ownEvents().findLast((e) => e.type === 'tool/call' && e.data.name === 'update_team_brief')!.seq
+
+  // Partial compaction on earlySeq must NOT clear leader's seenBriefHash or inject a brief notice.
+  const c1 = crypto.randomUUID() as import('@deepseek-ai/dsh-compaction/types').CompactionId
+  root.session.append('compaction/summary', {
+    compactionId: c1,
+    summary: [{ type: 'text', text: 'early span only' }],
+    shadowedRange: { start: earlySeq, end: earlySeq },
+    shadowedSeqs: [earlySeq],
+    shadowedTokenCount: 50,
+    provider: 'fixture',
+    model: 'fixture',
+  })
+  await prompt(root.id, 'Continue after unrelated compaction')
+  expect(briefNotices).toHaveLength(0)
+
+  // Compaction covering updateSeq MUST clear seenBriefHash and restore the brief once on next turn.
+  const c2 = crypto.randomUUID() as import('@deepseek-ai/dsh-compaction/types').CompactionId
+  root.session.append('compaction/summary', {
+    compactionId: c2,
+    summary: [{ type: 'text', text: 'evicted update span' }],
+    shadowedRange: { start: earlySeq, end: updateSeq },
+    shadowedSeqs: [earlySeq, updateSeq],
+    shadowedTokenCount: 150,
+    provider: 'fixture',
+    model: 'fixture',
+  })
+  const rootGen = () => service.index.generations.list().find((g) => g.sessionId === root.id)
+  await vi.waitFor(() => expect(rootGen()?.seenBriefHash).toBeNull())
+  await prompt(root.id, 'Continue after evicting update span')
+  await prompt(root.id, 'Next turn stays clean')
+  expect(briefNotices).toHaveLength(1)
+  expect(JSON.stringify(briefNotices[0])).toContain('Leader-owned revision')
 })

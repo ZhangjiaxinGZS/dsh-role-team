@@ -9,7 +9,6 @@ import type { Ui } from '../ui.js'
 
 export { teamMessage } from './team-report-folding.js'
 
-type Input = Pick<ContextMessageNode, 'source' | 'content'>
 type NodeKind = 'turn-trigger' | 'context' | 'turn-process'
 type Props<K extends NodeKind> = PropsRuntime<'conversation.chat.node', K> & PropsLocale<'chat'>
 type Sender = { name: string | null; fromParent?: boolean } | null
@@ -80,35 +79,9 @@ export function TeamMessageCard({ message, name, time, t, fromParent = false }: 
   </section>
 }
 
-function syncSnapshot({ source, content }: Input, t: Text) {
-  if (!source || typeof source !== 'object' || !('kind' in source) ||
-      (source.kind !== 'team-policy' && source.kind !== 'team-brief')) return null
-  const text = content.flatMap(block => block.type === 'text' ? [block.text] : []).join('')
-  if (source.kind === 'team-policy') {
-    const mode = Reflect.get(source, 'mode')
-    const name = mode === 'custom' ? 'policyCustom' : mode === 'balanced' ? 'policyBalanced' : 'policyDelegate'
-    return { policy: true, title: t('policySynced') + ' · ' + t(name),
-      body: text.replace(/^<team-leader-policy\b[^>]*>\r?\n?/, '').replace(/\r?\n?<\/team-leader-policy>\s*$/, '') }
-  }
-  const body = text
-    .replace(/^<team-brief-update\b[^>]*>\r?\n?/, '').replace(/\r?\n?<\/team-brief-update>\s*$/, '')
-    .replace(/^(?:说明：用户最新直接指令的优先级始终高于本简报。|Note: The user’s latest direct instruction always overrides this brief\.)\r?\n/, '')
-  return { body, policy: false, title: t('briefSynced') + ' · ' + t(Reflect.get(source, 'updatedBy') === 'leader' ? 'briefUpdatedByLeader' : 'briefUpdatedByUser') }
-}
-
-function SyncNotice({ notice, time, t }: { notice: NonNullable<ReturnType<typeof syncSnapshot>>; time: number; t: Text }) {
-  const [open, setOpen] = useState(false)
-  const id = useId(), date = new Date(time)
-  return <section className="rt-team-trigger" data-brief-notice={!notice.policy || undefined} data-policy-notice={notice.policy || undefined}>
-    <button type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
-      <span>{notice.title}</span>
-      <time dateTime={date.toISOString()}>{date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
-      <IconChevronDownOutlineRegular size={12}/>
-    </button>
-    {open && <div id={id} className="rt-team-trigger-body"><MarkdownText text={notice.body} omitHtml labels={{
-      code: { copyLabel: t('copyCode'), copiedLabel: t('copiedCode') }, footnotes: t('footnotes'),
-    }}/></div>}
-  </section>
+function isSilentHostNotice(source: unknown): boolean {
+  if (!source || typeof source !== 'object' || !('kind' in source)) return false
+  return source.kind === 'team-brief' || source.kind === 'team-policy' || source.kind === 'team-roster'
 }
 
 // Native turn sources return stable immutable arrays. All seats reading the same
@@ -174,8 +147,7 @@ export function registerTeamTrigger(ctx: Context, call: Ui['call'], t: Text) {
     const { node, useChat, sessionId } = props
     const { contexts, reports } = useTurnReports(useChat, node.data.turn)
     return <>{contexts.filter(row => inProcess(row.seq, props)).map(row => {
-      const notice = syncSnapshot(row, t)
-      if (notice) return <SyncNotice key={row.seq} notice={notice} time={row.time} t={t}/>
+      if (isSilentHostNotice(row.source)) return null
       const report = reports.get(row.seq)
       return report && !report.consumed && <Report key={row.seq} message={report.message} sessionId={sessionId} time={row.time} fallback={null} />
     })}</>
@@ -209,9 +181,7 @@ export function registerTeamTrigger(ctx: Context, call: Ui['call'], t: Text) {
   for (const key of ['turn-trigger', 'context'] as const) {
     register(key, (props, native) => {
       const { data } = props.node
-      const notice = syncSnapshot(data, t)
-      if (notice) return props.node.kind === 'context' && inProcess(data.seq, props)
-        ? null : <SyncNotice notice={notice} time={data.time} t={t}/>
+      if (isSilentHostNotice(data.source)) return null
       const location = props.node.location
       const turn = location?.kind === 'turn' || location?.kind === 'step' ? location.turn?.turn : undefined
       return turn === undefined ? reportRow(props, native, teamMessage(data)) : <TurnRow props={props} native={native} turn={turn} />

@@ -1871,7 +1871,7 @@ it('completes the opening report in place when an omitted receipt arrives, with 
   for (const [open, controller] of [[false,true], [true,true], [true,false]]) {
     view.show('rt-child-reader', open, controller)
     await waitFor(() => expect(screen.getAllByRole('button')).toEqual([header]))
-    expect(header.textContent).toContain('来自 程序员1 · 已完成任务')
+    expect(header.textContent).toContain('来自 程序员1 · 本轮已结束')
     expect(screen.getByTestId('native-markdown').textContent).toBe(wake.content[0].text)
     expect(screen.queryByText(zh.ui.reportAlreadySent)).toBeNull()
     expect(screen.queryByTestId('native-context')).toBeNull()
@@ -2320,7 +2320,7 @@ it('renders settlement outcomes, removes only the notice wrapper and toggles ove
     const preview = document.querySelector('.rt-report-window')!
     expect(getComputedStyle(preview).overflow).toBe('hidden')
     expect(getComputedStyle(preview).maxHeight).toBe('260px')
-    expect(screen.getByRole('button', { name: /From 研究员 · Task completed/ }).getAttribute('aria-expanded')).toBe('true')
+    expect(screen.getByRole('button', { name: /From 研究员 · Turn ended/ }).getAttribute('aria-expanded')).toBe('true')
     fireEvent.click(screen.getByRole('button', { name: en.ui.reportExpand }))
     expect(getComputedStyle(preview).maxHeight).toBe('none')
     fireEvent.click(screen.getByRole('button', { name: en.ui.reportCollapse }))
@@ -2516,11 +2516,13 @@ it('keeps reports from peers and descendants compact, expands them fully in one 
 })
 
 it.each([
-  { kind:'team-brief', source:{kind:'team-brief', updatedBy:'leader'}, title:/Team brief synced · Updated by lead/,
-    envelope:'team-brief-update', text:'<team-brief-update updated_by="leader">\nNote: The user’s latest direct instruction always overrides this brief.\n**Pinned**\n</team-brief-update>' },
-  { kind:'team-policy', source:{kind:'team-policy', mode:'custom'}, title:/Leader collaboration policy synced · Custom rules/,
-    envelope:'team-leader-policy', text:'<team-leader-policy mode="custom">\n**Pinned**\n</team-leader-policy>' },
-])('uses a single silent $kind snapshot for wake, context and folded process nodes', async (fixture) => {
+  { kind:'team-brief', source:{kind:'team-brief', updatedBy:'leader'},
+    text:'<team-brief-update updated_by="leader">\nNote: The user’s latest direct instruction always overrides this brief.\n**Pinned**\n</team-brief-update>' },
+  { kind:'team-policy', source:{kind:'team-policy', mode:'custom'},
+    text:'<team-leader-policy mode="custom">\n**Pinned**\n</team-leader-policy>' },
+  { kind:'team-roster', source:{kind:'team-roster', removedSeatIds:['seat-1']},
+    text:'<team-roster-update>\n- Scout (scout)\n</team-roster-update>' },
+])('suppresses silent host $kind context notices in the chat view across wake, context and folded process nodes', async (fixture) => {
   const { registerTeamTrigger } = await import('../src/client/workbench/TeamTrigger.js')
   type Route = React.ComponentType<Record<string, unknown>>
   const routes = new Map<string, Route>()
@@ -2532,23 +2534,22 @@ it.each([
   const location = { kind:'turn',turn:{turn:1,start:1,end:9,status:'closed'} }
   const shared = { sessionId:'rt-child-test',turnProcess:{spec:{processStartSeq:2,answerAnchorSeq:8}} }
   const rows = [data], source = { subscribe:()=>()=>{},getSnapshot:()=>rows }
+
   const view = render(<Wake {...shared} node={{data}}/>)
-  const check = () => {
-    const header = screen.getByRole('button',{ name:fixture.title })
-    expect(header.getAttribute('aria-expanded')).toBe('false')
-    expect(screen.queryByTestId('native-markdown')).toBeNull()
-    fireEvent.click(header)
-    expect(screen.getByTestId('native-markdown').textContent).toBe('**Pinned**')
-    expect(view.container.textContent).not.toContain(fixture.envelope)
-    fireEvent.click(header)
-  }
-  check()
+  expect(view.container.textContent).toBe('')
+  expect(view.container.querySelectorAll('[data-brief-notice], [data-policy-notice]')).toHaveLength(0)
+
   view.rerender(<Row {...shared} node={{kind:'context', location:{kind:'outside'},data}}/>)
-  check()
+  expect(view.container.textContent).toBe('')
+
   view.rerender(<><Process {...shared} useChat={()=>source} node={{kind:'turn-process',location,data:{turn:1}}}/>
     <Row {...shared} node={{kind:'context',location,data}}/></>)
-  check()
-  expect(view.container.querySelectorAll('[data-brief-notice], [data-policy-notice]')).toHaveLength(1)
+  expect(view.container.textContent).toBe('native turn-process')
+  expect(view.container.querySelectorAll('[data-brief-notice], [data-policy-notice]')).toHaveLength(0)
+
+  // Non-team sessions remain untouched and fall through to native renderers.
+  view.rerender(<Row sessionId="ordinary-session" node={{kind:'context', location:{kind:'outside'}, data}}/>)
+  expect(view.container.textContent).toBe('native context')
 })
 
 it('guards drawer drafts and CAS conflicts, remembers tabs, restores focus and skips unavailable schedules', async () => {
