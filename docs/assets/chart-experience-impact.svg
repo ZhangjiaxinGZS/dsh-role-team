@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 330" width="920" height="330" role="img" aria-label="Experience impact and selective loading benchmark chart">
+  <rect x="1" y="1" width="918" height="328" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <text x="32" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="16" font-weight="700" fill="#0f172a">把经验教给角色后，做同类任务差别有多大？</text>
+  <text x="32" y="58" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" fill="#64748b">Cross-Domain Blind Benchmark (v0.4.3 · 8 blind tasks × 4 arms = 32 live trials · Codex high)</text>
+
+  <!-- Left panel: Pass rate -->
+  <rect x="32" y="78" width="520" height="218" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="52" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="700" fill="#1e293b">严格通过率 · Strict Task Pass Rate (8 Blind Tasks)</text>
+
+  <!-- Bar 1: Blank Single -->
+  <text x="52" y="140" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" fill="#475569">未教经验 · 单 Agent</text>
+  <rect x="210" y="125" width="260" height="22" rx="6" fill="#e2e8f0"/>
+  <rect x="210" y="125" width="6" height="22" rx="3" fill="#94a3b8"/>
+  <text x="480" y="141" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#64748b">0 / 8 (0%)</text>
+
+  <!-- Bar 2: Blank Team -->
+  <text x="52" y="180" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" fill="#475569">未教经验 · 多角色团队</text>
+  <rect x="210" y="165" width="260" height="22" rx="6" fill="#e2e8f0"/>
+  <rect x="210" y="165" width="6" height="22" rx="3" fill="#94a3b8"/>
+  <text x="480" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#64748b">0 / 8 (0%)</text>
+
+  <!-- Bar 3: Trained Single -->
+  <text x="52" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" font-weight="600" fill="#0f172a">教过经验 · 单 Agent</text>
+  <rect x="210" y="205" width="260" height="22" rx="6" fill="#dcfce7"/>
+  <rect x="210" y="205" width="260" height="22" rx="6" fill="#10b981"/>
+  <text x="480" y="221" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#059669">8 / 8 (100%)</text>
+
+  <!-- Bar 4: Trained Team -->
+  <text x="52" y="260" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" font-weight="600" fill="#0f172a">教过经验 · 多角色团队</text>
+  <rect x="210" y="245" width="260" height="22" rx="6" fill="#e0e7ff"/>
+  <rect x="210" y="245" width="260" height="22" rx="6" fill="#4f46e5"/>
+  <text x="480" y="261" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#4338ca">8 / 8 (100%)</text>
+
+  <text x="52" y="286" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="11" fill="#64748b">错域误用 0/48 · 配对提升 +100 pp (Holm p = 0.031)</text>
+
+  <!-- Right panel: Selective Loading -->
+  <rect x="572" y="78" width="316" height="218" rx="12" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1.2"/>
+  <text x="592" y="104" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="700" fill="#1e1b4b">按需读卡，绝不硬塞整个经验库</text>
+  <text x="592" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#4338ca">Selective Experience Recall (Team Arm)</text>
+
+  <!-- Big KPI -->
+  <text x="592" y="176" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="44" font-weight="800" fill="#4f46e5">12.7%</text>
+  <text x="734" y="160" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" font-weight="600" fill="#1e293b">平均实读经验卡</text>
+  <text x="734" y="178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#475569">55 / 432 cards</text>
+
+  <!-- Progress bar -->
+  <rect x="592" y="196" width="276" height="16" rx="8" fill="#c7d2fe"/>
+  <rect x="592" y="196" width="36" height="16" rx="8" fill="#4f46e5"/>
+  <text x="592" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" fill="#1e293b">• 24/24 席位全部先看任务输入再查卡</text>
+  <text x="592" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" fill="#1e293b">• 跳过 87.3% 无关经验，避免上下文污染</text>
+  <text x="592" y="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="11" fill="#4338ca">注：本 8 题中单角色与团队同达 100%，小任务单角色更省</text>
+</svg>

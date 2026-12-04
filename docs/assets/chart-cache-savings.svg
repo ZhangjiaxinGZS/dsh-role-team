@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 310" width="920" height="310" role="img" aria-label="Prompt cache preservation when requirements change mid-project">
+  <rect x="1" y="1" width="918" height="308" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <text x="32" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="16" font-weight="700" fill="#0f172a">项目做到一半改需求，怎么同步给全队最省钱？</text>
+  <text x="32" y="58" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" fill="#64748b">Mid-Project Requirement Revisions (v0.4.3 · 3-wave live trial · 8 brief revisions · Both 6/6 strict pass)</text>
+
+  <!-- Card Left: Prompt Cache Hit Rate -->
+  <rect x="32" y="78" width="416" height="200" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="52" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="700" fill="#1e293b">KV 缓存命中率 · Prompt Cache Hit Rate</text>
+
+  <text x="52" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" fill="#64748b">传统：直接改系统提示词（破坏前缀缓存）</text>
+  <rect x="52" y="154" width="320" height="22" rx="6" fill="#e2e8f0"/>
+  <rect x="52" y="154" width="272" height="22" rx="6" fill="#94a3b8"/>
+  <text x="382" y="170" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#475569">85.2%</text>
+
+  <text x="52" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" font-weight="600" fill="#0f172a">本插件：增量追加同步（系统前缀保持不变）</text>
+  <rect x="52" y="216" width="320" height="22" rx="6" fill="#dcfce7"/>
+  <rect x="52" y="216" width="299" height="22" rx="6" fill="#059669"/>
+  <text x="382" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#059669">93.3%</text>
+
+  <rect x="52" y="248" width="136" height="22" rx="11" fill="#dcfce7"/>
+  <text x="120" y="263" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="11" font-weight="700" fill="#047857">缓存命中 +8.04 pp</text>
+
+  <!-- Card Right: Cost & Uncached Input -->
+  <rect x="468" y="78" width="420" height="200" rx="12" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1.2"/>
+  <text x="488" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="700" fill="#14532d">真实输入成本与未命中 Token 对比</text>
+
+  <!-- Uncached tokens -->
+  <text x="488" y="140" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" fill="#475569">未命中缓存输入（Uncached Input）</text>
+  <text x="488" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" fill="#64748b">改前缀: 199.3K tok</text>
+  <text x="640" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#059669">→ 增量同步: 82.7K tok</text>
+  <rect x="804" y="148" width="66" height="22" rx="11" fill="#059669"/>
+  <text x="837" y="163" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#ffffff">-58.5%</text>
+
+  <!-- Discounted cost -->
+  <text x="488" y="204" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12" fill="#475569">按 0.1× 缓存读折价估算单场成本</text>
+  <text x="488" y="228" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" fill="#64748b">改前缀: $1.69</text>
+  <text x="640" y="228" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#059669">→ 增量同步: $1.10</text>
+  <rect x="804" y="212" width="66" height="22" rx="11" fill="#059669"/>
+  <text x="837" y="227" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#ffffff">-34.6%</text>
+
+  <text x="488" y="264" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="11" fill="#166534">同题三波新文件 6/6 全过 · 请求数 76 → 69 · 单次配对实测</text>
+</svg>
