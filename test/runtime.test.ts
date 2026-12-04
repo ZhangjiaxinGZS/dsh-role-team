@@ -2399,9 +2399,17 @@ it.each(['en', 'zh'] as const)('keeps sample review in the %s delegation policy 
   const rules = locale === 'en'
     ? ['distinct scope, deliverable format and location', 'verifiable acceptance criteria', 'review a sample or first milestone',
       'against the goal and brief', 'irreversible external actions, material disagreements on criteria or an explicitly requested preview',
-      'cross-member dependencies', 'spot-check the original artifact or data', 'Answer directly']
+      'cross-member dependencies', 'spot-check the original artifact or data', 'Answer directly or execute yourself only',
+      'Your top priority is to delegate specialist or execution work to matching roster members rather than doing hands-on execution yourself',
+      'teammates share the same workspace and host-configured tools and MCP servers',
+      'Treat second-person task lists or external guides sent to the leader',
+      'work with no matching roster role, or when the user explicitly asks the leader to do it personally']
     : ['各自负责的范围、交付形式与位置', '可核对的验收标准', '先交小样或首阶段产物', '对照目标和简报验收',
-      '不可逆外部动作、重大口径分歧或用户明确要求先审样', '跨成员依赖', '亲查相关原件或原始数据', '直接答复']
+      '不可逆外部动作、重大口径分歧或用户明确要求先审样', '跨成员依赖', '亲查相关原件或原始数据', '直接答复或亲自动手',
+      '第一优先级是将花名册中已有对应职责的专项或执行工作委派给对应成员，默认不替代专责成员亲自下场执行',
+      '成员与你共享同一工作目录及宿主已配置的工具与 MCP 服务',
+      '用户发给队长的步骤清单或外部指南中的第二人称',
+      '仅当花名册中无对应专责角色、属于事实快问或单步确认，或用户明确要求队长亲自执行时']
   const verification = locale === 'en'
     ? ['check steps and raw passing results', 'verify scope without rerunning if nothing changed since',
       'edits do not overlap across members', 'later or overlapping edits', 'conflicting criteria, high-risk changes or a doubtful key conclusion', 'check the handoff and reuse passing evidence for the same version and scope', 'test only changed or uncovered parts']
@@ -2412,6 +2420,7 @@ it.each(['en', 'zh'] as const)('keeps sample review in the %s delegation policy 
   expect(balanced).toContain(locale === 'en' ? 'ownership, deliverables and acceptance criteria' : '归属边界、交付物与验收标准')
   expect(balanced).toContain(locale === 'en' ? 'Answer simple questions directly' : '简单问题直接答复')
   expect(balanced).not.toContain(rules[2])
+  expect(balanced).not.toContain(rules[8])
   const priority = locale === 'en' ? 'The user’s latest direct instruction always takes precedence.' : '用户最新直接指令始终优先。'
   expect(notice({ mode: 'custom', customText: 'Custom rule' })).toEqual([
     { type: 'text', text: '<team-leader-policy mode="custom">\nCustom rule\n' + priority + '\n</team-leader-policy>' },
@@ -3461,4 +3470,44 @@ it('preserves leader-authored brief across unrelated partial compactions and res
   await prompt(root.id, 'Next turn stays clean')
   expect(briefNotices).toHaveLength(1)
   expect(JSON.stringify(briefNotices[0])).toContain('Leader-owned revision')
+})
+
+it('anchors shared tool/MCP capability in static system prompt without busting prefix on policy switch and syncs upgraded policy hash once', async () => {
+  const { run } = await newTeam('Universal delegation')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  await service.addMember({ runId: run.runId, roleId, displayName: 'Specialist' })
+
+  const policyNotices: SessionEvent[] = []
+  ctx.on('session/event', (session, event) => {
+    if (session.id === root.id && event.type === 'user/message' && event.data.source.kind === 'team-policy')
+      policyNotices.push(event)
+  })
+
+  await prompt(root.id, 'First delegated turn')
+  const roleSection = async () =>
+    (await root.ctx.systemPrompt.assemble({ scope: root })).sections.find((s) => s.name === 'role-team-role')!.text
+  const beforeSwitch = await roleSection()
+  expect(beforeSwitch).toContain('团队成员共享同一工作目录及宿主已配置的工具与 MCP 服务')
+  expect(beforeSwitch).toContain('<team-leader-policy>')
+  expect(policyNotices).toHaveLength(1)
+  expect(JSON.stringify(policyNotices[0])).toContain('第一优先级是将花名册中已有对应职责的专项或执行工作委派给对应成员')
+
+  // Switching leaderPolicy must NOT mutate the static system prompt prefix (cache stability).
+  await service.updateLeaderPolicy({ runId: run.runId, policy: { mode: 'balanced' } })
+  await prompt(root.id, 'Balanced turn')
+  const afterSwitch = await roleSection()
+  expect(afterSwitch).toBe(beforeSwitch)
+  expect(policyNotices).toHaveLength(2)
+
+  // Simulating an older persisted seenPolicyHash (e.g. upgrade from v0.4.3) syncs the new hash exactly once.
+  await service.updateLeaderPolicy({ runId: run.runId, policy: { mode: 'delegate' } })
+  const rootGen = service.index.generations.list().find((g) => g.sessionId === root.id)!
+  await service.index.generations.update(JSON.stringify([rootGen.seatId, rootGen.generation]), (g) => ({
+    ...g,
+    seenPolicyHash: '0'.repeat(64),
+  }))
+  await prompt(root.id, 'Post-upgrade turn 1')
+  await prompt(root.id, 'Post-upgrade turn 2')
+  expect(policyNotices).toHaveLength(3)
+  expect(JSON.stringify(policyNotices[2])).toContain('默认不替代专责成员亲自下场执行')
 })
