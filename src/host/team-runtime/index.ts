@@ -13,6 +13,7 @@ import { TrainingRuntime } from '../training/index.js'
 import { replaceSeat } from '../seat-reset/index.js'
 import { NativeTeam } from './native.js'
 
+import { trackBriefProgress } from './brief-progress.js'
 import { policyNotice } from './policy.js'
 import { TeamBriefs, briefContents, briefNotice } from './briefs.js'
 import { removedNotice, seatAddress } from './roster.js'
@@ -791,7 +792,8 @@ export class TeamRuntime {
     await this.snapshot(seat.roleId, seat.adoptedRoleRev)
     await this.snapshot(seat.roleId, seat.adoptedMemoryRev)
     if (seat.reset) await this.snapshot(seat.roleId, seat.reset.revision)
-    await this.mountScoped(agent, (scope) => {
+    await this.mountScoped(agent, async (scope) => {
+      const briefReminder = !seat.parentSeatId ? await trackBriefProgress(scope, agent, this.native.ctx.sessionQuery) : undefined
       scope.on(
         'agent/pre-step',
         async (payload, next) => {
@@ -969,6 +971,10 @@ export class TeamRuntime {
           const brief = await this.briefs.read(seat.runId)
           const gen = index.generations.get(generationKey(seat.seatId, generation))
           const notices = []
+          if (briefReminder && payload.step === 1 && decision.messages.some(m => m.source.kind === 'user')) {
+            const reminder = briefReminder(brief, gen?.briefProgressReset, run.locale === 'en')
+            if (reminder) notices.push(reminder)
+          }
           if ((brief?.hash ?? null) !== (gen?.seenBriefHash ?? null))
             notices.push(briefNotice(brief, run.locale === 'en'))
           const team = this.getTeam(seat.runId)

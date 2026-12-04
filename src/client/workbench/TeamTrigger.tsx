@@ -81,7 +81,7 @@ export function TeamMessageCard({ message, name, time, t, fromParent = false }: 
 
 function isSilentHostNotice(source: unknown): boolean {
   if (!source || typeof source !== 'object' || !('kind' in source)) return false
-  return source.kind === 'team-brief' || source.kind === 'team-policy' || source.kind === 'team-roster'
+  return source.kind === 'team-brief-reminder' || source.kind === 'team-brief' || source.kind === 'team-policy' || source.kind === 'team-roster'
 }
 
 // Native turn sources return stable immutable arrays. All seats reading the same

@@ -2516,6 +2516,7 @@ it('keeps reports from peers and descendants compact, expands them fully in one 
 })
 
 it.each([
+  { kind:'team-brief-reminder', source:{kind:'team-brief-reminder', form:'notice'}, text:'Shared brief check' },
   { kind:'team-brief', source:{kind:'team-brief', updatedBy:'leader'},
     text:'<team-brief-update updated_by="leader">\nNote: The user’s latest direct instruction always overrides this brief.\n**Pinned**\n</team-brief-update>' },
   { kind:'team-policy', source:{kind:'team-policy', mode:'custom'},

@@ -2404,12 +2404,15 @@ it.each(['en', 'zh'] as const)('keeps sample review in the %s delegation policy 
       'Your top priority is to delegate specialist or execution work to matching roster members rather than doing hands-on execution yourself',
       'teammates share the same workspace and host-configured tools and MCP servers',
       'Treat second-person task lists or external guides sent to the leader',
+      'sets or changes team-wide limits or acceptance criteria', 'the main goal or stage shifts', 'a key sample is approved',
+      'replace outdated stages concisely', 'Refresh a stale brief before the next parallel batch',
       'work with no matching roster role, or when the user explicitly asks the leader to do it personally']
     : ['各自负责的范围、交付形式与位置', '可核对的验收标准', '先交小样或首阶段产物', '对照目标和简报验收',
       '不可逆外部动作、重大口径分歧或用户明确要求先审样', '跨成员依赖', '亲查相关原件或原始数据', '直接答复或亲自动手',
       '第一优先级是将花名册中已有对应职责的专项或执行工作委派给对应成员，默认不替代专责成员亲自下场执行',
       '成员与你共享同一工作目录及宿主已配置的工具与 MCP 服务',
       '用户发给队长的步骤清单或外部指南中的第二人称',
+      '用户确立或变更全队红线或验收口径', '主线或阶段切换', '关键样板定稿', '淘汰旧阶段', '派发新一波并行任务前',
       '仅当花名册中无对应专责角色、属于事实快问或单步确认，或用户明确要求队长亲自执行时']
   const verification = locale === 'en'
     ? ['check steps and raw passing results', 'verify scope without rerunning if nothing changed since',
@@ -3567,4 +3570,127 @@ it('cleanly detaches old hooks and reattaches live team and training agents acro
   // Live specialist seat remains addressable and active.
   const reloadedTeam = await service.getTeam({ runId: run.runId })
   expect(reloadedTeam.seats.some((s) => s.seatId === specialist.seatId && s.status === 'active')).toBe(true)
+})
+
+function briefReminders(id: string) {
+  return ctx.agents.get(id as SessionId)!.session.ownEvents().flatMap(e =>
+    e.type === 'user/message' && e.data.source.kind === 'team-brief-reminder' ? [e.data] : [])
+}
+
+it('appends a single brief reminder on the sixth human turn and carries its window across hot reload', async () => {
+  const { run } = await newTeam('Brief reminder')
+  const id = run.rootSessionId
+  const humanTurn = () => prompt(id, 'Continue')
+  await humanTurn()
+  const system = () => JSON.stringify(request(id).messages.filter(m => m.role === 'system'))
+  const prefix = system()
+  for (let i = 0; i < 4; i++) await humanTurn()
+  expect(briefReminders(id)).toHaveLength(0)
+
+  async function reload() {
+    await pluginFiber.dispose()
+    pluginFiber = ctx.plugin((await import('dsh-role-team')).default, { roleStoreDir: join(folder, 'roles') })
+    await pluginFiber
+    service = ctx.roleTeam
+  }
+  await reload()
+  await humanTurn()
+  expect(briefReminders(id)).toHaveLength(1)
+  expect(briefReminders(id)[0]).toMatchObject({ source: { form: 'notice' }, content: [{ text: expect.stringContaining('尚无共享简报') }] })
+  expect(system()).toBe(prefix)
+
+  await reload()
+  for (let i = 0; i < 5; i++) await humanTurn()
+  expect(briefReminders(id)).toHaveLength(1)
+  await humanTurn()
+  expect(briefReminders(id)).toHaveLength(2)
+  expect(system()).toBe(prefix)
+})
+
+it.each(['user', 'leader'] as const)('resets brief progress on a successful %s save and quotes only the bounded heading', async author => {
+  const { run } = await service.createTeam({ title: 'Check updated brief', roleId, workspaceCwd: cwd, locale: 'en' })
+  const id = run.rootSessionId
+  const title = '# ' + '🧭'.repeat(42)
+  for (let i = 0; i < 5; i++) await prompt(id, 'Progress')
+  const text = title + '\nPrivate detail from the full brief'
+  if (author === 'user') expect((await service.saveTeamBrief({ runId: run.runId, text, expectedHash: null })).ok).toBe(true)
+  else expect((await tool(id, 'update_team_brief', { text })).isError).toBeFalsy()
+  for (let i = 0; i < 5; i++) await prompt(id, 'Progress since new brief')
+  expect(briefReminders(id)).toHaveLength(0)
+  // A rejected overwrite must not postpone the reminder.
+  expect((await tool(id, 'update_team_brief', { text: 'x'.repeat(1501) })).isError).toBe(true)
+  await prompt(id, 'Review stage')
+  expect(briefReminders(id)).toHaveLength(1)
+  const reminder = JSON.stringify(briefReminders(id)[0].content)
+  expect(reminder).toContain('# ' + '🧭'.repeat(38) + '…')
+  expect(reminder).toMatch(/updated \d+ min ago/)
+  expect(reminder).toContain('at least 6 user turns')
+  expect(reminder).not.toContain('Private detail')
+})
+
+it('counts direct and PTC dispatches once and waits for a human first step on the leader', async () => {
+  const { run } = await newTeam('Dispatch counts')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const member = await service.addMember({ runId: run.runId, roleId })
+  await ctx.subagents.waitForTreeWork(root)
+  const parent = 'run-code' as ToolCallId
+  const nested = (i: number) => ({ name: 'send_message', arguments: {}, parentCallId: parent, rootCallId: parent,
+    subCallId: ('dispatch-' + i) as ToolCallId })
+  for (let i = 0; i < 4; i++) {
+    root.session.append('tool/ptc-dispatch-start', nested(i))
+    root.session.append('tool/ptc-dispatch', { ...nested(i), content: [], isError: false })
+  }
+  for (let i = 0; i < 4; i++) root.session.append('tool/call', {
+    name: 'send_message', arguments: '{}', callId: ('direct-' + i) as ToolCallId, turn: 1, step: 1,
+  })
+  root.session.append('tool/ptc-dispatch-start', nested(4))
+  await prompt(root.id, 'Nine distinct calls so far')
+  expect(briefReminders(root.id)).toHaveLength(0)
+  root.session.append('tool/ptc-dispatch', { ...nested(5), content: [], isError: false })
+  model.pause = async req => {
+    if (req.sessionId !== root.id) return
+    model.pause = undefined
+    root.inject(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Mid-turn clarification' }] }))
+  }
+  root.followup(createUserMessage({ source: { kind: 'subagent-settled', form: 'notice', summary: 'Done',
+    senderSessionId: member.currentSessionId as SessionId }, content: [{ type: 'text', text: 'Done' }] }))
+  await root.whenIdle()
+  expect(JSON.stringify(request(root.id).messages)).toContain('Mid-turn clarification')
+  expect(briefReminders(root.id)).toHaveLength(0)
+  await prompt(root.id, 'Next human turn')
+  expect(briefReminders(root.id)).toHaveLength(1)
+  root.session.append('tool/ptc-dispatch', { ...nested(4), content: [], isError: false })
+  for (let i = 0; i < 6; i++) {
+    await service.promptSeat({ seatId: member.seatId, generation: 1, delivery: 'queue',
+      requestId: crypto.randomUUID(), text: 'Member progress' })
+    await ctx.subagents.waitForTreeWork(root)
+  }
+  using memberCut = await ctx.sessionQuery.observeSession(member.currentSessionId as SessionId)
+  expect(memberCut.events.some(e => e.type === 'user/message' && e.data.source.kind === 'team-brief-reminder')).toBe(false)
+  await prompt(root.id, 'No new delegated work')
+  expect(briefReminders(root.id)).toHaveLength(1)
+})
+
+it('waits for the next human turn after the tenth send_message through the native PTC executor', async () => {
+  await ctx.plugin(SubagentControl)
+  await installReviewTestPtc()
+  const { run } = await newTeam('PTC dispatch boundary')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  await ctx.agentPresets.select(root, 'ptc')
+  await service.addMember({ runId: run.runId, roleId, displayName: 'writer' })
+  await ctx.subagents.waitForTreeWork(root)
+
+  const send = 'await tools.send_message({agent:"writer", message:"Review the sample"})'
+  for (const count of [9, 1]) {
+    model.program = `for (let i = 0; i < ${count}; i++) { ${send} }`
+    await prompt(root.id, 'Delegate checks')
+    await ctx.subagents.waitForTreeWork(root)
+    await root.whenIdle()
+    expect(briefReminders(root.id)).toHaveLength(0)
+  }
+  const dispatches = root.session.ownEvents().filter(e => e.type === 'tool/ptc-dispatch' && e.data.name === 'send_message')
+  expect(dispatches, JSON.stringify(dispatches)).toHaveLength(10)
+  expect(dispatches.every(e => e.type === 'tool/ptc-dispatch' && !e.data.isError)).toBe(true)
+  await prompt(root.id, 'Continue after delegation')
+  expect(briefReminders(root.id)).toHaveLength(1)
 })

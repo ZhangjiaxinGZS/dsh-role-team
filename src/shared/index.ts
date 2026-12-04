@@ -168,6 +168,7 @@ export const indexRecords = {
     nativeAgentName: key,
     roleSnapshotHash: hash,
     seenBriefHash: hash.nullable().optional(),
+    briefProgressReset: z.strictObject({ at: timestamp, fromSeq: z.int().nonnegative().optional() }).optional(),
     seenPolicyHash: hash.nullable().optional(),
     seenRemovedIds: z.array(key).optional(),
     memoryIds: z.array(fileId),

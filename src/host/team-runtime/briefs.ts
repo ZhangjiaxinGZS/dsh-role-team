@@ -85,11 +85,14 @@ export class TeamBriefs {
       if (!dir) throw new Error('Team brief directory is unavailable')
       return this.locked(dir, async (): Promise<BriefSaveResult> => {
         const result = await this.publish(dir, runId, text, expectedHash, updatedBy)
-        if (result.ok && result.brief && updatedBy === 'leader') {
+        if (result.ok) {
           const seat = this.team.seat(run.leaderSeatId)
-          const seenBriefHash = result.brief.hash
+          const sid = run.rootSessionId as SessionId
+          // A cold leader has no in-flight events. Saving its brief need not open its transcript.
+          const briefProgressReset = { at: new Date().toISOString(), fromSeq: this.team.native.ctx.get('agents')?.get(sid)?.session.seq }
+          const seen = updatedBy === 'leader' && result.brief ? { seenBriefHash: result.brief.hash } : {}
           await this.team.ordered('seen/' + run.rootSessionId, () => this.team.index.generations.update(
-            generationKey(seat.seatId, seat.currentGeneration), g => ({ ...g, seenBriefHash }),
+            generationKey(seat.seatId, seat.currentGeneration), g => ({ ...g, ...seen, briefProgressReset }),
           ))
         }
         return result
