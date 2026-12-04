@@ -97,7 +97,8 @@ export default class RoleTeamService extends TypertRemoteService implements Role
             .list()
             .flatMap((seat) => [seat.currentSessionId, ...(seat.reset ? [seat.reset.sessionId] : [])]),
         ])
-        for (const id of sessionIds) await native.prepareLegacySession(id)
+        for (const id of sessionIds)
+          await native.recoverOnStartup('preset migration for ' + id, () => native.prepareLegacySession(id))
         const runtime = new TeamRuntime(this.index, this.roles, native)
         this.mounted = runtime
         lastRuntime = runtime

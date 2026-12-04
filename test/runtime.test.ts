@@ -162,10 +162,7 @@ async function boot() {
   await ctx.plugin(SessionReferences)
   model = new Adapter()
   ctx.llm.registerAdapter(['fixture'], model)
-  const pkg = await import('dsh-role-team')
-  pluginFiber = ctx.plugin(pkg.default, { roleStoreDir: join(folder, 'roles') })
-  await pluginFiber
-  service = ctx.roleTeam
+  await activateRoleTeam()
   for (const name of [
     'mcp__chrome-devtools__list_pages',
     'mcp__gefei__get_guide',
@@ -3516,6 +3513,146 @@ it('anchors shared tool/MCP capability in static system prompt without busting p
   expect(JSON.stringify(policyNotices[2])).toContain('默认不替代专责成员亲自下场执行')
 })
 
+async function activateRoleTeam() {
+  pluginFiber = ctx.plugin((await import('dsh-role-team')).default, { roleStoreDir: join(folder, 'roles') })
+  await pluginFiber
+  service = ctx.roleTeam
+}
+
+function registerLegacyTool(scope: Context, name: string) {
+  return scope.tools.register({
+    name,
+    description: 'Pre-0.4.5 agent-owned tool',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [] },
+    execute: async () => 'legacy',
+  })
+}
+
+function startupWarnings() {
+  return ctx.logger.buffer.filter(m => m.type === 'warn').flatMap(m => m.args).join('\n')
+}
+
+it('enables across a legacy upgrade with colliding live leader and coaching registrations', async () => {
+  const { run } = await newTeam('Legacy team')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const training = await service.openTraining({ roleId })
+  await prompt(training.sessionId, 'Before upgrade')
+  const coach = ctx.agents.get(training.sessionId as SessionId)!
+  await pluginFiber.dispose()
+  const removeRead = registerLegacyTool(root.ctx, 'read_team_brief')
+  const removeWrite = registerLegacyTool(coach.ctx, 'update_role')
+  const removeSection = root.ctx.systemPrompt.section({ name: 'role-team-role', order: 50, text: 'Legacy seat' })
+  await activateRoleTeam()
+
+  for (const agent of [root, coach]) expect(startupWarnings()).toContain('Skipping live role-team session ' + agent.id)
+  expect(ctx.tools.get('update_team_brief', root)).toBeUndefined()
+  expect(ctx.tools.get('remember_experience', coach)).toBeUndefined()
+  const freshTeam = await newTeam('New after upgrade')
+  const fresh = ctx.agents.get(freshTeam.run.rootSessionId as SessionId)!
+  expect(ctx.tools.get('update_team_brief', fresh)).toBeDefined()
+
+  // Only the legacy owner releases these registrations. Neither failed seat retained a mount.
+  removeSection()
+  removeRead()
+  removeWrite()
+  await service['runtime'].reattachLive()
+  expect(ctx.tools.get('update_team_brief', root)).toBeDefined()
+  expect(ctx.tools.get('remember_experience', coach)).toBeDefined()
+})
+
+it('disposes a partially conflicting live mount and continues with another team', async () => {
+  const a = await newTeam('Partial legacy install')
+  const b = await newTeam('Healthy')
+  const root = ctx.agents.get(a.run.rootSessionId as SessionId)!
+  const healthy = ctx.agents.get(b.run.rootSessionId as SessionId)!
+  await pluginFiber.dispose()
+  registerLegacyTool(ctx, 'read_team_brief')
+  const inherited = ctx.tools.get('read_team_brief')!
+  const release = registerLegacyTool(root.ctx, 'update_team_brief')
+  await activateRoleTeam()
+  expect(startupWarnings()).toContain('Could not reattach live role-team session ' + root.id)
+  expect(ctx.tools.get('read_team_brief', root)).toBe(inherited)
+  expect(ctx.tools.get('update_team_brief', healthy)).toBeDefined()
+  release()
+  await service['runtime'].reattachLive()
+  expect(ctx.tools.get('read_team_brief', root)).not.toBe(inherited)
+  expect(ctx.tools.get('update_team_brief', root)).toBeDefined()
+})
+
+it('leaves a resident historical generation alone when reattaching the current generation', async () => {
+  const { run } = await newTeam('Generation history')
+  const current = ctx.agents.get(run.rootSessionId as SessionId)!
+  const original = service.index.generations.list().find(g => g.sessionId === current.id)!
+  const historical = ('rt-root-' + crypto.randomUUID()) as SessionId
+  await service.index.generations.update(JSON.stringify([original.seatId, original.generation]), g => ({
+    ...g, sessionId: historical,
+  }))
+  await service.index.generations.put({ ...original, generation: original.generation + 1 })
+  await service.index.seats.update(run.leaderSeatId, s => ({ ...s, currentGeneration: original.generation + 1 }))
+  await pluginFiber.dispose()
+  await ctx.sessionController.create({ sessionId: historical, cwd })
+  await prompt(historical, 'Held by another session reference')
+  const held = ctx.agents.get(historical)!
+  await activateRoleTeam()
+  expect(ctx.agents.get(historical)).toBe(held)
+  expect(ctx.tools.get('read_team_brief', held)).toBeUndefined()
+  expect(startupWarnings()).not.toContain(historical)
+  expect(ctx.tools.get('read_team_brief', current)).toBeDefined()
+})
+
+it('isolates damaged historical logs during preset migration and corrupt coaching recovery', async () => {
+  const { run } = await newTeam('Healthy seat')
+  const broken = await service.openTraining({ roleId })
+  await service.index.training.update(broken.trainingId, row => ({ ...row, initializing: true }))
+  await pluginFiber.dispose()
+  const stat = ctx.sessionPersistence.stat.bind(ctx.sessionPersistence)
+  const inspect = ctx.sessionQuery.inspectSession.bind(ctx.sessionQuery)
+  const corrupt = Object.assign(new Error('Invalid session header'), { name: 'SessionPersistenceCorruptionError' })
+  const statSpy = vi.spyOn(ctx.sessionPersistence, 'stat').mockImplementation((id, ...args) => {
+    if (id === broken.sessionId) throw corrupt
+    return stat(id, ...args)
+  })
+  const inspectSpy = vi.spyOn(ctx.sessionQuery, 'inspectSession').mockImplementation((id, reader, options) => {
+    if (id === broken.sessionId) throw Object.assign(new Error('Unreadable session', { cause: corrupt }), {
+      code: 'SESSION_QUERY_PERSISTENCE_FAILED',
+    })
+    return inspect(id, reader, options)
+  })
+  try {
+    await activateRoleTeam()
+    expect(startupWarnings()).toContain('Skipping preset migration for ' + broken.sessionId)
+    expect(startupWarnings()).toContain('Skipping training recovery for ' + roleId)
+    expect(service.index.training.get(broken.trainingId)?.initializing).toBe(true)
+    expect(ctx.tools.get('read_team_brief', ctx.agents.get(run.rootSessionId as SessionId)!)).toBeDefined()
+    const fatal = Object.assign(new Error('Storage backend unavailable'), { code: 'EIO' })
+    statSpy.mockRejectedValueOnce(fatal)
+    const native = service['runtime'].native
+    await expect(native.recoverOnStartup('migration', () => native.prepareLegacySession(broken.sessionId)))
+      .rejects.toBe(fatal)
+  } finally {
+    statSpy.mockRestore()
+    inspectSpy.mockRestore()
+  }
+})
+
+it('enables with a missing historical log and orphan joining seat while preserving both index records', async () => {
+  const { run } = await newTeam('Team with incomplete history')
+  const member = await service.addMember({ runId: run.runId, roleId })
+  const original = service.index.generations.list().find(g => g.seatId === member.seatId)!
+  const missing = 'rt-child-' + crypto.randomUUID()
+  await service.index.generations.put({ ...original, generation: original.generation + 1, sessionId: missing })
+  await service.index.seats.update(member.seatId, s => ({ ...s, joining: true, parentSeatId: crypto.randomUUID() }))
+  await pluginFiber.dispose()
+  await activateRoleTeam()
+  expect(startupWarnings()).toContain('Skipping preset migration for missing session ' + missing)
+  expect(startupWarnings()).toContain('Skipping orphan joining seat ' + member.seatId)
+  expect(service.index.generations.list().some(g => g.sessionId === missing)).toBe(true)
+  expect(service.index.seats.get(member.seatId)?.joining).toBe(true)
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  expect(ctx.tools.get('read_team_brief', root)).toBeDefined()
+})
+
 it('cleanly detaches old hooks and reattaches live team and training agents across plugin hot-reload without closed-domain errors', async () => {
   const { run } = await newTeam('Hot reload continuity')
   const root = ctx.agents.get(run.rootSessionId as SessionId)!
@@ -3541,10 +3678,7 @@ it('cleanly detaches old hooks and reattaches live team and training agents acro
   // Simulate DSH in-place plugin upgrade: dispose old plugin fiber while agents remain live, then load plugin again.
   await pluginFiber.dispose()
 
-  const pkg = await import('dsh-role-team')
-  pluginFiber = ctx.plugin(pkg.default, { roleStoreDir: join(folder, 'roles') })
-  await pluginFiber
-  service = ctx.roleTeam
+  await activateRoleTeam()
 
   // Verify tool resolution on live leader agent succeeds with zero closed-domain errors and keeps interrupt_agent + brief tools.
   const resolved = await ctx.tools.resolve({

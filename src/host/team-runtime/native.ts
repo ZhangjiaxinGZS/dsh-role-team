@@ -12,6 +12,25 @@ import type { Input } from '../../shared/runtime.js'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-workspace'
 
+class InvalidTeamMembership extends Error {}
+
+// The JSONL host still reports a few per-log header validation failures as plain Errors.
+function isSessionRecoveryError(error: unknown): boolean {
+  const seen = new Set<Error>()
+  for (let cause = error; cause instanceof Error && !seen.has(cause); cause = cause.cause) {
+    seen.add(cause)
+    if (cause instanceof InvalidTeamMembership ||
+      ['SessionPersistenceNotFoundError', 'SessionPersistenceCorruptionError', 'SessionFormatUnsupportedError',
+        'WorkspaceUnknownSessionError', 'SessionAlreadyOwnedError'].includes(cause.name)) return true
+    if ('code' in cause && ['SESSION_QUERY_SESSION_NOT_FOUND', 'SESSION_QUERY_CORRUPT_SESSION',
+      'session/not-found', 'session/writer-held', 'session/agent-busy'].includes(String(cause.code))) return true
+    if (cause.message.startsWith('corrupt session log "') ||
+      cause.message === 'session header uses retired policy baseline fields' ||
+      /^session generation filename identifies v\d+, but its header identifies v\d+$/.test(cause.message)) return true
+  }
+  return false
+}
+
 export class NativeTeam {
   constructor(readonly ctx: Context) {}
   private readonly deferredPresets = new Set<string>()
@@ -27,6 +46,15 @@ export class NativeTeam {
       return false
     this.silentBoot.delete(sessionId)
     return true
+  }
+  // Skip damaged session artifacts at startup; domain and filesystem failures still abort activation.
+  async recoverOnStartup(subject: string, work: () => Promise<unknown>) {
+    try {
+      await work()
+    } catch (error) {
+      if (!isSessionRecoveryError(error)) throw error
+      this.ctx.logger.warn(`Skipping ${subject} during startup: ${String(error)}`)
+    }
   }
   async prepareLegacySession(id: string) {
     try {
@@ -87,7 +115,13 @@ export class NativeTeam {
     const sid = id as SessionId
     const persistence = this.ctx.sessionPersistence
     const registry = this.ctx.get('agentPresets')
-    if (!registry || (await persistence.stat(sid))?.header.agentPreset !== 'role-team') return
+    if (!registry) return
+    const stored = await persistence.stat(sid)
+    if (!stored) {
+      this.ctx.logger.warn(`Skipping preset migration for missing session ${id}`)
+      return
+    }
+    if (stored.header.agentPreset !== 'role-team') return
     const selection = (events: readonly SessionEvent[]) =>
       events.findLast((event) => event.type === 'agent-preset/selected')?.data.agentPreset ?? 'role-team'
     const reader = await persistence.open(sid, 'read')
@@ -188,7 +222,7 @@ export class NativeTeam {
     if (existing) {
       if (existing.kind === 'child' && existing.parentId === parentId && existing.mode === 'continuable')
         return
-      throw new Error('Reserved session has conflicting native membership')
+      throw new InvalidTeamMembership('Reserved session has conflicting native membership')
     }
     if (parentId === rootId) return this.spawnChild(root, childId, name, label)
 
@@ -205,7 +239,7 @@ export class NativeTeam {
         { signal: new AbortController().signal },
       )
       const parent = this.ctx.agents.get(parentId as SessionId)
-      if (!parent || this.ctx.subagents.rootOf(parent) !== root) throw new Error('Team parent is unavailable')
+      if (!parent || this.ctx.subagents.rootOf(parent) !== root) throw new InvalidTeamMembership('Team parent is unavailable')
       await this.spawnChild(parent, childId, name, label)
     } finally {
       admission.resolve()

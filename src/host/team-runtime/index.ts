@@ -2,6 +2,7 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-compaction'
 import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { installMemoryLayering } from './memory-layering.js'
 import { roleNameKey, type IndexRecord, type Snapshot, type ModelChoice } from '../../shared/index.js'
@@ -548,7 +549,8 @@ export class TeamRuntime {
     const trainings = this.index.training.list()
     await Promise.all(
       [...new Set(trainings.map((row) => row.roleId))].map((roleId) =>
-        this.ordered('training/' + roleId, () => this.training.recover(roleId)),
+        this.native.recoverOnStartup('training recovery for ' + roleId, () =>
+          this.ordered('training/' + roleId, () => this.training.recover(roleId))),
       ),
     )
     for (const run of this.index.runs.list()) {
@@ -562,16 +564,18 @@ export class TeamRuntime {
           await this.index.runs.update(run.runId, (r) => ({ ...r, status: 'failed' }))
           continue
         }
-        if (!(await this.native.exists(run.rootSessionId)))
-          await this.native.create(run.rootSessionId, run.workspaceCwd, run.agentPreset)
-        await this.native.enable(run.rootSessionId)
-        await this.index.runs.update(run.runId, (r) => ({ ...r, status: 'active' }))
+        await this.native.recoverOnStartup('creating team ' + run.rootSessionId, async () => {
+          if (!(await this.native.exists(run.rootSessionId)))
+            await this.native.create(run.rootSessionId, run.workspaceCwd, run.agentPreset)
+          await this.native.enable(run.rootSessionId)
+          await this.index.runs.update(run.runId, (r) => ({ ...r, status: 'active' }))
+        })
       }
       if (this.index.runs.get(run.runId)?.status !== 'active') continue
       if (
         this.native.ctx.workspaceRegistry.archivedSessionIds.includes(run.rootSessionId as SessionId)
       ) {
-        await this.archiveTeam(run.runId)
+        await this.native.recoverOnStartup('archiving team ' + run.rootSessionId, () => this.archiveTeam(run.runId))
         continue
       }
       for (const pending of this.getTeam(run.runId).seats.filter(s => s.joining && s.status === 'active')) {
@@ -579,16 +583,22 @@ export class TeamRuntime {
           const seat = this.index.seats.get(pending.seatId)
           if (!seat?.joining || seat.status !== 'active') return
           // spawn validates the native membership and reuses an already-admitted child.
-          const parent = this.seat(seat.parentSeatId!)
-          await this.native.spawn(
-            run.rootSessionId,
-            parent.currentSessionId,
-            seat.currentSessionId,
-            seat.nativeAgentName,
-            seat.displayName,
-            run.locale,
-          )
-          await this.finishJoin(seat)
+          const parent = seat.parentSeatId && this.index.seats.get(seat.parentSeatId)
+          if (!parent || parent.runId !== run.runId) {
+            this.native.ctx.logger.warn('Skipping orphan joining seat ' + seat.seatId + ' in team ' + run.runId)
+            return
+          }
+          await this.native.recoverOnStartup('joining seat ' + seat.currentSessionId, async () => {
+            await this.native.spawn(
+              run.rootSessionId,
+              parent.currentSessionId,
+              seat.currentSessionId,
+              seat.nativeAgentName,
+              seat.displayName,
+              run.locale,
+            )
+            await this.finishJoin(seat)
+          })
         })
       }
       for (const pending of this.getTeam(run.runId).seats.filter((s) => s.removing && s.status === 'active')) {
@@ -705,27 +715,44 @@ export class TeamRuntime {
     return this.ordered('attach/' + agent.id, () => this.attachOne(agent))
   }
   async reattachLive() {
-    const { agents, subagents } = this.native.ctx
-    const ids = new Set<string>([
-      ...this.index.training.list().map((t) => t.sessionId),
-      ...this.index.generations.list().map((g) => g.sessionId),
-      ...this.index.runs.list().map((r) => r.rootSessionId),
-      ...this.index.seats
-        .list()
-        .flatMap((s) => [s.currentSessionId, ...(s.reset ? [s.reset.sessionId] : [])]),
-    ])
-    for (const id of ids) {
-      const live = agents.get(id as SessionId)
-      if (live) await this.attach(live)
+    const { agents, subagents, logger } = this.native.ctx
+    const runs = this.index.runs.list().filter(run => run.status === 'active')
+    const activeRuns = new Set(runs.map(run => run.runId))
+    const ids = new Set(this.training.current().map(row => row.sessionId))
+    for (const seat of this.index.seats.list()) {
+      if (!activeRuns.has(seat.runId) || seat.removing) continue
+      if (seat.status === 'active') ids.add(seat.currentSessionId)
+      if (seat.status === 'resetting' && seat.reset) ids.add(seat.reset.sessionId)
     }
-    for (const run of this.index.runs.list()) {
-      if (run.status !== 'active') continue
+    for (const id of ids) if (this.native.isArchived(id)) ids.delete(id)
+    for (const run of runs) {
       const root = agents.get(run.rootSessionId as SessionId)
-      if (!root) continue
-      const descendants = await subagents.listDescendants(root.id).catch(() => [])
-      for (const entry of descendants) {
-        const live = agents.get(entry.id)
-        if (live) await this.attach(live)
+      if (!root || !ids.has(root.id)) continue
+      try {
+        for (const child of await subagents.listDescendants(root.id)) {
+          // Managed seats are admitted from the index above, never from a historical catalog edge.
+          if (child.kind === 'child' && !child.id.startsWith('rt-') && ids.has(child.parentId) && !this.native.isArchived(child.id))
+            ids.add(child.id)
+        }
+      } catch (error) {
+        logger.warn(`Could not discover live descendants of ${root.id}: ${String(error)}`)
+      }
+    }
+    for (const id of ids) {
+      try {
+        const agent = agents.get(id as SessionId)
+        if (!agent || this.attachments.has(agent.id) || this.native.isArchived(id)) continue
+        // Before 0.4.5 each fully installed seat/coach owned this tool for the agent's lifetime.
+        const tools = agent.ctx.tools
+        const name = id.startsWith('rt-training-') ? 'update_role' : 'read_team_brief'
+        const local = tools.get(name, agent)
+        if (local && local !== tools.get(name, scopeParentOf(agent))) {
+          logger.warn(`Skipping live role-team session ${id}: ${name} is already registered on the agent; reopen the session on a fresh agent to use the updated plugin.`)
+          continue
+        }
+        await this.attach(agent)
+      } catch (error) {
+        logger.warn(`Could not reattach live role-team session ${id}: ${String(error)}`)
       }
     }
   }
@@ -745,8 +772,8 @@ export class TeamRuntime {
         )
         scope.systemPrompt.suppressRuntimeContext()
         await this.training.install(agent, training, this, scope)
+        await this.restoreModel(agent, training.roleId, this.roles.published(training.roleId)?.role.meta.defaultModel)
       })
-      await this.restoreModel(agent, training.roleId, this.roles.published(training.roleId)?.role.meta.defaultModel)
       return
     }
     const seat = index.seats
