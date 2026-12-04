@@ -1,103 +1,111 @@
 <div align="center">
   <img src="icon.svg" alt="dsh-role-team" width="48" height="48" />
   <h1>dsh-role-team</h1>
-  <p><strong>Plain-text specialist teams and layered long-term memory for DeepSeek Harness.</strong></p>
+  <p><strong>Train AI specialists like real teammates: coach them in chat, then run projects together in DeepSeek Harness.</strong></p>
   <p>
     <strong>English</strong> ·
     <a href="README.zh-CN.md">简体中文</a> ·
-    <a href="#architecture">Architecture</a> ·
-    <a href="#role-coaching">Role Coaching</a> ·
-    <a href="#benchmarks">Benchmarks</a> ·
-    <a href="#install">Install</a> ·
+    <a href="#how-it-feels-to-use">How It Works</a> ·
+    <a href="#how-it-compares">Comparison</a> ·
+    <a href="#does-it-actually-pay-off">Benchmarks</a> ·
+    <a href="#install-in-1-minute">Install</a> ·
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.5">v0.4.5</a>
   </p>
 </div>
 
 <br />
 
-<p align="center">
-  <img src="docs/assets/en/workbench.png" alt="dsh-role-team multi-column Team Workspace inside DeepSeek Harness" width="100%" />
-</p>
+If you use AI for real multi-step projects, these three frustrations probably sound familiar:
 
-`dsh-role-team` separates **1-on-1 role coaching** from **multi-role team execution**. Every specialist role and learned experience lives as ordinary Markdown in `~/.dsh-role-team/roles/`—editable, diffable, Git-friendly, and selectively recalled per seat—while team coordination runs natively inside DeepSeek Harness with frozen prompt prefixes and zero boot/polling overhead.
+- **Re-explaining your rules every session**: standards and hard-won lessons vanish the moment you start a new project.
+- **Everything jammed into one chat**: product, architecture, coding, and QA rules collide and bleed into each other.
+- **No visibility or control when scaling up**: running multiple tabs gets messy fast, and changing scope mid-flight derails everyone while burning tokens.
 
----
-
-## Architecture
-
-`dsh-role-team` does not run a parallel agent framework or black-box vector store. It mounts directly onto DeepSeek Harness's native Cordis runtime services, so every team seat inherits host models, permissions, tools, and MCP servers transparently.
+**`dsh-role-team`** is a native team plugin for **DeepSeek Harness**. You coach reusable specialist roles 1-on-1 through plain conversation, then bring them into a live multi-column workbench to divide and parallelize real work—**no hand-written config files, no vector databases, and a team that genuinely improves with every project.**
 
 <p align="center">
-  <img src="docs/assets/en/architecture.png" alt="dsh-role-team System Architecture embedded into DeepSeek Harness" width="100%" />
+  <img src="docs/assets/en/workbench.png" alt="dsh-role-team multi-column team workbench in DeepSeek Harness" width="100%" />
 </p>
-
-### Core Mechanisms
-
-- **Per-agent Cordis child fibers (`v0.4.5`)**: Every live seat and coaching session mounts its tools, hooks, prompt sections, and skill providers inside a disposable child fiber of `agent.ctx`. In-place plugin upgrades detach old hooks cleanly, drain state writes before closing storage, and automatically reattach live sessions.
-- **Plain-text layered memory**: Roles (`role.md`) and long-term experiences (`memories/*.md`) stay on local disk with atomic file locking and 10-revision snapshots. Seats never preload their full library; they read the task input first and selectively pull only matching `on_demand` cards via seat-scoped `role-exp-*` skills.
-- **Cache-first suffix sync**: Static role definitions and collaboration contracts stay frozen in the system prompt prefix. Mid-project **Shared Team Brief** and **Leader Policy** updates append as incremental message suffixes, guarded against duplicate re-injection during partial compactions.
-- **Zero-tax native orchestration**: New seats admit with `0` LLM calls (no boot greetings or stale wakeups). Leaders follow delegation-first priority with shared workspace/MCP transparency, direct reports settle automatically on turn completion, and `interrupt_agent` redirects a single off-track descendant without stopping the team.
-- **Hard isolation boundaries**: Cross-session lookup and references are blocked at the tool boundary, `~/.dsh-role-team/` is fenced away from project workspaces, and directory-free coaching chats run in isolated sandboxes.
 
 ---
 
-## Role Coaching
+## How It Feels to Use
 
-Coach any specialist 1-on-1 before a project or jump straight back from a live team seat to debrief a completed run. Proposed profile and experience updates render as inline Markdown diffs with 10-revision rollback and take effect automatically on the next turn.
+The workflow mirrors how you actually work with people—just three steps:
+
+### 1. Coach specialists through ordinary chat
+
+Create the roles you need (Architect, Backend Engineer, Code Reviewer) and talk to each one 1-on-1 like a new hire:
+
+> *"For every payment endpoint, require a database-level idempotency key. Stick to design and API specs—leave code edits to the Backend Engineer."*
+
+**Each role decides how to organize and recall its own lessons.** Every update shows a clear line-by-line diff for you to approve, with 1-click rollback across the last 10 versions.
 
 <p align="center">
-  <img src="docs/assets/en/role-library.png" alt="dsh-role-team Role Library and 1-on-1 Coaching split view inside DeepSeek Harness" width="100%" />
+  <img src="docs/assets/en/role-library.png" alt="dsh-role-team role library and 1-on-1 coaching view in DeepSeek Harness" width="100%" />
 </p>
 
-```markdown
-# ~/.dsh-role-team/roles/backend-engineer/role.md
----
-id: backend-engineer
-name: Backend Engineer
-summary: Implements core services, idempotent migrations, and regression tests
----
-Read the Shared Team Brief and existing tests first. Enforce database-backed idempotency on billing endpoints.
-```
+### 2. Spin up a team and work side by side
 
-```markdown
-# ~/.dsh-role-team/roles/backend-engineer/memories/idempotency-ledger-lock.md
----
-id: idempotency-ledger-lock
-title: Persist idempotency keys inside the ledger transaction
-when: Implementing payment charges, order writes, or webhook retry handlers
-load: on_demand
-scope: role_long_term
----
-Enforce a unique (merchant_id, idempotency_key) constraint inside the ledger transaction and replay the committed response snapshot on conflict.
-```
+- **See everyone live in one view**: watch the Lead delegate and each specialist execute in real time.
+- **Match models to roles**: pair strategists and reviewers with strong reasoning models, and implementers with fast coding models.
+- **Steer one without stopping all**: `@mention` any member directly, or **interrupt a single seat** that drifted off track while everyone else keeps moving.
+- **Change scope in one place**: update the **Shared Team Brief** on the right once, and every active teammate picks it up cleanly.
+
+### 3. Debrief once, benefit on every future project
+
+Spotted a missed edge case or bad habit? Jump back into that role's coaching chat and say *"Next time X happens, check Y first."* The lesson sticks automatically for the next project.
 
 ---
 
-## Benchmarks
+## How It Compares
 
-Evaluated on live isolated-host runs with deterministic external verifiers and zero Docker dependencies (`v0.4.3`–`v0.4.4`, `openai-codex:gpt-6.2-astra / high`). Full ledgers, paired statistics, and caveats are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+A quick, 5-second look at how `dsh-role-team` differs from the tools you already know:
 
-| Evaluation | Baseline | `dsh-role-team` | Scope & Caveats |
+| What Matters Day to Day | Single-Chat AI<br/>*(Claude Code / Cursor)* | Multi-Agent Frameworks<br/>*(CrewAI / AutoGen / OpenClaw)* | **`dsh-role-team`** |
 |---|---|---|---|
-| **Layered Experience** (32 blind cross-domain trials) | `0 / 8` strict (`0%`) | **`8 / 8` (`100%`)** · `12.7%` cards loaded · `0/48` leakage | Holm `p = 0.031`. Single trained role also hit `8/8` at `3.5×` lower cost on this suite. |
-| **Mid-Project Spec Pivot · C3** (8 brief revisions, 3 waves) | `85.22%` KV cache hit (prefix rewrite) | **`93.26%` (`+8.04 pp`)** · `-58.5%` uncached · `-34.6%` cost | Both arms passed `6/6` wave checks (`v0.4.3`). |
-| **Mid-Project Spec Pivot · C4** (8 brief revisions, 3 waves) | `88.67%` KV cache hit (prefix rewrite) | **`94.09%` (`+5.42 pp`)** · `-40.0%` uncached · `-11.2%` cost | Both arms passed `6/6` wave checks (`v0.4.4`). |
-| **Zero-Tax Orchestration** (15-cell sweep, 8 team cells) | `11` boot steps · `16–43` board polls | **`0` boot steps · `0` empty polls · `18/18` delegated** | `15/15` `groundedF1 = 1.0`, `13/15` strict (`G2` single & `G5` literal wording). |
-| **Vue 3 Open-Source 3-Issue Sprint** (`#11761/#11694/#11854`) | `733.6 s` e2e · `3/3` passed (single) | **`614.2 s` (`1.19×` faster)** · `1.90×` concurrency · `0` board polls | Team passed `2/3` (`#11854` nesting selector `1/2`, P2P `3206/3206`); speed is not equal-quality. |
+| **Teaching your standards** | Edit rules files by hand | Write Python / YAML or auto-capture | **Just chat; review readable diffs** |
+| **Who controls memory** | △ Manual files; easy to forget or bloat | △ Auto-written to vector DB; hard to trust | **✓ Human decides what sticks; 10-step rollback** |
+| **Preventing rule mix-ups** | ✗ All rules in one context | △ Manual isolation or handoffs | **✓ Each seat sees only its own lessons** |
+| **Live visibility & steering** | ✗ Single serial thread | ✗ Terminal/script-first | **✓ Multi-column view + single-seat interrupt** |
+| **Models & host tools** | ✗ Single vendor or manual switch | △ Separate runtime; re-wire MCP | **✓ Different model per role + native MCP** |
 
-### Practical Guidance
+> In short: for quick single-domain edits, a single chat window is plenty. When you want **reusable specialists you can visibly coordinate, steer, and improve over time**, `dsh-role-team` removes the setup and babysitting overhead.
 
-- **Single-domain task**: Use a single trained role—it is faster and cheaper when all rules fit cleanly in one context.
-- **Multi-domain work with distinct redlines**: Use a multi-role team so each specialist loads only its own scoped experiences (`12.7%` avg) without cross-domain interference.
-- **Evolving or parallel workstreams**: Use a team with the **Shared Team Brief** so mid-flight requirement updates stay `93–94%` cached with zero boot or polling tax.
+### Why We Deliberately Skip "Automatic Long-Term Memory"
+
+Many multi-agent platforms promise silent, automatic long-term memory in the background. In real projects, that quickly hits a hard wall: **LLMs are poor judges of what deserves to be remembered and what was just temporary noise.** A one-off workaround, an exploratory assumption, or an abandoned prototype quietly sneaks into the memory store—and two weeks later starts poisoning new work with no clear way to trace why.
+
+**Finding that sweet spot isn't something to leave to the model—it belongs in human hands.**
+
+That is why `dsh-role-team` takes a deliberate middle path:
+- **No silent background writes**: ordinary project runs never quietly mutate a role's long-term rules behind your back.
+- **You decide *what* sticks; the role handles *how* to organize it**: only when you coach or debrief a role does it draft and save the lesson, showing you a readable diff to approve—and letting you retire or roll back any rule in one click.
 
 ---
 
-## Install
+## Does It Actually Pay Off?
 
-Requires **DeepSeek Harness `0.2.2-rc.5` (`0.2.x`)** and **Node.js `24.9+`**.
+All numbers come from real isolated-host benchmarks (`v0.4.3`–`v0.4.4`, `openai-codex:gpt-6.2-astra / high`, zero retries, zero cherry-picking). Full tables and reproduction scripts live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-Enter `dsh-role-team` in DeepSeek Harness **Plugins**, or install via CLI:
+- **`8 / 8` on cross-domain rules (`0 / 8` without lessons)**
+  Each specialist only loaded **`12.7%`** of relevant domain cards on average, with **0** cross-domain rule mix-ups.
+- **`93.3%–94.1%` cache hit rate across 8 mid-project scope changes**
+  Updating the Shared Team Brief incrementally cut uncached input by **`40%–58.5%`** and lowered real cost by **`11%–35%`** compared to editing system prompts.
+- **`0` warmup turns & `0` empty board polls**
+  Eliminates multi-agent "meeting tax" (where traditional setups burn `11` warmup turns and `16–43` board checks)—members start working immediately.
+- **`19%` faster fixing 3 independent Vue 3 bugs in parallel**
+  3 specialists finished in **`10.2 min`** vs **`12.2 min`** solo (`1.9×` effective concurrency). Honest caveat: the team missed 1 edge-case test (`2/3` vs solo `3/3`).
+
+**Honest rule of thumb**: Use one trained specialist for clear, single-domain tasks—it's faster and cheaper. Spin up a team for cross-disciplinary work, built-in review, evolving requirements, or parallel tracks.
+
+---
+
+## Install in 1 Minute
+
+Requirements: **DeepSeek Harness `0.2.2-rc.5` (`0.2.x`)** and **Node.js `24.9+`**.
+
+Open **Plugins** in DeepSeek Harness, enter `dsh-role-team`, and confirm—or run:
 
 ```sh
 dsh plugin --profile web add dsh-role-team
@@ -106,31 +114,48 @@ dsh plugin --profile web add dsh-role-team
 <details>
 <summary>Offline installation (GitHub Release tarball + SHA-256 verification)</summary>
 
-Download `dsh-role-team-0.4.5.tgz` and `SHA256SUMS.txt` from [v0.4.5 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.5), then run:
+Download `dsh-role-team-0.4.5.tgz` and `SHA256SUMS.txt` from the [v0.4.5 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.5):
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
 dsh plugin --profile web add "$PWD/dsh-role-team-0.4.5.tgz"
 
-# macOS Desktop profile
+# macOS Desktop
 "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.4.5.tgz"
 ```
 
 </details>
 
-### Quickstart
-
-1. Open **Role teams → Roles & training**, create a specialist role, and optionally set its default model and permission preset.
-2. Teach one recurring rule in the 1-on-1 coaching chat and review the inline Markdown diff.
-3. Open **Team workspace**, select a project directory separate from the role library, assemble your seats, and delegate.
+**Your first 3 minutes:**
+1. Open **Role teams → Roles & training** and create 2 roles (e.g., *Architect* and *Backend Engineer*) with 2 sentences each.
+2. Spend 30 seconds telling each one its boundaries and ground rules, then approve the saved profile.
+3. Open **Team workspace**, pick a project folder, add both roles, and send a real task.
 
 ---
 
-## Documentation
+## 5 Habits to Train Great Roles
 
-- **中文文档**: [README.zh-CN.md](README.zh-CN.md)
-- **Benchmarks**: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [Evaluation Protocol](docs/EVALUATION.md) · [Reproduction Guide](benchmarks/README.md)
-- **Internals**: [Design Notes](docs/DESIGN-v0.2.0.md) · [Host Runtime & RPC API](docs/HOST-API.md)
+Once you're up and running, these five habits make a huge difference:
+
+1. **State what the role does *not* own** — Skip 3,000-word prompts. Two sentences on ownership plus one boundary (*"Review specs only; don't edit code"*) stops teammates from stepping on each other.
+2. **Teach from real mistakes, one at a time** — Whenever a role slips up, tell it directly: *"Remember: check Y before doing X."* It organizes the note itself; you just skim the diff.
+3. **Pair each role with the right model** — Bind strong reasoning models to planners/reviewers and fast coding models to implementers in Role Settings once, then reuse everywhere.
+4. **Add a dedicated skeptic** — Tell your reviewer/QA role: *"Reject anything missing first-hand evidence."* Healthy pushback prevents polite groupthink.
+5. **Retire old habits in one sentence** — When workflows change, say *"Drop the old rule on X; follow Y instead,"* or roll back any of the last 10 versions in one click.
+
+---
+
+## Architecture & Docs
+
+For developers curious about internals: `dsh-role-team` embeds natively inside DeepSeek Harness with no parallel runtime and no vector database. All roles and lessons live as Git-friendly Markdown in `~/.dsh-role-team/roles/`, and hot plugin upgrades reattach live sessions automatically.
+
+<p align="center">
+  <img src="docs/assets/en/architecture.png" alt="dsh-role-team native DeepSeek Harness architecture diagram" width="100%" />
+</p>
+
+- **简体中文文档**: [README.zh-CN.md](README.zh-CN.md)
+- **Benchmarks & Reproduction**: [Full Benchmark Report](docs/BENCHMARKS.md) · [Evaluation Protocol](docs/EVALUATION.md) · [Reproduction Guide](benchmarks/README.md)
+- **Architecture & API**: [Design Notes](docs/DESIGN-v0.2.0.md) · [Host Runtime & RPC API](docs/HOST-API.md)
 
 ## License
 
