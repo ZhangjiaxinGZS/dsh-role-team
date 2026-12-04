@@ -9,7 +9,7 @@
     <a href="#和其他方案有什么区别">横向对比</a> ·
     <a href="#真有用还是烧钱玩具">实测数据</a> ·
     <a href="#1-分钟装上试试">立即安装</a> ·
-    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.5">v0.4.5</a>
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.6">v0.4.6</a>
   </p>
 </div>
 
@@ -116,14 +116,14 @@ dsh plugin --profile web add dsh-role-team
 <details>
 <summary>离线安装（GitHub Release 压缩包 + SHA-256 校验）</summary>
 
-前往 [v0.4.5 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.5) 下载 `dsh-role-team-0.4.5.tgz` 与 `SHA256SUMS.txt` 后执行：
+前往 [v0.4.6 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.6) 下载 `dsh-role-team-0.4.6.tgz` 与 `SHA256SUMS.txt` 后执行：
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-dsh plugin --profile web add "$PWD/dsh-role-team-0.4.5.tgz"
+dsh plugin --profile web add "$PWD/dsh-role-team-0.4.6.tgz"
 
 # macOS Desktop 端
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.4.5.tgz"
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.4.6.tgz"
 ```
 
 </details>
