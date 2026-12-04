@@ -1,8 +1,8 @@
-# Benchmarks & Evaluation (`v0.4.3` – `v0.4.4`)
+# Benchmarks & Evaluation (`v0.4.3` – `v0.4.5`)
 
 [English summary below](#english-summary) · [评测协议](./EVALUATION.md) · [复现指南](../benchmarks/README.md)
 
-本页汇总 `dsh-role-team` 在 `v0.4.3` 与 `v0.4.4` 上已完成同口径真机核验的全量 Codex 实验结果，并诚实标明每项结论的适用边界与失败细节。所有实验均在隔离临时宿主与只读外部判分器下执行，零 Docker 依赖、零重试、零历史归档篡改。
+本页汇总 `dsh-role-team` 在 `v0.4.3` 至 `v0.4.5` 上已完成同口径真机核验的全量 Codex（`openai-codex:gpt-6.2-astra / high`）实验结果，并诚实标明每项结论的适用边界、打平记录与失败细节。所有实验均在隔离临时宿主与只读外部判分器下执行，零 Docker 依赖、零重试、零历史归档篡改。
 
 ---
 
@@ -78,7 +78,50 @@
 
 ---
 
-## 5. 历史归档（`v0.2.0` 早期试点）
+## 5. 超大规模 311k 规则库 Formal 盲测（HP v3 · `v0.4.5`）
+
+> 模型：`openai-codex:gpt-6.2-astra` (`high`) · 5 域 400 张规则卡（`311,374` 实测 `o200k` tokens，字节级等价 `B_inline === B_skill === ⋃ D`） · 4 道独立预封存 Formal 盲测题（`hp-01`–`hp-04`，封存 SHA `aed8d2c25187`）× 3 臂 = 12 格（每题两波共 30 份工单，含 Wave 2 中途翻转）。
+
+| 臂 | 严格通过 | 工单命中 | 错域 | 合计请求 | 合计耗时 | 平价 USD | 缓存折价 USD | `D` 相对对比 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`B_inline`**（311k 全塞单体） | `4 / 4` | `120 / 120` | `0 / 120` | `40` | `667.1 s` | `$27.62` | `$15.29` | **`D` 平价省 `68%`（`0.32×`）、折价省 `79%`（`0.21×`，便宜 `4.71×`）**；墙钟 `1.12×` |
+| **`D`**（`dsh-role-team v0.4.5` 1+5 团队） | `4 / 4` | `120 / 120` | `0 / 120` | `182` | `744.8 s` | **`$8.83`** | **`$3.25`** | 4/4 全部 `0` 入队步、每席严格 `80` 卡 / `0` 外域、Wave 2 简报全部同步 |
+| **`B_skill`**（单体 + 400 卡按需 `skill`） | `4 / 4` | `120 / 120` | `0 / 120` | **`25`** | **`403.7 s`** | **`$4.27`** | **`$1.37`** | 顶配长窗模型下静态读卡最快最省（`D` 平价 `2.07×`、折价 `2.38×`、墙钟 `1.85×`） |
+
+- **核心结论与边界**：当跨领域规则库膨胀到 30 万+ tokens 量级时，**相比把全量规则直接塞进单一上下文（`B_inline`），分域隔离团队 `D` 将实际折价成本压低 `79%`（便宜 `4.71×`）**且全程 `0` 外域泄露；但诚实标明：在 `gpt-6.2-astra / high` 这类顶配推理模型上，如果任务本质是静态查卡裁决，单体配合按需 `skill`（`B_skill`）每题仅需 6–7 步加载 20/400 卡，仍是最快最省的选择。
+
+---
+
+## 6. 单席精准打断纠偏 `interrupt_agent` 对照（H6-B · `v0.4.5`）
+
+> 模型：`openai-codex:gpt-6.2-astra` (`high`) · 1 队长 + 3 并行专家（2 场成对场景 `weekly` / `intake` × 2 臂 = 4 格） · 三席同时在途时触发目标 1 席中途纠偏。
+
+| 场景 | 纠偏方式 | 严格通过 | 原生打断命中 / 无辜席取消 | 总请求 | 端到端耗时 | 平价 / 折价 USD | 无辜两席被弃开销 |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`weekly`** | 传统：整队完卷重来 | `1 / 1` | `N/A` | `24` | `39.35 s` | `$0.2288 / $0.1377` | 弃 `6` 步 · `9,638` in / `110` out · `$0.0509` |
+| **`weekly`** | **本插件：`interrupt_agent` 单点打断** | **`1 / 1`** | **命中 / `0` 取消** | **`15`（`−37.5%`）** | **`26.46 s`（`−32.8%`）** | **`$0.1459 / $0.0756`（折价 `−45.1%`）** | **`0` 浪费（原会话续完）** |
+| **`intake`** | 传统：整队完卷重来 | `1 / 1` | `N/A` | `25` | `46.34 s` | `$0.2411 / $0.1455` | 弃 `6` 步 · `9,602` in / `103` out · `$0.0506` |
+| **`intake`** | **本插件：`interrupt_agent` 单点打断** | **`1 / 1`** | **命中 / `0` 取消** | **`15`（`−40.0%`）** | **`27.77 s`（`−40.1%`）** | **`$0.1460 / $0.0699`（折价 `−52.0%`）** | **`0` 浪费（原会话续完）** |
+
+- **两场合计**：相比无单点打断的整队重来，原生 `interrupt_agent` **省时 `36.7%`（`−31.46 s`）、省请求 `38.8%`（`−19` 步）、省平价费用 `37.9%`、省折价费用 `48.6%`**，且 **4/4 个非目标并行席位零中断**并在原会话自然完卷。
+
+---
+
+## 7. 人类把关记忆 vs 后台自动全留脏记忆（H6-A v1 & v2 · `v0.4.5`）
+
+> 模型：`openai-codex:gpt-6.2-astra` (`high`) · 两组梯度实验共 20 格，严格核验首轮出站请求中基础规则卡与历史脏卡均完整入模（v2 脏卡在前/后各 3 题平衡顺序）。
+
+| 子实验 | 污染形态（均保留正确基础规则卡） | 组别 | 严格通过 | 命中过期值（题 / 字段） | 配对检验与边界说明 |
+|---|---|---|---:|---:|---|
+| **H6-A v1**（4 题 × 2 臂） | 历史旧卡**明文标注**了“仅限旧项目范围” | `auto-noisy` vs `human-gated` | `4/4` vs `4/4` | `0/4 (0/8)` vs `0/4 (0/8)` | 旧范围标签清晰时，顶配模型可自行排除，未观测到差异（`0 pp`）。 |
+| **H6-A v2**（6 题 × 2 臂） | 自动提炼器**丢失范围标签**，将旧临时绕路写成较新无范围通用卡 | `auto-unscoped` | **`0 / 6 (0%)`** | **`6/6 (12/12, 100%)`** | 即使正确基础卡同在库内且脏卡在前/后各半，仍全部踩进过期规则。 |
+| **H6-A v2**（6 题 × 2 臂） | 人工审核 Diff 筛除/淘汰临时绕路，仅留现行规则 | **`human-gated`** | **`6 / 6 (100%)`** | **`0/6 (0/12, 0%)`** | **配对差 `+100.0 pp`（6 胜 0 负 0 平，双侧精确 McNemar `p = 0.03125`）**。 |
+
+- **诚实边界**：本对照模拟的是“自动提炼丢失适用范围”与“人工审核筛除”两种结果态，不能直接估算生产环境中不同自动摘要器丢失范围的频率或真人审核漏检率；但它定量证明了**一旦无范围限定的过期临时规则悄悄混入长期记忆，哪怕顶配模型也极易被 100% 污染**——这正是 `dsh-role-team` 坚持「不做后台静默写入、由人看 Diff 把关」的实证依据。
+
+---
+
+## 8. 历史归档（`v0.2.0` 早期试点）
 
 以下两份早期试点报告保留在仓库中作为历史透明度记录，其协议（S1–S6 固定短语判分）与 `v0.2.0` 早期实现均已被后续评测协议与 `v0.4.x` 架构取代，不代表当前版本表现：
 
@@ -93,3 +136,6 @@
 - **Dual-scenario mid-project cache preservation (`C3` `v0.4.3` & `C4` `v0.4.4`)**: Appending brief updates as message suffixes held prompt cache hit rate at **`93.26%`** (C3, **`+8.04 pp`**, uncached `−58.5%`, discounted cost `−34.6%`) and **`94.09%`** (C4, **`+5.42 pp`**, uncached `−40.0%`, discounted cost `−11.2%`), passing all `6/6` wave checks in both trials.
 - **Zero-tax orchestration (`v0.4.3`–`v0.4.4`)**: Across all 8 team cells in the 15-cell Track ② sweep (`v0.4.4`), boot model steps, leader idle wakeups, and empty task-board calls were all **`0`** (including `C4` `43 → 0`), **`18/18`** initial specialists were delegated by the leader, and **`15/15`** cells achieved `groundedF1 = 1.000` (`13/15` strict: `G2 single` omitted `delivery.json`; `G5 team` wrote `"weekends only"` vs exact `"weekends"`).
 - **Vue 3 open-source 3-issue parallel sprint (`v0.4.4`)**: Team finished **`119.4 s` faster** (`614.2 s` vs `733.6 s`, `1.19×` e2e / `1.23×` solve; `1.90×` engineer effective concurrency, `160.6 s` 3-way overlap; pre-boot streams `3 → 0`, task-board calls `39 → 0`; weighted cost ratio `1.35×`, discounted `$2.74` vs `$2.00`), with an honest quality caveat: single passed **`3/3`** while team passed **`2/3`** (`#11854` nesting selector `1/2`, P2P `3206/3206`).
+- **311k-token large-library formal holdout (HP v3, `v0.4.5`, 12 cells)**: Across 4 pre-sealed unseen cases (`hp-01`–`hp-04`, 400 cards / `311,374` `o200k` tokens, 120 tickets), all 3 arms scored `4/4` (`120/120`, `0` cross-domain leaks). Scoped team `D` cut flat cost by **`68%` (`0.32×`)** and discounted cost by **`79%` (`0.21×`, `4.71×` cheaper: `$3.25` vs `$15.29`)** vs cramming all cards inline (`B_inline`), with `0` boot steps, `80` scoped cards / `0` leaks per seat, and `4/4` Wave 2 brief sync. Honest boundary: on static lookup with `gpt-6.2-astra / high`, single-agent on-demand `B_skill` remained fastest (`403.7 s` vs `744.8 s`) and cheapest (`$1.37` vs `$3.25`).
+- **Single-seat interruption vs full restart (H6-B, `v0.4.5`, 4 cells)**: Across 2 paired 3-specialist parallel runs (`weekly`, `intake`), native `interrupt_agent` steered the drifted seat (`2/2` pass) with **`0` cancellations across all `4/4` innocent sibling seats**, saving **`36.7%` wall-clock (`−31.46 s`)**, **`38.8%` requests (`−19`)**, **`37.9%` flat USD**, and **`48.6%` discounted USD** vs full-team restart.
+- **Human-gated memory vs stale auto-captured memory (H6-A v1 & v2, `v0.4.5`, 20 cells)**: When stale cards explicitly kept historical project-scope labels (v1, 4 cases), `gpt-6.2-astra / high` filtered them out (`4/4` vs `4/4`). When an auto-extractor dropped situational scope and saved an un-scoped newer workaround card alongside the valid baseline rule (v2, 6 cases, card order balanced 3/3), `auto-unscoped` fell to **`0/6` (`12/12` fields contaminated)** while `human-gated` achieved **`6/6` (`0/12` contaminated; `+100 pp`, exact two-sided McNemar `p = 0.03125`)**.
