@@ -1,3 +1,4 @@
+import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
@@ -5,7 +6,7 @@ import type { Seat, TeamRuntime } from './index.js'
 
 const input = z.strictObject({ agent: z.string().min(1) })
 
-export function installInterrupt(team: TeamRuntime, agent: Agent, seat: Seat, english: boolean) {
+export function installInterrupt(team: TeamRuntime, agent: Agent, seat: Seat, english: boolean, scope: Context = agent.ctx) {
   const denied = english ? 'Choose one active descendant in your team by its roster address.'
     : '请按花名册地址选择本队的一名活跃下属。'
   const ready = (s: Seat | undefined) => s?.status === 'active' && !s.joining && !s.removing
@@ -30,7 +31,7 @@ export function installInterrupt(team: TeamRuntime, agent: Agent, seat: Seat, en
     }
   }
 
-  agent.ctx.tools.register({
+  scope.tools.register({
     name: 'interrupt_agent',
     description: english ? 'Request an interrupt for one affected descendant by roster address. Returns immediately.'
       : '按花名册地址请求中断一名受影响下属的当前工作，受理后立即返回。',
@@ -49,7 +50,7 @@ export function installInterrupt(team: TeamRuntime, agent: Agent, seat: Seat, en
     },
   }, { when: context => context.agent === agent && canLead() })
 
-  agent.ctx.on('tools/pre-execute', async (exec, next) => {
+  scope.on('tools/pre-execute', async (exec, next) => {
     if (exec.name === 'interrupt_agent' && exec.agent === agent && !targetId(exec.arguments))
       return { kind: 'deny', reason: denied }
     return next()

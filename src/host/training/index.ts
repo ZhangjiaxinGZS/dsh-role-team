@@ -5,6 +5,7 @@ import { directory } from '../role-store/files.js'
 import { z } from 'zod'
 import { experienceDiff, roleDiff, trainingReceipt, type TrainingReceipt } from '../../shared/role-diff.js'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { fileId, roleMeta, memoryMeta, memoryWriteFields, type EditResult, type MemoryMeta, type IndexRecord } from '../../shared/index.js'
 import type { Input } from '../../shared/runtime.js'
@@ -222,7 +223,7 @@ export class TrainingRuntime {
       ...experienceDiff(undefined, { ...meta, body: content }) }
     return { id: ref.memoryId, receipt }
   }
-  async install(agent: Agent, row: Training, team: TeamRuntime) {
+  async install(agent: Agent, row: Training, team: TeamRuntime, scope: Context = agent.ctx) {
     const ref = { roleId: row.roleId }
     let base = await this.roles.readDocument(ref)
     const loadSnapshot = async () => {
@@ -242,7 +243,7 @@ export class TrainingRuntime {
     }
     const locale = row.locale ?? 'zh'
     const guidance = coachingGuidance[locale]
-    const reviewPrompt = await installTeamReview(team, agent, row)
+    const reviewPrompt = await installTeamReview(team, agent, row, scope)
     installRolePrompt(agent, () =>
       [
         row.locale === 'en'
@@ -259,9 +260,10 @@ export class TrainingRuntime {
       ]
         .filter(Boolean)
         .join('\n'),
+      scope,
     )
     trainingTools.forEach((name, i) =>
-      agent.ctx.tools.register({
+      scope.tools.register({
         name,
         description: [guidance[name], guidance.origin, name === 'update_role' ? guidance.preservation : guidance.memory]
           .filter(Boolean).join(' '),

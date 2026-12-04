@@ -50,7 +50,8 @@ export default class RoleTeamService extends TypertRemoteService implements Role
       const header = agent.session.header
       const nested = header.origin === 'subagent' && (header.delegationDepth ?? 2) > 1
       if (!reserved(agent.id) && !reserved(header.parentSession) && !nested) return
-      await this.runtime.attach(agent)
+      if (!this.mounted) return
+      await this.mounted.attach(agent)
     })
   }
 
@@ -64,8 +65,10 @@ export default class RoleTeamService extends TypertRemoteService implements Role
       await domain.close()
       throw error
     }
+    let lastRuntime: TeamRuntime | undefined
     this.ctx.effect(() => async () => {
       try {
+        await lastRuntime?.dispose()
         await this.roles.close()
       } finally {
         await domain.close()
@@ -97,12 +100,15 @@ export default class RoleTeamService extends TypertRemoteService implements Role
         for (const id of sessionIds) await native.prepareLegacySession(id)
         const runtime = new TeamRuntime(this.index, this.roles, native)
         this.mounted = runtime
-        host.effect(() => () => {
+        lastRuntime = runtime
+        host.effect(() => async () => {
           if (this.mounted === runtime) this.mounted = undefined
+          await runtime.dispose()
         })
         runtime.observeSessions()
         await runtime.recover()
         await this.roles.rescan()
+        await runtime.reattachLive()
       },
     )
   }

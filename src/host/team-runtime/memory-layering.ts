@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SkillProviderControl, SkillViewOptions } from '@deepseek-ai/dsh-skill'
@@ -12,14 +13,14 @@ function skillName(id: string) {
   return 'role-exp-' + slug + suffix
 }
 
-export function installMemoryLayering(agent: Agent, memory: () => Snapshot, locale: 'zh' | 'en') {
+export function installMemoryLayering(agent: Agent, memory: () => Snapshot, locale: 'zh' | 'en', scope: Context = agent.ctx) {
   let control: SkillProviderControl | undefined
   let cached: { snapshot: Snapshot; available: boolean; plan: ReturnType<typeof splitMemories> } | undefined
   function channelAvailable(snapshot: Snapshot) {
     const policy = snapshot.role.meta.tools
     return !!control && !control.signal.aborted && !policy?.deny?.includes('skill') &&
       (!policy?.allow || policy.allow.includes('skill')) &&
-      !!agent.ctx.get('tools')?.definitions(agent).some(t => t.name === 'skill')
+      !!scope.get('tools')?.definitions(agent).some(t => t.name === 'skill')
   }
   function plan() {
     const snapshot = memory()
@@ -30,8 +31,8 @@ export function installMemoryLayering(agent: Agent, memory: () => Snapshot, loca
     }
     return cached.plan
   }
-  agent.ctx.inject(['skills'], scope => {
-    const registry = scope.skills
+  scope.inject(['skills'], skillScope => {
+    const registry = skillScope.skills
     registry.registerProvider(lifecycle => {
       control = lifecycle
       return {
@@ -65,7 +66,7 @@ export function installMemoryLayering(agent: Agent, memory: () => Snapshot, loca
         },
       }
     })
-    scope.on('tools/change', () => {
+    skillScope.on('tools/change', () => {
       if (cached && channelAvailable(cached.snapshot) !== cached.available) control?.invalidate()
     })
   })

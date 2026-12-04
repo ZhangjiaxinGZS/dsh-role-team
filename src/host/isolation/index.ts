@@ -1,3 +1,4 @@
+import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-fs'
 import { realpath, stat } from 'node:fs/promises'
@@ -69,17 +70,17 @@ function fileTargets(name: string, args: Record<string, unknown>): string[] {
   }
 }
 // A complete section replaces the waterfall result after all assemble listeners have returned.
-export function installRolePrompt(agent: Agent, text: () => string) {
-  agent.ctx.systemPrompt.section({ name: 'role-team-role', order: 0, interpolate: false, text })
+export function installRolePrompt(agent: Agent, text: () => string, scope: Context = agent.ctx) {
+  scope.systemPrompt.section({ name: 'role-team-role', order: 0, interpolate: false, text })
   let sectionPreserved = true
   let checkComplete = true
   let completeOverride = false
   let assemblyContext: import('@deepseek-ai/dsh-system-prompt').AssembleContext | undefined
-  agent.ctx.on('system-prompt/change', () => { checkComplete = true })
-  agent.ctx.on('session/event', (session, event) => {
+  scope.on('system-prompt/change', () => { checkComplete = true })
+  scope.on('session/event', (session, event) => {
     if (session.id === agent.id && event.type === 'agent-preset/selected') checkComplete = true
   })
-  agent.ctx.on('system-prompt/assemble', async (_input, context, next) => {
+  scope.on('system-prompt/assemble', async (_input, context, next) => {
     const result = await next()
     if (context.scope === agent) {
       if (checkComplete) assemblyContext = context
@@ -87,29 +88,29 @@ export function installRolePrompt(agent: Agent, text: () => string) {
     }
     return result
   }, { prepend: true })
-  agent.ctx.on('agent/pre-step', async (payload, next) => {
+  scope.on('agent/pre-step', async (payload, next) => {
     if (payload.agent === agent && checkComplete) {
       // Reuse the host's step/tool-set context. Probe only after registration changes.
       const current = assemblyContext?.signal === payload.signal ? assemblyContext
         : { ...assembleContextFor(agent, payload.signal), modelSelection: payload.modelSelection }
-      const final = await agent.ctx.systemPrompt.assemble(current)
+      const final = await scope.systemPrompt.assemble(current)
       completeOverride = sectionPreserved && !final.sections.some(s => s.name === 'role-team-role')
       checkComplete = false
       assemblyContext = undefined
     }
     return next()
   })
-  agent.ctx.systemPrompt.context({
+  scope.systemPrompt.context({
     name: 'role-team-fallback-profile',
     order: 0,
     interpolate: false,
     required: true,
-    text: () => (!sectionPreserved || completeOverride || agent.ctx.get('agentPresets')?.composedPreset(agent.ctx) === 'minimal' ? text() : ''),
+    text: () => (!sectionPreserved || completeOverride || scope.get('agentPresets')?.composedPreset(agent.ctx) === 'minimal' ? text() : ''),
   })
 }
 
-export function isolate(agent: Agent, roles: string, active: () => boolean, locale: 'zh' | 'en' = 'zh', team?: 'leader' | 'member') {
-  const tools = agent.ctx.tools
+export function isolate(agent: Agent, roles: string, active: () => boolean, locale: 'zh' | 'en' = 'zh', team?: 'leader' | 'member', scope: Context = agent.ctx) {
+  const tools = scope.tools
   // Mask inherited lookup tools for both native and PTC executors, including late registrations.
   const blocked = (name: string) => blockedTool(name) || (!!team && name.startsWith('schedule_')) || (team === 'member' && (name.startsWith('team_schedule_') || name === 'update_team_brief'))
   const masked = new Set<string>()
@@ -123,7 +124,7 @@ export function isolate(agent: Agent, roles: string, active: () => boolean, loca
     tools.restrict({ deny: names })
   }
   restrictLookup()
-  agent.ctx.on('tools/change', restrictLookup)
+  scope.on('tools/change', restrictLookup)
   tools.guard((exec) => {
     if (exec.agent === agent && (!active() || blocked(exec.name)))
       return locale === 'en'
@@ -131,7 +132,7 @@ export function isolate(agent: Agent, roles: string, active: () => boolean, loca
         : '当前角色会话无法使用此工具。'
   })
   // Preserve on-demand MCP catalogs alongside the role's own instructions.
-  agent.ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+  scope.on('system-prompt/assemble', async (_assembly, context, next) => {
     const result = await next()
     if (context.scope !== agent) return result
     return {
@@ -147,7 +148,7 @@ export function isolate(agent: Agent, roles: string, active: () => boolean, loca
       ),
     }
   })
-  agent.ctx.on('tools/pre-execute', async (exec, next) => {
+  scope.on('tools/pre-execute', async (exec, next) => {
     if (exec.agent !== agent) return next()
     const targets = fileTargets(exec.name, exec.arguments as Record<string, unknown>)
     if (!targets.length) return next()
@@ -158,8 +159,8 @@ export function isolate(agent: Agent, roles: string, active: () => boolean, loca
           ? 'This path contains private role or session data.'
           : '此路径包含受保护的角色或会话数据。',
     }
-    const dirs = agent.ctx.get('workingDirectory'),
-      fs = agent.ctx.get('fs')
+    const dirs = scope.get('workingDirectory'),
+      fs = scope.get('fs')
     if (!dirs || !fs) return deny
     const cwd = await dirs.ensure(agent, exec.signal)
     const home = resolve(process.env.DSH_HOME?.trim() || resolve(homedir(), '.dsh'))
@@ -189,7 +190,7 @@ export function isolate(agent: Agent, roles: string, active: () => boolean, loca
     return next()
   })
   // Prepend and inspect both ends. A plugin can have prepared its reference before inbox admission.
-  agent.ctx.on(
+  scope.on(
     'agent/pre-step',
     async (payload, next) => {
       if (payload.agent !== agent) return next()

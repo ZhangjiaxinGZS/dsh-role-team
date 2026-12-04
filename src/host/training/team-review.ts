@@ -1,3 +1,4 @@
+import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { JsonSchemaNode } from '@deepseek-ai/dsh-tools'
 import type { Message } from '@deepseek-ai/dsh-llm'
@@ -178,7 +179,7 @@ async function overview(team: TeamRuntime, runId: string, roleId: string, signal
     seats: roster, ...(tasks.size && { taskBoard: { total: tasks.size, tasks: [...tasks.values()].slice(0, 20) } }) }
 }
 
-export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Training) {
+export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Training, scope: Context = agent.ctx) {
   const grants = new Map<string, Principal | undefined>()
   function observe(e: SessionEvent) {
     if (e.type !== 'user/message' || e.surfaceOp !== 'append' || e.sourceEventSeqs?.length) return
@@ -193,7 +194,7 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
       }
     }
   }
-  agent.ctx.on('session/event', (session, e) => { if (session === agent.session && session.isOwnSeq(e.seq)) observe(e) })
+  scope.on('session/event', (session, e) => { if (session === agent.session && session.isOwnSeq(e.seq)) observe(e) })
   if (agent.session.firstLiveSeq > agent.session.inheritedEventCount) {
     await withEvents(team, row.sessionId, (events, start) => {
       for (let i = start; i < events.length; i++) observe(events[i])
@@ -202,7 +203,7 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
   const english = row.locale === 'en'
   for (const name of ['inspect_team_overview', 'read_team_transcript'] as const) {
     const overviewTool = name === 'inspect_team_overview'
-    agent.ctx.tools.register({ name,
+    scope.tools.register({ name,
       description: overviewTool ? 'Inspect all seats, generations, brief and tasks in a team explicitly mentioned by the user (read only).'
         : 'Read a page of conversation from one seat in a team explicitly mentioned by the user. Defaults to its leader and current generation; fromTurn is 1-based, limit is 1–15. Pass tail: true (without fromTurn) to read the most recent limit turns directly.',
       parameters: { ...z.toJSONSchema(overviewTool ? overviewInput : transcriptInput) },

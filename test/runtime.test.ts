@@ -118,7 +118,7 @@ class Adapter extends LlmAdapter {
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
 }
-let folder: string, cwd: string, ctx: Context, service: RoleTeam, model: Adapter
+let folder: string, cwd: string, ctx: Context, service: RoleTeam, model: Adapter, pluginFiber: ReturnType<Context['plugin']>
 const roleId = 'reviewer'
 const routing = { when: 'Checking fixtures', load: 'always' as const }
 const memoryFields = { ...routing, title: 'Fixture note' }
@@ -163,7 +163,8 @@ async function boot() {
   model = new Adapter()
   ctx.llm.registerAdapter(['fixture'], model)
   const pkg = await import('dsh-role-team')
-  await ctx.plugin(pkg.default, { roleStoreDir: join(folder, 'roles') })
+  pluginFiber = ctx.plugin(pkg.default, { roleStoreDir: join(folder, 'roles') })
+  await pluginFiber
   service = ctx.roleTeam
   for (const name of [
     'mcp__chrome-devtools__list_pages',
@@ -3510,4 +3511,60 @@ it('anchors shared tool/MCP capability in static system prompt without busting p
   await prompt(root.id, 'Post-upgrade turn 2')
   expect(policyNotices).toHaveLength(3)
   expect(JSON.stringify(policyNotices[2])).toContain('默认不替代专责成员亲自下场执行')
+})
+
+it('cleanly detaches old hooks and reattaches live team and training agents across plugin hot-reload without closed-domain errors', async () => {
+  const { run } = await newTeam('Hot reload continuity')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const specialist = await service.addMember({ runId: run.runId, roleId, displayName: 'Specialist' })
+  await service.saveTeamBrief({ runId: run.runId, text: 'Ship v0.4.5 cleanly', expectedHash: null })
+  const training = await service.openTraining({ roleId, locale: 'zh' })
+
+  const notices: SessionEvent[] = []
+  const errors: SessionEvent[] = []
+  ctx.on('session/event', (session, event) => {
+    if (session.id === root.id && event.type === 'user/message' &&
+      (event.data.source.kind === 'team-brief' || event.data.source.kind === 'team-policy')) {
+      notices.push(event)
+    }
+    if (event.type === 'turn/end' && event.data.reason.kind === 'error') errors.push(event)
+  })
+
+  await prompt(root.id, 'Before hot-reload')
+  await prompt(training.sessionId, 'Training before hot-reload')
+  const noticesBeforeReload = notices.length
+  expect(noticesBeforeReload).toBe(2)
+
+  // Simulate DSH in-place plugin upgrade: dispose old plugin fiber while agents remain live, then load plugin again.
+  await pluginFiber.dispose()
+
+  const pkg = await import('dsh-role-team')
+  pluginFiber = ctx.plugin(pkg.default, { roleStoreDir: join(folder, 'roles') })
+  await pluginFiber
+  service = ctx.roleTeam
+
+  // Verify tool resolution on live leader agent succeeds with zero closed-domain errors and keeps interrupt_agent + brief tools.
+  const resolved = await ctx.tools.resolve({
+    agent: root,
+    modelSelection: { provider: 'fixture', model: 'fixture' },
+    signal: new AbortController().signal,
+  })
+  try {
+    expect(resolved.view(root).has('interrupt_agent')).toBe(true)
+    expect(resolved.view(root).has('read_team_brief')).toBe(true)
+    expect(resolved.view(root).has('update_team_brief')).toBe(true)
+  } finally {
+    resolved.dispose()
+  }
+
+  // Send follow-up messages directly into the already-live leader and training sessions after reload.
+  await prompt(root.id, 'After hot-reload')
+  await prompt(training.sessionId, 'Training after hot-reload')
+
+  expect(errors).toHaveLength(0)
+  // Previously-seen brief and policy hashes must survive hot-reload without duplicate re-injection.
+  expect(notices).toHaveLength(noticesBeforeReload)
+  // Live specialist seat remains addressable and active.
+  const reloadedTeam = await service.getTeam({ runId: run.runId })
+  expect(reloadedTeam.seats.some((s) => s.seatId === specialist.seatId && s.status === 'active')).toBe(true)
 })

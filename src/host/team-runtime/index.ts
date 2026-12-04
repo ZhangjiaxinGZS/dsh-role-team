@@ -1,3 +1,4 @@
+import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-compaction'
 import { randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -71,12 +72,51 @@ export class TeamRuntime {
   private readonly queue = new Map<string, Promise<unknown>>()
   private readonly restoringModel = new Set<string>()
   private readonly cache = new Map<string, Snapshot>()
+  private readonly attachments = new Map<SessionId, Fiber>()
+  private disposed = false
+  private disposing?: Promise<void>
   constructor(
     readonly index: Index,
     readonly roles: RoleStore,
     readonly native: NativeTeam,
   ) {
     this.training = new TrainingRuntime(index, roles, native)
+  }
+  dispose() {
+    return (this.disposing ??= (async () => {
+      this.disposed = true
+      const detachAll = async () => {
+        const fibers = [...this.attachments.values()]
+        this.attachments.clear()
+        await Promise.all(fibers.map((fiber) => fiber.dispose()))
+      }
+      await detachAll()
+      while (this.queue.size) {
+        await Promise.allSettled([...this.queue.values()])
+      }
+      await detachAll()
+    })())
+  }
+  private async mountScoped(agent: Agent, setup: (scope: Context) => void | Promise<void>) {
+    if (this.disposed || this.attachments.has(agent.id)) return
+    let settled = false
+    const fiber = agent.ctx.plugin(async (scope) => {
+      scope.effect(() => () => {
+        if (this.attachments.get(agent.id) === fiber) this.attachments.delete(agent.id)
+      })
+      await setup(scope)
+    })
+    this.attachments.set(agent.id, fiber)
+    try {
+      await fiber
+      if (this.disposed) return
+      settled = true
+    } finally {
+      if (!settled) {
+        if (this.attachments.get(agent.id) === fiber) this.attachments.delete(agent.id)
+        await fiber.dispose()
+      }
+    }
   }
   async ordered<T>(key: string, work: () => Promise<T>): Promise<T> {
     const previous = this.queue.get(key)
@@ -649,7 +689,9 @@ export class TeamRuntime {
             this.index.runs.get(owner.runId)?.status === 'active'
         }
         if (!active()) throw new Error('Member generation is unavailable')
-        isolate(agent, this.roles.root, active, this.active(owner.runId).locale, 'member')
+        await this.mountScoped(agent, (scope) => {
+          isolate(agent, this.roles.root, active, this.active(owner.runId).locale, 'member', scope)
+        })
         return
       }
       if (header.delegationDepth === 1) return
@@ -658,18 +700,51 @@ export class TeamRuntime {
     }
     if (header.parentSession?.startsWith('rt-')) throw new Error('Managed session has no current binding')
   }
-  async attach(agent: Agent) {
+  attach(agent: Agent) {
+    return this.ordered('attach/' + agent.id, () => this.attachOne(agent))
+  }
+  async reattachLive() {
+    const { agents, subagents } = this.native.ctx
+    const ids = new Set<string>([
+      ...this.index.training.list().map((t) => t.sessionId),
+      ...this.index.generations.list().map((g) => g.sessionId),
+      ...this.index.runs.list().map((r) => r.rootSessionId),
+      ...this.index.seats
+        .list()
+        .flatMap((s) => [s.currentSessionId, ...(s.reset ? [s.reset.sessionId] : [])]),
+    ])
+    for (const id of ids) {
+      const live = agents.get(id as SessionId)
+      if (live) await this.attach(live)
+    }
+    for (const run of this.index.runs.list()) {
+      if (run.status !== 'active') continue
+      const root = agents.get(run.rootSessionId as SessionId)
+      if (!root) continue
+      const descendants = await subagents.listDescendants(root.id).catch(() => [])
+      for (const entry of descendants) {
+        const live = agents.get(entry.id)
+        if (live) await this.attach(live)
+      }
+    }
+  }
+  private async attachOne(agent: Agent) {
+    if (this.attachments.has(agent.id)) return
     const { index } = this
     const training = index.training.list().find((t) => t.sessionId === agent.id)
     if (training) {
-      isolate(
-        agent,
-        this.roles.root,
-        () => this.training.current(training.roleId).some((t) => t.trainingId === training.trainingId),
-        training.locale,
-      )
-      agent.ctx.systemPrompt.suppressRuntimeContext()
-      await this.training.install(agent, training, this)
+      await this.mountScoped(agent, async (scope) => {
+        isolate(
+          agent,
+          this.roles.root,
+          () => this.training.current(training.roleId).some((t) => t.trainingId === training.trainingId),
+          training.locale,
+          undefined,
+          scope,
+        )
+        scope.systemPrompt.suppressRuntimeContext()
+        await this.training.install(agent, training, this, scope)
+      })
       await this.restoreModel(agent, training.roleId, this.roles.published(training.roleId)?.role.meta.defaultModel)
       return
     }
@@ -709,95 +784,6 @@ export class TeamRuntime {
         agent,
         this.getTeam(seat.runId).run.permissionPreset,
       )
-    agent.ctx.on(
-      'agent/pre-step',
-      async (payload, next) => {
-        if (
-          payload.agent === agent &&
-          payload.turn === 1 &&
-          payload.step === 1 &&
-          this.native.consumeSilentBoot(agent.id, payload.messages)
-        )
-          return { kind: 'enter', messages: [] }
-        return next()
-      },
-      { prepend: true },
-    )
-    isolate(agent, this.roles.root, active, run.locale, seat.parentSeatId ? 'member' : 'leader')
-    installInterrupt(this, agent, seat, run.locale === 'en')
-    this.briefs.install(agent, seat.runId, !seat.parentSeatId, agent.ctx, run.locale ?? 'zh')
-    if (!seat.parentSeatId) agent.ctx.inject(['schedule'], scope => this.schedules.install(agent, seat.runId, scope))
-    agent.ctx.on('tools/pre-execute', async (exec, next) => {
-      if (exec.agent !== agent) return next()
-      if (seat.parentSeatId)
-        this.native.followPermission(
-          run.rootSessionId,
-          agent,
-          this.getTeam(seat.runId).run.permissionPreset,
-        )
-      const args = exec.arguments as { agent?: unknown; owner?: unknown }
-      const target =
-        exec.name === 'send_message'
-          ? args.agent
-          : exec.name === 'team_task_update'
-            ? args.owner
-            : undefined
-      if (typeof target === 'string') {
-        const id = await this.native.ctx.subagents.resolveName(agent, target, exec.signal)
-        const recipient = index.seats
-          .list()
-          .find((s) => s.runId === seat.runId && s.currentSessionId === id)
-        if (recipient?.status !== 'active' || recipient.removing)
-          return {
-            kind: 'deny',
-            reason:
-              run.locale === 'en'
-                ? 'Target is not an active seat in this team'
-                : '目标成员不在当前团队的活跃席位中。',
-          }
-      }
-      return next()
-    })
-    agent.ctx.on('tools/post-execute', async (exec, result, next) => {
-      if (exec.agent !== agent || exec.name !== 'list_agents' || result.isError) return next()
-      const decision = await next()
-      if (decision.kind !== 'accept' || decision.content !== undefined) return decision
-      const entries = decision.value ?? result.value
-      if (!Array.isArray(entries)) return decision
-      const activeAddresses = new Set(this.mentionRoster(seat.runId, seat.seatId).members.map((m) => m.address))
-      const seats = this.getTeam(seat.runId).seats
-      const seatIds = new Set(seats.map((s) => s.seatId))
-      const activeSessions = new Set(
-        seats.filter((s) => s.status === 'active' && !s.removing).map((s) => s.currentSessionId),
-      )
-      const knownSeatSessions = new Set(
-        index.generations.list().filter((g) => seatIds.has(g.seatId)).map((g) => g.sessionId),
-      )
-      const kept = []
-      for (const item of entries) {
-        if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.name !== 'string') {
-          kept.push(item)
-          continue
-        }
-        const name = item.name
-        if (name === 'lead' || activeAddresses.has(name)) {
-          kept.push(item)
-          continue
-        }
-        const resolved = await this.native.ctx.subagents
-          .resolveName(agent, name, exec.signal)
-          .catch(() => undefined)
-        const id = resolved ?? name
-        if (this.native.isArchived(id) || (knownSeatSessions.has(id) && !activeSessions.has(id))) continue
-        kept.push(item)
-      }
-      if (kept.length === entries.length) return decision
-      return {
-        kind: 'accept',
-        value: kept,
-        ...(decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {}),
-      }
-    })
     const generation =
       seat.reset?.sessionId === agent.id ? seat.currentGeneration + 1 : seat.currentGeneration
     const history = index.generations.get(generationKey(seat.seatId, generation))
@@ -805,128 +791,230 @@ export class TeamRuntime {
     await this.snapshot(seat.roleId, seat.adoptedRoleRev)
     await this.snapshot(seat.roleId, seat.adoptedMemoryRev)
     if (seat.reset) await this.snapshot(seat.roleId, seat.reset.revision)
-    let frozen:
-      | { turn: number | undefined; role: Snapshot; memory: Snapshot; adopting: boolean }
-      | undefined
-    const view = () => {
-      const turn = agent.ctx.get('agents')?.turnBoundaryOf(agent.session).lastTurn
-      if (frozen && (turn === undefined || frozen.turn === turn)) return frozen
-      const row = current()
-      const replacement = row.reset?.sessionId === agent.id ? row.reset.revision : undefined
-      const published = replacement === undefined ? this.roles.published(row.roleId) : undefined
-      if (published) this.cache.set(row.roleId + '/' + published.publishedRevision, published)
-      const read = (revision: number) => {
-        const s = this.cache.get(row.roleId + '/' + revision)
-        if (!s) throw new Error('Required role snapshot is unavailable')
-        return s
-      }
-      const role = published ?? read(replacement ?? row.adoptedRoleRev),
-        memory = published ?? read(replacement ?? row.adoptedMemoryRev)
-      return (frozen = {
-        turn,
-        role,
-        memory,
-        adopting: replacement === undefined,
-      })
-    }
-    const memories = installMemoryLayering(agent, () => view().memory, run.locale ?? 'zh')
-    agent.ctx.systemPrompt.suppressRuntimeContext()
-    installRolePrompt(agent, () =>
-      [
-        run.locale === 'en' ? 'Work and reply in English.' : '请用中文协作、报到并回复用户。',
-        view().role.role.meta.name,
-        view().role.role.meta.summary,
-        view().role.role.body,
-        run.locale === 'en'
-          ? 'Match role-team:RUN/SEAT by stable seat ID. Clarify unclear, absent or foreign @names. /all or @Everyone means all active seats. Mentions and board entries alone send nothing. Team members share the same workspace and host-configured tools and MCP servers; leaders follow the active <team-leader-policy>. Do your part. When delivering your final result to your direct parent, put the complete report in your final reply and stop—the host delivers it to your direct parent automatically, so do not also send_message them. Use send_message only for immediate action: assignments, peer handoffs, blocker decisions, or agreed sample/milestone approvals (use exact addresses, lead for leader). Hand off only to the next actor without copying parent or lead, and keep your closing note brief after a peer handoff. Never wake a stopped seat just to acknowledge. Relay user changes immediately to all affected seats, even those needing to resume. Never interrupt normal progress. Use interrupt_agent on one affected descendant only when the user stops or redirects its current work, or it is clearly off track or stuck. Send revised instructions directly with send_message.'
-          : 'role-team:团队ID/席位ID 按花名册稳定 ID 匹配。@名 重名、缺席或跨队先澄清。/all 或 @全体成员 指全体活跃席位。标签与板项不投递。团队成员共享同一工作目录及宿主已配置的工具与 MCP 服务；队长遵循当前 <team-leader-policy> 协作策略。承担本职；向直接上级交付最终结果时，直接把完整终稿作为本轮最终回复并停工，宿主会自动送达直接上级，勿再额外用 send_message 重复发送。仅需对方立即行动时才用 send_message 按准确 address 派单、同级交接、遇阻裁决或约定的校样/阶段审批（队长用 lead）。同级交接只发给接棒者、本轮不抄送上级或队长，交接后收尾回复保持简短。勿用“收到”“谢谢”唤醒已停工席位。用户改令立即通知每位受影响成员，包括需复工者。正常推进严禁打断；仅当用户叫停、改向使在途工作作废，或成员明显跑偏、卡死时，用 interrupt_agent 停止单个受影响下属，直接用 send_message 发送新指令。',
-        run.locale === 'en'
-          ? 'Send scheduling requests to lead. Only the leader manages schedules. Before creating one, confirm time, zone, frequency and exact instructions explicitly with the user. On delivery execute the confirmed work and delegate as needed without rescheduling it.'
-          : '定时或延时需求交队长。仅队长管理定时任务，创建前须就时间、时区、频率和具体指令获用户明确确认。定时投递后执行已确认的任务，按需委派，不得据此再次排程。',
-        run.locale === 'en'
-          ? 'Use the shared task board only when multi-stage or dependent work needs tracking (leaders and subteam leads create board tasks; others need authorization); direct single-step assignments do not need board tasks. Only when your assignment actually references or owns a board item, read its latest revision before stopping and use team_task_update complete when done or release when blocked so stopped work never stays in_progress; otherwise skip polling the board and report directly. Mark only existing matching todo_write entries completed or pending, keeping others. Give lead the artifact location or failure reference, evidence against acceptance criteria (data, result or exact error), open issues, risks and next step. Leaders check the latest member reports and completion notices before reconciling stale items or reassigning. Await running members’ final reports or settlement without nudging. Follow up only when all relevant seats are inactive and delivery is missing.'
-          : '仅当多阶段、有依赖或长程协作需要跟踪进度时，由队长或子队负责人建任务板拆解（其他成员仅获授权才建单）；单轮直派可直接派工。仅当本次任务实际涉及或归属了任务板条目时，停工前再读取最新修订号，用 team_task_update 在完成时 complete、遇阻时 release，不能留在 in_progress；未建单时无需空查任务板，直接汇报。仅当 todo_write 已有对应项才标为 completed 或 pending，保留其余项。向队长汇报时附上产物位置或失败记录引用、对照验收项的依据（数据、核对结果或原样错误）、未决项、风险与下一步。队长先核对最新成员汇报与结束通知，再核实滞后板项或重新分派。成员仍在运行就等结束通知或终态汇报，不催促。仅相关成员均已停工且缺交付才追问。',
-        run.locale === 'en'
-          ? `All members can read_team_brief. Only the leader and user may update_team_brief. ${briefContents.en} Changes sync incrementally. The user’s latest direct instruction takes precedence.`
-          : `团队简报：成员可用 read_team_brief 查看，仅队长和用户可用 update_team_brief 更新。${briefContents.zh} 变更增量同步，以用户最新直接指令为准。`,
-        JSON.stringify({ ...this.mentionRoster(run.runId, seat.seatId), selfSeatId: seat.seatId }),
-      ].join('\n'),
-    )
-    agent.ctx.systemPrompt.context({
-      name: 'role-team-memory',
-      order: 0,
-      required: true,
-      interpolate: false,
-      text: () => [memories.context(), history.handoffNote].filter(Boolean).join('\n\n'),
-    })
-    agent.ctx.on('agent/pre-step', async (payload, next) => {
-      if (payload.agent !== agent) return next()
-      memories.refresh()
-      const decision = await next()
-      const selected = view()
-      const rev = selected.role.publishedRevision
-      const row = current()
-      const needsAdoption =
-        row.adoptedRoleRev < rev ||
-        row.adoptedMemoryRev < rev ||
-        row.pendingRoleRev != null ||
-        row.pendingMemoryRev != null ||
-        row.approved != null
-      if (decision.kind === 'enter' && selected.adopting && needsAdoption)
-        await index.seats.update(seat.seatId, (s) =>
-          s.status === 'active' && s.currentSessionId === agent.id && s.adoptedRoleRev <= rev
-            ? {
-                ...s,
-                adoptedRoleRev: rev,
-                adoptedMemoryRev: rev,
-                approved: undefined,
-                pendingRoleRev: null,
-                pendingMemoryRev: null,
-              }
-            : s,
-        )
-      if (decision.kind === 'enter') {
-        await this.queue.get('seen/' + agent.id)
-        const brief = await this.briefs.read(seat.runId)
-        const gen = index.generations.get(generationKey(seat.seatId, generation))
-        const notices = []
-        if ((brief?.hash ?? null) !== (gen?.seenBriefHash ?? null))
-          notices.push(briefNotice(brief, run.locale === 'en'))
-        const team = this.getTeam(seat.runId)
-        if (team.run.status === 'active' && team.seats.some(other => other.status === 'active' &&
-          other.seatId !== seat.seatId && (!row.parentSeatId || other.parentSeatId === seat.seatId))) {
-          const notice = policyNotice(team.run, gen?.seenPolicyHash)
-          if (notice) notices.push(notice)
+    await this.mountScoped(agent, (scope) => {
+      scope.on(
+        'agent/pre-step',
+        async (payload, next) => {
+          if (
+            payload.agent === agent &&
+            payload.turn === 1 &&
+            payload.step === 1 &&
+            this.native.consumeSilentBoot(agent.id, payload.messages)
+          )
+            return { kind: 'enter', messages: [] }
+          return next()
+        },
+        { prepend: true },
+      )
+      isolate(agent, this.roles.root, active, run.locale, seat.parentSeatId ? 'member' : 'leader', scope)
+      installInterrupt(this, agent, seat, run.locale === 'en', scope)
+      this.briefs.install(agent, seat.runId, !seat.parentSeatId, scope, run.locale ?? 'zh')
+      if (!seat.parentSeatId) scope.inject(['schedule'], scheduleScope => this.schedules.install(agent, seat.runId, scheduleScope))
+      scope.on('tools/pre-execute', async (exec, next) => {
+        if (exec.agent !== agent) return next()
+        if (seat.parentSeatId)
+          this.native.followPermission(
+            run.rootSessionId,
+            agent,
+            this.getTeam(seat.runId).run.permissionPreset,
+          )
+        const args = exec.arguments as { agent?: unknown; owner?: unknown }
+        const target =
+          exec.name === 'send_message'
+            ? args.agent
+            : exec.name === 'team_task_update'
+              ? args.owner
+              : undefined
+        if (typeof target === 'string') {
+          const id = await this.native.ctx.subagents.resolveName(agent, target, exec.signal)
+          const recipient = index.seats
+            .list()
+            .find((s) => s.runId === seat.runId && s.currentSessionId === id)
+          if (recipient?.status !== 'active' || recipient.removing)
+            return {
+              kind: 'deny',
+              reason:
+                run.locale === 'en'
+                  ? 'Target is not an active seat in this team'
+                  : '目标成员不在当前团队的活跃席位中。',
+            }
         }
-        const removed = this.removedMembers(seat.runId)
-        if (removed.length) {
-          const seen = new Set(gen?.seenRemovedIds ?? [])
-          const unseen = removed.filter((m) => !seen.has(m.seatId))
-          if (unseen.length) {
-            if (agent.session.requestHeader()) {
-              notices.push(removedNotice(unseen, run.locale === 'en'))
-            } else {
-              const allIds = [...new Set([...seen, ...unseen.map((m) => m.seatId)])]
-              await this.ordered('seen/' + agent.id, () =>
-                index.generations.update(generationKey(seat.seatId, generation), (g) => ({
-                  ...g,
-                  seenRemovedIds: allIds,
-                })),
-              )
+        return next()
+      })
+      scope.on('tools/post-execute', async (exec, result, next) => {
+        if (exec.agent !== agent || exec.name !== 'list_agents' || result.isError) return next()
+        const decision = await next()
+        if (decision.kind !== 'accept' || decision.content !== undefined) return decision
+        const entries = decision.value ?? result.value
+        if (!Array.isArray(entries)) return decision
+        const activeAddresses = new Set(this.mentionRoster(seat.runId, seat.seatId).members.map((m) => m.address))
+        const seats = this.getTeam(seat.runId).seats
+        const seatIds = new Set(seats.map((s) => s.seatId))
+        const activeSessions = new Set(
+          seats.filter((s) => s.status === 'active' && !s.removing).map((s) => s.currentSessionId),
+        )
+        const knownSeatSessions = new Set(
+          index.generations.list().filter((g) => seatIds.has(g.seatId)).map((g) => g.sessionId),
+        )
+        const kept = []
+        for (const item of entries) {
+          if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.name !== 'string') {
+            kept.push(item)
+            continue
+          }
+          const name = item.name
+          if (name === 'lead' || activeAddresses.has(name)) {
+            kept.push(item)
+            continue
+          }
+          const resolved = await this.native.ctx.subagents
+            .resolveName(agent, name, exec.signal)
+            .catch(() => undefined)
+          const id = resolved ?? name
+          if (this.native.isArchived(id) || (knownSeatSessions.has(id) && !activeSessions.has(id))) continue
+          kept.push(item)
+        }
+        if (kept.length === entries.length) return decision
+        return {
+          kind: 'accept',
+          value: kept,
+          ...(decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {}),
+        }
+      })
+      let frozen:
+        | { turn: number | undefined; role: Snapshot; memory: Snapshot; adopting: boolean }
+        | undefined
+      const view = () => {
+        const turn = scope.get('agents')?.turnBoundaryOf(agent.session).lastTurn
+        if (frozen && (turn === undefined || frozen.turn === turn)) return frozen
+        const row = current()
+        const replacement = row.reset?.sessionId === agent.id ? row.reset.revision : undefined
+        const published = replacement === undefined ? this.roles.published(row.roleId) : undefined
+        if (published) this.cache.set(row.roleId + '/' + published.publishedRevision, published)
+        const read = (revision: number) => {
+          const s = this.cache.get(row.roleId + '/' + revision)
+          if (!s) throw new Error('Required role snapshot is unavailable')
+          return s
+        }
+        const role = published ?? read(replacement ?? row.adoptedRoleRev),
+          memory = published ?? read(replacement ?? row.adoptedMemoryRev)
+        return (frozen = {
+          turn,
+          role,
+          memory,
+          adopting: replacement === undefined,
+        })
+      }
+      const memories = installMemoryLayering(agent, () => view().memory, run.locale ?? 'zh', scope)
+      scope.systemPrompt.suppressRuntimeContext()
+      installRolePrompt(
+        agent,
+        () =>
+          [
+            run.locale === 'en' ? 'Work and reply in English.' : '请用中文协作、报到并回复用户。',
+            view().role.role.meta.name,
+            view().role.role.meta.summary,
+            view().role.role.body,
+            run.locale === 'en'
+              ? 'Match role-team:RUN/SEAT by stable seat ID. Clarify unclear, absent or foreign @names. /all or @Everyone means all active seats. Mentions and board entries alone send nothing. Team members share the same workspace and host-configured tools and MCP servers; leaders follow the active <team-leader-policy>. Do your part. When delivering your final result to your direct parent, put the complete report in your final reply and stop—the host delivers it to your direct parent automatically, so do not also send_message them. Use send_message only for immediate action: assignments, peer handoffs, blocker decisions, or agreed sample/milestone approvals (use exact addresses, lead for leader). Hand off only to the next actor without copying parent or lead, and keep your closing note brief after a peer handoff. Never wake a stopped seat just to acknowledge. Relay user changes immediately to all affected seats, even those needing to resume. Never interrupt normal progress. Use interrupt_agent on one affected descendant only when the user stops or redirects its current work, or it is clearly off track or stuck. Send revised instructions directly with send_message.'
+              : 'role-team:团队ID/席位ID 按花名册稳定 ID 匹配。@名 重名、缺席或跨队先澄清。/all 或 @全体成员 指全体活跃席位。标签与板项不投递。团队成员共享同一工作目录及宿主已配置的工具与 MCP 服务；队长遵循当前 <team-leader-policy> 协作策略。承担本职；向直接上级交付最终结果时，直接把完整终稿作为本轮最终回复并停工，宿主会自动送达直接上级，勿再额外用 send_message 重复发送。仅需对方立即行动时才用 send_message 按准确 address 派单、同级交接、遇阻裁决或约定的校样/阶段审批（队长用 lead）。同级交接只发给接棒者、本轮不抄送上级或队长，交接后收尾回复保持简短。勿用“收到”“谢谢”唤醒已停工席位。用户改令立即通知每位受影响成员，包括需复工者。正常推进严禁打断；仅当用户叫停、改向使在途工作作废，或成员明显跑偏、卡死时，用 interrupt_agent 停止单个受影响下属，直接用 send_message 发送新指令。',
+            run.locale === 'en'
+              ? 'Send scheduling requests to lead. Only the leader manages schedules. Before creating one, confirm time, zone, frequency and exact instructions explicitly with the user. On delivery execute the confirmed work and delegate as needed without rescheduling it.'
+              : '定时或延时需求交队长。仅队长管理定时任务，创建前须就时间、时区、频率和具体指令获用户明确确认。定时投递后执行已确认的任务，按需委派，不得据此再次排程。',
+            run.locale === 'en'
+              ? 'Use the shared task board only when multi-stage or dependent work needs tracking (leaders and subteam leads create board tasks; others need authorization); direct single-step assignments do not need board tasks. Only when your assignment actually references or owns a board item, read its latest revision before stopping and use team_task_update complete when done or release when blocked so stopped work never stays in_progress; otherwise skip polling the board and report directly. Mark only existing matching todo_write entries completed or pending, keeping others. Give lead the artifact location or failure reference, evidence against acceptance criteria (data, result or exact error), open issues, risks and next step. Leaders check the latest member reports and completion notices before reconciling stale items or reassigning. Await running members’ final reports or settlement without nudging. Follow up only when all relevant seats are inactive and delivery is missing.'
+              : '仅当多阶段、有依赖或长程协作需要跟踪进度时，由队长或子队负责人建任务板拆解（其他成员仅获授权才建单）；单轮直派可直接派工。仅当本次任务实际涉及或归属了任务板条目时，停工前再读取最新修订号，用 team_task_update 在完成时 complete、遇阻时 release，不能留在 in_progress；未建单时无需空查任务板，直接汇报。仅当 todo_write 已有对应项才标为 completed 或 pending，保留其余项。向队长汇报时附上产物位置或失败记录引用、对照验收项的依据（数据、核对结果或原样错误）、未决项、风险与下一步。队长先核对最新成员汇报与结束通知，再核实滞后板项或重新分派。成员仍在运行就等结束通知或终态汇报，不催促。仅相关成员均已停工且缺交付才追问。',
+            run.locale === 'en'
+              ? `All members can read_team_brief. Only the leader and user may update_team_brief. ${briefContents.en} Changes sync incrementally. The user’s latest direct instruction takes precedence.`
+              : `团队简报：成员可用 read_team_brief 查看，仅队长和用户可用 update_team_brief 更新。${briefContents.zh} 变更增量同步，以用户最新直接指令为准。`,
+            JSON.stringify({ ...this.mentionRoster(run.runId, seat.seatId), selfSeatId: seat.seatId }),
+          ].join('\n'),
+        scope,
+      )
+      scope.systemPrompt.context({
+        name: 'role-team-memory',
+        order: 0,
+        required: true,
+        interpolate: false,
+        text: () => [memories.context(), history.handoffNote].filter(Boolean).join('\n\n'),
+      })
+      scope.on('agent/pre-step', async (payload, next) => {
+        if (payload.agent !== agent) return next()
+        memories.refresh()
+        const decision = await next()
+        const selected = view()
+        const rev = selected.role.publishedRevision
+        const row = current()
+        const needsAdoption =
+          row.adoptedRoleRev < rev ||
+          row.adoptedMemoryRev < rev ||
+          row.pendingRoleRev != null ||
+          row.pendingMemoryRev != null ||
+          row.approved != null
+        if (decision.kind === 'enter' && selected.adopting && needsAdoption)
+          await index.seats.update(seat.seatId, (s) =>
+            s.status === 'active' && s.currentSessionId === agent.id && s.adoptedRoleRev <= rev
+              ? {
+                  ...s,
+                  adoptedRoleRev: rev,
+                  adoptedMemoryRev: rev,
+                  approved: undefined,
+                  pendingRoleRev: null,
+                  pendingMemoryRev: null,
+                }
+              : s,
+          )
+        if (decision.kind === 'enter') {
+          await this.queue.get('seen/' + agent.id)
+          const brief = await this.briefs.read(seat.runId)
+          const gen = index.generations.get(generationKey(seat.seatId, generation))
+          const notices = []
+          if ((brief?.hash ?? null) !== (gen?.seenBriefHash ?? null))
+            notices.push(briefNotice(brief, run.locale === 'en'))
+          const team = this.getTeam(seat.runId)
+          if (team.run.status === 'active' && team.seats.some(other => other.status === 'active' &&
+            other.seatId !== seat.seatId && (!row.parentSeatId || other.parentSeatId === seat.seatId))) {
+            const notice = policyNotice(team.run, gen?.seenPolicyHash)
+            if (notice) notices.push(notice)
+          }
+          const removed = this.removedMembers(seat.runId)
+          if (removed.length) {
+            const seen = new Set(gen?.seenRemovedIds ?? [])
+            const unseen = removed.filter((m) => !seen.has(m.seatId))
+            if (unseen.length) {
+              if (agent.session.requestHeader()) {
+                notices.push(removedNotice(unseen, run.locale === 'en'))
+              } else {
+                const allIds = [...new Set([...seen, ...unseen.map((m) => m.seatId)])]
+                await this.ordered('seen/' + agent.id, () =>
+                  index.generations.update(generationKey(seat.seatId, generation), (g) => ({
+                    ...g,
+                    seenRemovedIds: allIds,
+                  })),
+                )
+              }
             }
           }
+          if (
+            notices.length ||
+            decision.messages.some(
+              (m) =>
+                m.source.kind === 'team-brief' ||
+                m.source.kind === 'team-roster' ||
+                m.source.kind === 'team-policy',
+            )
+          ) {
+            const messages = decision.messages.filter(
+              (m) =>
+                m.source.kind !== 'team-brief' &&
+                m.source.kind !== 'team-roster' &&
+                m.source.kind !== 'team-policy',
+            )
+            return { ...decision, messages: [...messages, ...notices] }
+          }
         }
-        if (
-          notices.length ||
-          decision.messages.some((m) => m.source.kind === 'team-brief' || m.source.kind === 'team-roster')
-        ) {
-          const messages = decision.messages.filter(
-            (m) => m.source.kind !== 'team-brief' && m.source.kind !== 'team-roster',
-          )
-          return { ...decision, messages: [...messages, ...notices] }
-        }
-      }
-      return decision
+        return decision
+      })
     })
   }
 }
