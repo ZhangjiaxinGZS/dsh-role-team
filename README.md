@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?color=4f46e5&label=npm" alt="npm version" /></a>
-  <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.3"><img src="https://img.shields.io/github/v/release/ZhangjiaxinGZS/dsh-role-team?color=059669" alt="GitHub Release" /></a>
+  <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.4"><img src="https://img.shields.io/github/v/release/ZhangjiaxinGZS/dsh-role-team?color=059669" alt="GitHub Release" /></a>
   <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/ZhangjiaxinGZS/dsh-role-team/release.yml?branch=main&label=CI" alt="CI Status" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
 </p>
@@ -71,10 +71,11 @@ title: 禁止破坏已有导出字段
 
 ---
 
-### 核心能力一览（`v0.4.3`）
+### 核心能力一览（`v0.4.4`）
 
 - **角色库与 1 对 1 培养**：像带新人一样在对话中打磨角色，保存前支持逐行 Diff 预览与最近 10 个版本一键恢复；可为每个角色预设默认模型和权限档位。
 - **团队工作台（单栏 / 多栏并发）**：按需拉入队长与多位专家，用 `@成员` 点名协作；支持团队内联重命名、软移除空闲成员（不唤醒在岗成员）、队长精准单目标中断（`interrupt_agent`）与席位一键回流培养。
+- **优先委派与共享工具边界**：在优先委派模式下，队长默认把可匹配的专项与执行工作分派给花名册中的对应成员（成员共享同一工作目录及宿主已配置的工具与 MCP 服务），仅在无匹配角色、事实快问或用户明确要求亲自执行时才由队长兜底完成。
 - **团队面板三件套**：共享简报（增量同步保缓存）、共享任务板（按需用于多阶段依赖跟踪）、定时任务。
 - **低噪声、低内耗运行**：新成员静默入队（零开场寒暄消耗）、聊天区隐藏宿主静默同步卡片（轨迹视图与右侧面板仍全量可审计）、多层团队按上下级关系折叠例行汇报。
 
@@ -122,14 +123,14 @@ dsh plugin --profile web add dsh-role-team
 
 #### 方式二：从 GitHub Release 离线安装
 
-从 [v0.4.3 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.3) 下载压缩包与校验文件，放在固定目录后执行：
+从 [v0.4.4 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.4) 下载压缩包与校验文件，放在固定目录后执行：
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-dsh plugin --profile web add "$PWD/dsh-role-team-0.4.3.tgz"
+dsh plugin --profile web add "$PWD/dsh-role-team-0.4.4.tgz"
 
 # macOS Desktop
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.4.3.tgz"
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.4.4.tgz"
 ```
 
 #### 3 步开始用
@@ -159,10 +160,10 @@ Working with AI on real, multi-week projects usually hits three walls:
 | Mid-project spec changes | Busts system prompt cache | Manual re-briefing | **Append-only brief sync that preserves prompt cache prefix** |
 | Post-task continuous improvement | Hard to capture | No feedback loop | **One-click seat-to-library coaching roundtrip** |
 
-### Key Features (`v0.4.3`)
+### Key Features (`v0.4.4`)
 
 - **Plain-text role library & 1-on-1 coaching**: Save roles (`role.md`) and lessons (`memories/*.md`) under `~/.dsh-role-team/roles/` with diff confirmation, 10-revision history, and per-role default model/permission presets.
-- **Multi-pane team workspace**: Run single-pane or side-by-side conversations, mention members with `@name`, rename teams inline, soft-remove idle seats without waking active ones, interrupt an off-track seat cleanly (`interrupt_agent`), and jump straight from any seat back into role coaching.
+- **Multi-pane team workspace & delegation-first orchestration**: Run single-pane or side-by-side conversations, mention members with `@name`, rename teams inline, soft-remove idle seats without waking active ones, interrupt an off-track seat cleanly (`interrupt_agent`), and jump straight from any seat back into role coaching. In delegation-first mode, leaders prioritize delegating specialist execution to matching roster roles (sharing the same workspace and host tools/MCP servers) and step in directly only when no role covers the task or personal execution is explicitly requested.
 - **Cache-safe collaboration & low overhead**: Append-only shared briefs keep prompt cache hit rates high across revisions (`93.3%` vs `85.2%`, cutting discounted input cost by `34.6%`); zero-LLM silent member admission and converged delivery prompts cut team solve time by up to `37.6%`.
 - **Honest guidance**: Use a single trained role for focused, self-contained tasks (faster and cheaper). Spin up a team when you need domain isolation, independent sign-offs, shared mid-project requirement updates, or parallel work.
 
@@ -171,7 +172,7 @@ Working with AI on real, multi-week projects usually hits three walls:
 Requires **DeepSeek Harness `0.2.2-rc.5` (or compatible `0.2.x`)** and **Node.js `24.9+`**.
 
 - **Registry install**: Enter `dsh-role-team` in DSH **Plugins** and confirm, or run `dsh plugin --profile web add dsh-role-team`.
-- **Offline install**: Download `dsh-role-team-0.4.3.tgz` and `SHA256SUMS.txt` from the [v0.4.3 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.3), verify checksums, and add it to your Web or Desktop profile.
+- **Offline install**: Download `dsh-role-team-0.4.4.tgz` and `SHA256SUMS.txt` from the [v0.4.4 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.4), verify checksums, and add it to your Web or Desktop profile.
 - **Source build**: Run `npm ci && npm run build && npm pack`.
 
 1. Open **Role teams → Roles & training** and create a specialist role.
