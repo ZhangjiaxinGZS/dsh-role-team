@@ -1,193 +1,161 @@
-# dsh-role-team
-
 <p align="center">
-  <strong>像培养真人专家一样培养你的 AI 团队 · Train and run a plain-text AI specialist team in DeepSeek Harness</strong>
+  <img src="docs/assets/hero-banner.svg" alt="dsh-role-team — Plain-Text AI Specialist Teams for DeepSeek Harness" width="100%" />
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?color=4f46e5&label=npm" alt="npm version" /></a>
-  <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.4"><img src="https://img.shields.io/github/v/release/ZhangjiaxinGZS/dsh-role-team?color=059669" alt="GitHub Release" /></a>
-  <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/ZhangjiaxinGZS/dsh-role-team/release.yml?branch=main&label=CI" alt="CI Status" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
+  <strong>English</strong> ·
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="#the-compounding-team-flywheel">Philosophy</a> ·
+  <a href="#four-architectural-pillars">Architecture</a> ·
+  <a href="#measured-impact">Benchmarks</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.4">Releases</a>
 </p>
 
+> **Stop hiring amnesiac AI temps.**
+> Coach domain specialists 1-on-1, store everything they learn in plain Markdown you own, and run multi-role teams that preserve your prompt cache and cut orchestration chatter to zero.
+
 <p align="center">
-  <a href="#中文">中文</a> ·
-  <a href="#english">English</a> ·
-  <a href="#实测效果为什么这样设计有效">实测效果</a> ·
-  <a href="#30-秒安装与上手">快速上手</a> ·
-  <a href="docs/BENCHMARKS.md">完整评测</a> ·
-  <a href="docs/HOST-API.md">开发者与 Host API</a>
+  <img src="docs/assets/product-workbench.svg" alt="dsh-role-team Workbench — Multi-Seat Team Workspace, Plain-Text Role Library, Live Diff Coaching, and Cache-Safe Brief Panel" width="100%" />
 </p>
 
 ---
 
-## 中文
+## The Paradox of AI Collaboration
 
-### 为什么需要 `dsh-role-team`？
+Anyone running real, multi-week projects with AI eventually gets trapped between two walls:
 
-当你真的开始用 AI 做长期项目，通常会撞上三堵墙：
+1. **Amnesia forces repetition** — Every fresh chat forgets your architecture redlines, review standards, and hard-won debugging lessons.
+2. **Single-window bloat degrades quality** — Cramming every discipline's rules into one giant prompt bloats context and causes cross-domain interference.
+3. **Ad-hoc multi-agent frameworks explode in "orchestration tax"** — Split the work across agents and a new failure mode appears: one mid-project requirement change mutates system prompts and busts every agent's KV cache, while boot greetings, empty task-board polls, and duplicate status messages burn half your turns before real work starts.
 
-1. **教过的规矩留不住**：每次开新对话都要重新交代代码风格、审核红线和踩过的坑；
-2. **单窗口越塞越笨越贵**：把所有领域规范都塞进同一个 Agent，上下文越来越长，规则互相打架；
-3. **多 Agent 协作内耗严重**：拉几个 AI 一起干活，需求一改全员缓存失效，还没干活先互相寒暄刷屏。
-
-**`dsh-role-team` 的解法很简单**：像带一支真实团队一样带 AI——**先 1 对 1 把专家教明白，把经验存成你能看能改的 Markdown，干活时按需拉人组队、各自只读与自己相关的经验。**
-
-![工作流总览](docs/assets/workflow-overview.svg)
-
-| 常见问题 | 单个通用 Agent | 临时 Subagent | **`dsh-role-team`** |
-|---|---|---|---|
-| 跨项目复用踩坑经验 | 每次靠手动复制 Prompt | 用完即弃，不沉淀 | **明文 Markdown 经验库，支持 Diff 审核与 10 版回滚** |
-| 规则越来越多，上下文爆炸 | 全量塞进单窗口，互相污染 | 靠临时拼提示词 | **按领域分角色 + 先看任务输入再按需翻经验卡** |
-| 项目做到一半改需求 | 改系统提示词导致缓存失效 | 逐个手动重传 | **共享简报增量追加同步，保住系统前缀 KV 缓存** |
-| 团队干完活复盘迭代 | 很难沉淀成结构化规范 | 无回流通道 | **从席位一键跳转角色库复盘，下一轮自动生效** |
+**The bottleneck isn't model intelligence—it's missing an engineering substrate that turns lessons into reusable plain-text assets and makes multi-role coordination cache-safe and quiet.**
 
 ---
 
-### 你的角色与经验长什么样？（纯明文，可直接用 Git 管理）
+## The Compounding Team Flywheel
 
-所有角色设定和长期经验默认存放在 `~/.dsh-role-team/roles/`，没有任何黑盒数据库，你可以随时在工作台编辑、看 Diff，或者直接用编辑器 / Git 管理：
+`dsh-role-team` borrows the oldest operating model that actually scales: **separate coaching from execution**.
+
+Instead of treating every chat as a disposable prompt, you grow a permanent roster of plain-text specialists—say an **Architect**, a **Backend Engineer**, and a **QA Reviewer**. Before or after a project, you coach each role 1-on-1 with line-by-line Markdown diffs. During execution, you assemble only the roles you need into a native DeepSeek Harness workspace. When requirements shift mid-sprint, one shared brief updates everyone without busting prompt caches. When the project wraps, you click straight from any live seat back into role coaching to capture what the team learned—so your next project starts smarter on turn 1.
+
+<p align="center">
+  <img src="docs/assets/architecture-flywheel.svg" alt="The Compounding Team Flywheel and Cache-First Context Layout" width="100%" />
+</p>
+
+---
+
+## Four Architectural Pillars
+
+Every feature in `dsh-role-team` serves one of four deliberate design choices:
+
+### 1. Plain-Text Layered Memory & Input-First Selective Recall
+
+Black-box vector databases are hard to audit and routinely retrieve irrelevant noise; stuffing every rule into a system prompt hits a wall as your library grows.
+
+`dsh-role-team` stores every role and lesson as ordinary UTF-8 Markdown under `~/.dsh-role-team/roles/`—editable in the workbench or your editor, reviewable with line-by-line diffs, backed by 10-revision rollback, and trivial to version in Git:
 
 ```markdown
-# ~/.dsh-role-team/roles/reviewer/role.md
+# ~/.dsh-role-team/roles/backend/role.md
 ---
-id: reviewer
-name: 代码审查专家
-summary: 专注接口兼容性、边界条件与回归风险审查
+id: backend
+name: Backend Engineer
+summary: Owns API design, data integrity, and regression verification
 ---
-审查代码改动时，优先核对对外 API 兼容、错误处理边界与测试覆盖，再看命名与风格。
+Prioritize backward compatibility, idempotent mutations, and reproducible tests over clever abstractions.
 ```
 
 ```markdown
-# ~/.dsh-role-team/roles/reviewer/memories/api-compat.md
+# ~/.dsh-role-team/roles/backend/memories/idempotency.md
 ---
-id: api-compat
-title: 禁止破坏已有导出字段
+id: idempotency
+title: Enforce Idempotency-Key on webhook mutations
 ---
-修改共享返回结构时，新增字段可以向后兼容，禁止删除或改名已有字段；
-遇到行为变更必须先补回归测试再放行。
+Require an Idempotency-Key header on state-changing webhook endpoints and cover HTTP 409 replay behavior in tests.
 ```
 
+At runtime, seats never preload their entire memory library. Only a compact index stays resident; each specialist **reads the current task input first**, then selectively loads only the matching experience cards on demand via `skill`. In blind cross-domain trials, seats skipped **87.3%** of irrelevant cards with **0%** cross-domain leakage.
+
+### 2. Cache-First Append-Only Brief Sync
+
+In typical multi-agent systems, updating shared requirements edits the system prompt—invalidating every active agent's prompt cache prefix and triggering full-context recomputation across the team.
+
+`dsh-role-team` freezes each seat's static system prompt and delivers shared **Team Brief** updates and policy changes as **append-only message suffixes**. Running seats receive the newest revision on their very next step; idle seats synchronize lazily when resumed. A **partial-compaction guard** tracks exact shadowed ranges so unrelated compactions never re-inject duplicate brief copies, while genuinely evicted briefs restore cleanly once.
+
+### 3. First-Principles Zero-Tax Orchestration
+
+We audited real multi-hour production session logs and stripped out every recurring source of multi-agent waste:
+
+- **Zero-LLM silent admission**: Adding seats to a team short-circuits with zero model calls—no boot greetings, no stale completion wakeups.
+- **Delegation-first priority with shared host tools**: In `delegate` mode, leaders prioritize assigning specialist work to matching roster roles (explicitly sharing the host workspace, tools, and MCP servers) and step in directly only when no role covers the work or personal execution is explicitly requested.
+- **Single-path delivery & quiet chat**: Direct children put final deliverables in their final reply and stop (preventing redundant `send_message(lead)` double-wakeups). Silent host sync notices stay auditable in **Trace** and the **Team Panel** instead of cluttering the **Chat** stream.
+- **Surgical runtime controls**: Interrupt a single off-track descendant without stopping the whole team (`interrupt_agent`), soft-remove idle seats without waking active ones, and rename teams inline.
+
+### 4. Native Host Symbiosis & Physical Isolation
+
+`dsh-role-team` does not trap you in a parallel agent runtime. Every seat is a first-class **DeepSeek Harness** native session inheriting your host's models, permissions, shell, browser, and MCP servers—while physically fencing the role library (`~/.dsh-role-team/roles/`) away from project workspaces so agent execution cannot corrupt role definitions or cross-read unrelated sessions.
+
 ---
 
-### 核心能力一览（`v0.4.4`）
+## Measured Impact
 
-- **角色库与 1 对 1 培养**：像带新人一样在对话中打磨角色，保存前支持逐行 Diff 预览与最近 10 个版本一键恢复；可为每个角色预设默认模型和权限档位。
-- **团队工作台（单栏 / 多栏并发）**：按需拉入队长与多位专家，用 `@成员` 点名协作；支持团队内联重命名、软移除空闲成员（不唤醒在岗成员）、队长精准单目标中断（`interrupt_agent`）与席位一键回流培养。
-- **优先委派与共享工具边界**：在优先委派模式下，队长默认把可匹配的专项与执行工作分派给花名册中的对应成员（成员共享同一工作目录及宿主已配置的工具与 MCP 服务），仅在无匹配角色、事实快问或用户明确要求亲自执行时才由队长兜底完成。
-- **团队面板三件套**：共享简报（增量同步保缓存）、共享任务板（按需用于多阶段依赖跟踪）、定时任务。
-- **低噪声、低内耗运行**：新成员静默入队（零开场寒暄消耗）、聊天区隐藏宿主静默同步卡片（轨迹视图与右侧面板仍全量可审计）、多层团队按上下级关系折叠例行汇报。
+Evaluated on live isolated-host runs with deterministic external verifiers (full methodology, paired statistics, and raw ledgers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
 
----
+<p align="center">
+  <img src="docs/assets/benchmark-bento.svg" alt="dsh-role-team v0.4.3 Measured Impact — Experience Gain, Cache Hit Rate, and Overhead Reduction" width="100%" />
+</p>
 
-### 实测效果：为什么这样设计有效？
+### Honest Guidance: Single Role vs. Multi-Role Team
 
-我们用真实模型与隔离外部判分器回答了开发者最关心的 3 个问题（完整数据与复现步骤见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)）：
-
-#### 1. 把经验教给角色后，做同类任务差别有多大？
-
-![经验库有效性与按需读卡实测](docs/assets/chart-experience-impact.svg)
-
-#### 2. 项目做到一半改需求，怎么同步全队最省钱？
-
-![增量同步缓存命中与成本对比](docs/assets/chart-cache-savings.svg)
-
-#### 3. 怎么干掉多 Agent 的「无效内耗」？
-
-![v0.4.3 内耗清除与降本提速实测](docs/assets/chart-overhead-reduction.svg)
-
-#### 诚实选型：什么时候用单角色，什么时候拉团队？
-
-| 你的任务类型 | 推荐用法 | 原因 |
+| Workload | Best Choice | Why |
 |---|---|---|
-| **单点明确任务**（改一个模块、查一个问题、写一份文档） | **直接用教好的单个角色** | 更快、更省 Token，无需额外协作调度成本 |
-| **跨领域复杂任务**（需要不同专业标准隔离，防止规则互相污染） | **拉多角色团队** | 各自独立上下文 + 只读本领域 `12.7%` 相关经验 |
-| **长周期多阶段项目**（中途频繁改需求、多方独立核签、需保留审计轨迹） | **拉多角色团队 + 共享简报** | 增量简报保住 `93%+` 缓存命中，全员口径自动对齐 |
+| **Focused single-domain task** (one module, quick investigation, single doc) | **One trained role** | Faster and cheaper—in our 8-task blind suite, a single trained role also hit `8/8` (`100%`) at `3.5×` lower cost. |
+| **Multi-domain or high-conflict work** (distinct specialist redlines, privacy/review boundaries) | **Multi-role team** | Isolated contexts + selective `12.7%` card recall eliminate cross-domain rule interference. |
+| **Evolving long-running projects** (mid-sprint requirement changes, parallel workstreams) | **Multi-role team + Shared Brief** | Append-only brief sync keeps `93%+` prompt cache hit rate across revisions with zero boot or polling tax. |
 
 ---
 
-### 30 秒安装与上手
+## Quickstart
 
-环境要求：**DeepSeek Harness `0.2.2-rc.5`（或兼容 `0.2.x`）** + **Node.js `24.9+`**。
+Requires **DeepSeek Harness `0.2.2-rc.5` (or compatible `0.2.x`)** and **Node.js `24.9+`**.
 
-#### 方式一：在 DSH 中直接安装（推荐）
+### Install
 
-打开 DeepSeek Harness 的 **「插件」** 页面，在安装框输入 `dsh-role-team` 并确认即可；或使用命令行：
+Enter `dsh-role-team` in DSH **Plugins** and confirm, or install via CLI:
 
 ```sh
 dsh plugin --profile web add dsh-role-team
 ```
 
-> Desktop 与 Web 使用各自独立的 profile。安装后工作台右上角会在有新版本时提示「有新版本」，点击即可直达插件页完成更新（在配置中设 `checkUpdates: false` 可关闭检查）。
+<details>
+<summary>Offline installation (GitHub Release tarball + SHA-256 verification)</summary>
 
-#### 方式二：从 GitHub Release 离线安装
-
-从 [v0.4.4 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.4) 下载压缩包与校验文件，放在固定目录后执行：
+Download `dsh-role-team-0.4.4.tgz` and `SHA256SUMS.txt` from [v0.4.4 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.4), keep them in a stable directory, and run:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
 dsh plugin --profile web add "$PWD/dsh-role-team-0.4.4.tgz"
 
-# macOS Desktop
+# macOS Desktop profile
 "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.4.4.tgz"
 ```
 
-#### 3 步开始用
+</details>
 
-1. **建一个角色**：重启宿主，打开 **「角色团队 → 角色库与培养」**，新建一个角色并写清职责。
-2. **教它一条经验**：在 1 对 1 培养对话里让它记住一条你最常强调的规则，确认 Diff 保存。
-3. **拉队开干**：打开 **「团队工作台」**，选择项目工作目录（独立于角色库）、选好队长和成员，直接派发任务或 `@成员` 协作。
+### 3 Steps to Your First Team
 
----
-
-## English
-
-### Why `dsh-role-team`?
-
-Working with AI on real, multi-week projects usually hits three walls:
-
-1. **Lessons don't stick**: You repeat the same review standards, domain constraints, and pitfalls every new chat.
-2. **One bloated window degrades fast**: Stuffing every discipline's rules into a single prompt bloats context and causes cross-domain interference.
-3. **Ad-hoc multi-agent runs burn tokens on chatter**: Mid-project spec changes bust everyone's prompt cache, while boot greetings and redundant status pings waste turns.
-
-**`dsh-role-team` lets you train AI the way you build a real specialist team**: coach each role 1-on-1, store its profile and long-term lessons as readable Markdown, and spin up focused teams where each seat loads only the experience it actually needs.
-
-| Pain point | Single generic agent | Ad-hoc subagents | **`dsh-role-team`** |
-|---|---|---|---|
-| Reusable domain lessons | Manual copy-paste | Ephemeral | **Plain-text Markdown library with diff preview & 10-rev rollback** |
-| Growing rule sets | Bloated single context | Fragile inline prompts | **Role-isolated contexts + input-first selective experience recall** |
-| Mid-project spec changes | Busts system prompt cache | Manual re-briefing | **Append-only brief sync that preserves prompt cache prefix** |
-| Post-task continuous improvement | Hard to capture | No feedback loop | **One-click seat-to-library coaching roundtrip** |
-
-### Key Features (`v0.4.4`)
-
-- **Plain-text role library & 1-on-1 coaching**: Save roles (`role.md`) and lessons (`memories/*.md`) under `~/.dsh-role-team/roles/` with diff confirmation, 10-revision history, and per-role default model/permission presets.
-- **Multi-pane team workspace & delegation-first orchestration**: Run single-pane or side-by-side conversations, mention members with `@name`, rename teams inline, soft-remove idle seats without waking active ones, interrupt an off-track seat cleanly (`interrupt_agent`), and jump straight from any seat back into role coaching. In delegation-first mode, leaders prioritize delegating specialist execution to matching roster roles (sharing the same workspace and host tools/MCP servers) and step in directly only when no role covers the task or personal execution is explicitly requested.
-- **Cache-safe collaboration & low overhead**: Append-only shared briefs keep prompt cache hit rates high across revisions (`93.3%` vs `85.2%`, cutting discounted input cost by `34.6%`); zero-LLM silent member admission and converged delivery prompts cut team solve time by up to `37.6%`.
-- **Honest guidance**: Use a single trained role for focused, self-contained tasks (faster and cheaper). Spin up a team when you need domain isolation, independent sign-offs, shared mid-project requirement updates, or parallel work.
-
-### Install & Quickstart
-
-Requires **DeepSeek Harness `0.2.2-rc.5` (or compatible `0.2.x`)** and **Node.js `24.9+`**.
-
-- **Registry install**: Enter `dsh-role-team` in DSH **Plugins** and confirm, or run `dsh plugin --profile web add dsh-role-team`.
-- **Offline install**: Download `dsh-role-team-0.4.4.tgz` and `SHA256SUMS.txt` from the [v0.4.4 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.4.4), verify checksums, and add it to your Web or Desktop profile.
-- **Source build**: Run `npm ci && npm run build && npm pack`.
-
-1. Open **Role teams → Roles & training** and create a specialist role.
-2. Coach it on a recurring rule and confirm the Markdown diff.
-3. Open **Team workspace**, pick your project directory, choose a lead and members, and start delegating.
+1. **Create a specialist** — Open **Role teams → Roles & training**, define a role, and optionally set its default model & permission preset.
+2. **Teach one durable lesson** — In the 1-on-1 coaching chat, ask it to remember a recurring project rule and confirm the Markdown diff.
+3. **Launch a workspace** — Open **Team workspace**, choose a project directory separate from the role library, assemble your lead and specialists, and start delegating.
 
 ---
 
-## 更多文档 · Documentation
+## Documentation
 
-- [完整评测报告与数据说明 / Benchmarks & Methodology](docs/BENCHMARKS.md)
-- [评测复现指南 / Benchmark Reproduction Guide](benchmarks/README.md)
-- [Host 运行时与 RPC 接口文档 / Host Runtime & API](docs/HOST-API.md)
-- [设计文档 / Architecture Design](docs/DESIGN-v0.2.0.md) · [评测协议 / Evaluation Protocol](docs/EVALUATION.md)
+- **中文文档**: [README.zh-CN.md](README.zh-CN.md)
+- **Benchmarks & Ledgers**: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [Evaluation Protocol](docs/EVALUATION.md) · [Reproduction Guide](benchmarks/README.md)
+- **Architecture & Internals**: [Design Notes](docs/DESIGN-v0.2.0.md) · [Host Runtime & RPC API](docs/HOST-API.md)
 
-## License / 许可证
+## License
 
-[MIT](LICENSE) · Copyright © 2026 ZhangjiaxinGZS
+[MIT](LICENSE) © 2026 ZhangjiaxinGZS

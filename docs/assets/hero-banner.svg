@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 230" width="1040" height="230" role="img" aria-label="dsh-role-team brand banner">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="55%" stop-color="#111834"/>
+      <stop offset="100%" stop-color="#161b3a"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="85%" cy="30%" r="45%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="68%" cy="85%" r="38%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="1040" height="230" rx="18" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1040" height="230" rx="18" fill="url(#glow1)"/>
+  <rect x="0" y="0" width="1040" height="230" rx="18" fill="url(#glow2)"/>
+  <rect x="0.75" y="0.75" width="1038.5" height="228.5" rx="17.5" fill="none" stroke="#334155" stroke-opacity="0.6" stroke-width="1.5"/>
+
+  <!-- Subtle right architectural node motif -->
+  <g opacity="0.28" stroke="#818cf8" stroke-width="1.2" fill="none">
+    <circle cx="855" cy="115" r="76" stroke-dasharray="4 5"/>
+    <circle cx="855" cy="115" r="46"/>
+    <line x1="855" y1="39" x2="855" y2="69"/>
+    <line x1="855" y1="161" x2="855" y2="191"/>
+    <line x1="779" y1="115" x2="809" y2="115"/>
+    <line x1="901" y1="115" x2="931" y2="115"/>
+  </g>
+  <!-- Floating specialist nodes -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600">
+    <rect x="782" y="34" width="146" height="28" rx="14" fill="#1e293b" stroke="#4f46e5" stroke-width="1.2"/>
+    <circle cx="798" cy="48" r="4" fill="#34d399"/>
+    <text x="810" y="52" fill="#e2e8f0">role.md · Coach</text>
+
+    <rect x="708" y="101" width="118" height="28" rx="14" fill="#1e293b" stroke="#6366f1" stroke-width="1.2"/>
+    <circle cx="724" cy="115" r="4" fill="#818cf8"/>
+    <text x="736" y="119" fill="#e2e8f0">memories/</text>
+
+    <rect x="884" y="101" width="122" height="28" rx="14" fill="#1e293b" stroke="#10b981" stroke-width="1.2"/>
+    <circle cx="900" cy="115" r="4" fill="#34d399"/>
+    <text x="912" y="119" fill="#e2e8f0">brief.md</text>
+
+    <rect x="772" y="168" width="166" height="28" rx="14" fill="#1e293b" stroke="#475569" stroke-width="1.2"/>
+    <circle cx="788" cy="182" r="4" fill="#f59e0b"/>
+    <text x="800" y="186" fill="#e2e8f0">93.3% KV Cache</text>
+  </g>
+
+  <!-- Brand Emblem -->
+  <g transform="translate(46, 46)">
+    <rect x="0" y="0" width="52" height="52" rx="13" fill="#1e293b" stroke="url(#accent)" stroke-width="1.6"/>
+    <rect x="12" y="14" width="18" height="22" rx="4" fill="#4f46e5" opacity="0.9"/>
+    <rect x="22" y="18" width="18" height="22" rx="4" fill="#10b981" opacity="0.9"/>
+    <circle cx="31" cy="26" r="3" fill="#ffffff"/>
+    <line x1="26" y1="33" x2="36" y2="33" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+  </g>
+
+  <!-- Brand Title & Tagline -->
+  <text x="114" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="30" font-weight="800" letter-spacing="-0.6" fill="#ffffff">dsh-role-team</text>
+  <text x="114" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="14" font-weight="500" fill="#94a3b8">Plain-Text AI Specialist Teams for DeepSeek Harness</text>
+
+  <!-- Punchy Headline -->
+  <text x="46" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="17" font-weight="600" fill="#e2e8f0">Stop hiring amnesiac AI temps. Grow a Markdown team that learns &amp; scales.</text>
+
+  <!-- Self-contained reliable badges (zero external shields.io breakage!) -->
+  <g transform="translate(46, 166)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">
+    <rect x="0" y="0" width="74" height="26" rx="7" fill="#312e81" stroke="#6366f1" stroke-width="1"/>
+    <text x="37" y="17" text-anchor="middle" fill="#e0e7ff">v0.4.4</text>
+
+    <rect x="84" y="0" width="96" height="26" rx="7" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+    <text x="132" y="17" text-anchor="middle" fill="#d1fae5">MIT License</text>
+
+    <rect x="190" y="0" width="128" height="26" rx="7" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="254" y="17" text-anchor="middle" fill="#cbd5e1">DSH 0.2.x Ready</text>
+
+    <rect x="328" y="0" width="112" height="26" rx="7" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="384" y="17" text-anchor="middle" fill="#cbd5e1">Node 24.9+</text>
+
+    <rect x="450" y="0" width="126" height="26" rx="7" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    <text x="513" y="17" text-anchor="middle" fill="#cbd5e1">100% Plain-Text</text>
+  </g>
+</svg>
