@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 540" width="1040" height="540" role="img" aria-label="dsh-role-team system architecture embedded into DeepSeek Harness">
+  <defs>
+    <marker id="arrUp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4f46e5"/>
+    </marker>
+    <marker id="arrSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+  </defs>
+
+  <rect x="0.75" y="0.75" width="1038.5" height="538.5" rx="18" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Title -->
+  <text x="34" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="800" fill="#0f172a">System Architecture: How dsh-role-team Embeds Into DeepSeek Harness</text>
+  <text x="34" y="58" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#64748b">Zero parallel runtime — every feature plugs directly into DSH native Cordis scopes, sessions, prompt layers, tools, and storage</text>
+
+  <!-- LAYER 3: CLIENT WORKBENCH -->
+  <rect x="34" y="76" width="972" height="102" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <rect x="48" y="88" width="196" height="22" rx="6" fill="#e0e7ff"/>
+  <text x="146" y="103" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5" font-weight="700" fill="#3730a3">LAYER 3 · CLIENT WORKBENCH</text>
+  <text x="256" y="103" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#64748b">Connected over Typert Remote RPC (dsh-role-team/remote)</text>
+
+  <rect x="48" y="118" width="298" height="48" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="62" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#0f172a">Multi-Pane Team Workspace</text>
+  <text x="62" y="155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#475569">Quiet Chat · Full Trace · Folded Reports</text>
+
+  <rect x="362" y="118" width="302" height="48" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="376" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#0f172a">Team Panel (Brief · Tasks · Schedules)</text>
+  <text x="376" y="155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#475569">Brief Editor · Task Board · Native Schedules</text>
+
+  <rect x="680" y="118" width="312" height="48" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="694" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" font-weight="700" fill="#0f172a">Role Library &amp; 1-on-1 Coaching</text>
+  <text x="694" y="155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#475569">Line-by-Line Diff · 10-Rev History · Seat Roundtrip</text>
+
+  <!-- Connector Arrows L2 <-> L3 -->
+  <line x1="200" y1="206" x2="200" y2="184" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arrUp)"/>
+  <line x1="515" y1="206" x2="515" y2="184" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arrUp)"/>
+  <line x1="836" y1="206" x2="836" y2="184" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arrUp)"/>
+
+  <!-- LAYER 2: PLUGIN HOST RUNTIME -->
+  <rect x="34" y="210" width="972" height="162" rx="12" fill="#eef2ff" stroke="#818cf8" stroke-width="1.5"/>
+  <rect x="48" y="222" width="248" height="22" rx="6" fill="#4f46e5"/>
+  <text x="172" y="237" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5" font-weight="700" fill="#ffffff">LAYER 2 · dsh-role-team HOST PLUGIN</text>
+  <text x="308" y="237" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#312e81">Per-agent child Cordis fibers (hot-reload safe: zero zombie hooks on upgrade)</text>
+
+  <!-- 4 Core Engine Boxes -->
+  <rect x="48" y="254" width="224" height="104" rx="9" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.2"/>
+  <text x="60" y="274" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10" font-weight="700" fill="#4338ca">ROLE STORE &amp; MEMORY</text>
+  <text x="60" y="293" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">Plain-Text Layered Engine</text>
+  <text x="60" y="312" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• role.md + memories/*.md</text>
+  <text x="60" y="328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• Atomic lock + 10 snapshots</text>
+  <text x="60" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• Scoped skill recall (12.7%)</text>
+
+  <rect x="284" y="254" width="228" height="104" rx="9" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.2"/>
+  <text x="296" y="274" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10" font-weight="700" fill="#059669">CACHE-FIRST SYNC</text>
+  <text x="296" y="293" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">Prefix / Suffix Context Split</text>
+  <text x="296" y="312" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• Frozen static system prefix</text>
+  <text x="296" y="328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• Append-only brief &amp; policy</text>
+  <text x="296" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• Partial compaction guard</text>
+
+  <rect x="524" y="254" width="232" height="104" rx="9" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.2"/>
+  <text x="536" y="274" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10" font-weight="700" fill="#4338ca">ZERO-TAX ORCHESTRATION</text>
+  <text x="536" y="293" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">Pre-Step &amp; Tool Interceptors</text>
+  <text x="536" y="312" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• 0-LLM silent seat admission</text>
+  <text x="536" y="328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• Delegate-first + interrupt_agent</text>
+  <text x="536" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• Zero-wakeup removal &amp; filter</text>
+
+  <rect x="768" y="254" width="224" height="104" rx="9" fill="#ffffff" stroke="#a5b4fc" stroke-width="1.2"/>
+  <text x="780" y="274" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10" font-weight="700" fill="#b45309">ISOLATION &amp; FENCE</text>
+  <text x="780" y="293" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" fill="#0f172a">Hard Storage Boundaries</text>
+  <text x="780" y="312" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• Blocks cross-session lookup</text>
+  <text x="780" y="328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• Fences ~/.dsh-role-team/</text>
+  <text x="780" y="344" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" fill="#475569">• Isolated coaching sandboxes</text>
+
+  <!-- Connector Arrows L1 <-> L2 -->
+  <line x1="160" y1="402" x2="160" y2="378" stroke="#059669" stroke-width="1.8" marker-end="url(#arrSlate)"/>
+  <line x1="398" y1="402" x2="398" y2="378" stroke="#059669" stroke-width="1.8" marker-end="url(#arrSlate)"/>
+  <line x1="640" y1="402" x2="640" y2="378" stroke="#059669" stroke-width="1.8" marker-end="url(#arrSlate)"/>
+  <line x1="880" y1="402" x2="880" y2="378" stroke="#059669" stroke-width="1.8" marker-end="url(#arrSlate)"/>
+
+  <!-- LAYER 1: DEEPSEEK HARNESS SUBSTRATE -->
+  <rect x="34" y="406" width="972" height="114" rx="12" fill="#0f172a" stroke="#334155" stroke-width="1.4"/>
+  <rect x="48" y="418" width="276" height="22" rx="6" fill="#064e3b"/>
+  <text x="186" y="433" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.5" font-weight="700" fill="#a7f3d0">LAYER 1 · DEEPSEEK HARNESS HOST SUBSTRATE</text>
+  <text x="336" y="433" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#94a3b8">Native Cordis runtime services — inherited transparently by every seat</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.8" font-weight="600">
+    <rect x="48" y="452" width="178" height="52" rx="8" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="60" y="472" fill="#a5b4fc">Skills &amp; FS</text>
+    <text x="60" y="490" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1">Scoped skill registry &amp; disk</text>
+
+    <rect x="238" y="452" width="184" height="52" rx="8" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="250" y="472" fill="#34d399">SystemPrompt Stack</text>
+    <text x="250" y="490" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1">Prefix sections + pre-step</text>
+
+    <rect x="434" y="452" width="184" height="52" rx="8" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="446" y="472" fill="#34d399">Agents &amp; Subagents</text>
+    <text x="446" y="490" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1">Native trees, inbox, settle</text>
+
+    <rect x="630" y="452" width="178" height="52" rx="8" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="642" y="472" fill="#fbbf24">Tools, MCP &amp; PTC</text>
+    <text x="642" y="490" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1">Shared workspace &amp; MCPs</text>
+
+    <rect x="820" y="452" width="172" height="52" rx="8" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+    <text x="832" y="472" fill="#e2e8f0">Storage &amp; JSONL</text>
+    <text x="832" y="490" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1">StorageDomain + traces</text>
+  </g>
+</svg>
