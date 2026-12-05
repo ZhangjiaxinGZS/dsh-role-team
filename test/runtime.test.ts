@@ -121,7 +121,7 @@ class Adapter extends LlmAdapter {
 }
 let folder: string, cwd: string, ctx: Context, service: RoleTeam, model: Adapter, pluginFiber: ReturnType<Context['plugin']>
 const roleId = 'reviewer'
-const routing = { when: 'Checking fixtures', load: 'always' as const }
+const routing = { when: 'Checking fixtures' }
 const memoryFields = { ...routing, title: 'Fixture note' }
 const role = (body: string) => serializeMarkdown({ id: roleId, name: 'Reviewer' }, body)
 const newTeam = (title: string) => service.createTeam({ title, roleId, workspaceCwd: cwd })
@@ -1357,14 +1357,14 @@ it('executes all coaching tools in the native PTC Node runtime and records succe
   })
   model.program = `
     await tools.update_role({ body: "Check the evidence." })
-    await tools.remember_experience({ title: "Verify every source.", when: "Checking fixtures", load: "always", body: "Verify every source." })
+    await tools.remember_experience({ title: "Verify every source.", when: "Checking fixtures", body: "Verify every source." })
   `
   await prompt(id, 'Save the role and lesson')
   const [memoryId] = await service.listMemories(roleId)
   expect(memoryId).toBeDefined()
   model.program = `
     await tools.revise_experience({
-      when: "Checking fixtures", load: "always", memoryId: ${JSON.stringify(memoryId)}, title: "Sources", body: "Prefer original sources."
+      when: "Checking fixtures", memoryId: ${JSON.stringify(memoryId)}, title: "Sources", body: "Prefer original sources."
     })
     await tools["mcp__chrome-devtools__list_pages"]({})
   `
@@ -2746,7 +2746,7 @@ it('M3 serves adopted experience bodies through the native scoped registry along
     const ref = { roleId: forRole, memoryId: id }
     const old = await service.readDocument(ref)
     const result = await service.saveDocument({ ...ref, expectedHash: old?.hash ?? null,
-      text: serializeMarkdown({ id, title: 'PDF form', when: 'Editing a claim', load: 'on_demand',
+      text: serializeMarkdown({ id, title: 'PDF form', when: 'Editing a claim', ...(id === 'claim' && { load: 'always' }),
         scope: 'role_long_term', createdAt: '2026-06-01T00:00:00Z' }, body) })
     expect(result.ok).toBe(true)
   }
@@ -2813,15 +2813,15 @@ it('M3 serves adopted experience bodies through the native scoped registry along
   await resetOpened.promise
   const reset = ctx.agents.get(replacement.currentSessionId as SessionId)!
   try {
-    const card = (await ctx.skills.list({ scope: reset })).find(s => s.provider === 'role-team-experience')!
+    const card = (await ctx.skills.list({ scope: reset })).find(s => s.name.startsWith('role-exp-editor-rule-'))!
     expect((await ctx.skills.get(card.name, { scope: reset }))?.content).toBe('PDF form\nrevision for reset')
   } finally {
     resetResume.resolve()
     await reset.whenIdle()
   }
   const resetPrompt = JSON.stringify(request(reset.id).messages)
-  expect(resetPrompt.match(/x{100,}/)?.[0]).toHaveLength(16000 - 'Always — Checking fixtures\n'.length)
-  expect(resetPrompt).toContain('另有 1 条 role-exp-* 角色经验。先查看当前任务输入确认具体场景，再仅对描述命中的条目用 skill 查阅全文。')
+  expect(resetPrompt).not.toMatch(/x{100,}/)
+  expect(resetPrompt).toContain('另有 2 条 role-exp-* 角色经验。先查看当前任务输入确认具体场景，再仅对描述命中的条目用 skill 查阅全文。')
   expect(resetPrompt).toContain('resume editing')
 })
 
@@ -2841,28 +2841,42 @@ it.each(['missing service', 'missing tool', 'hidden tool'])('M3 falls back to bo
   if (mode !== 'missing service') expect(await ctx.skills.list({ scope: agent })).toEqual([])
 })
 
+it('accepts old RPC load values, writes on_demand and deduplicates legacy files by trigger', async () => {
+  const input = { roleId, ...memoryFields, body: 'Keep the original invoice' }
+  const legacy = runtimeMethods.rememberExperience[0].parse({ ...input, load: 'always' })
+  const memoryId = await service.rememberExperience(legacy)
+  const ref = { roleId, memoryId }
+  const file = (await service.readDocument(ref))!
+  expect(file.text).toContain('load: on_demand')
+  const oldText = file.text.replace('load: on_demand', 'load: always')
+  expect(await service.saveDocument({ ...ref, text: oldText, expectedHash: file.hash })).toMatchObject({ ok: true })
+  expect(await service.rememberExperience(input)).toBe(memoryId)
+  expect((await service.readDocument(ref))?.text).toBe(oldText)
+  await expect(service.rememberExperience({ ...input, when: 'A different situation' })).rejects.toThrow('different trigger')
+})
+
 it('M3 coaches see every full card and metadata-only revisions return a routing diff', async () => {
   const training = await service.createTraining({ roleId, mode: 'coach' })
   const { sessionId } = training
   const body = 'a'.repeat(17000) + 'first-end'
-  await tool(sessionId, 'remember_experience', { ...memoryFields, body, when: 'old trigger', load: 'on_demand' })
+  await tool(sessionId, 'remember_experience', { ...memoryFields, body, when: 'old trigger' })
   await tool(sessionId, 'remember_experience', { ...memoryFields, body: 'b'.repeat(17000) + 'second-end' })
   const agent = ctx.agents.get(sessionId as SessionId)!
   const text = (await agent.ctx.systemPrompt.assemble({ scope: agent })).sections.find(s => s.name === 'role-team-role')!.text
-  expect(text).toContain('(on_demand)')
+  expect(text).not.toContain('on_demand')
   expect(text).toContain('old trigger')
   expect(text).toContain('first-end')
   expect(text).toContain('second-end')
   const cards = (await service.readSnapshot(roleId, 3)).memories
   const { meta } = cards.find(m => m.body === body)!
-  const args = { memoryId: meta.id, title: meta.title, body, when: 'new trigger', load: 'always' }
+  const args = { memoryId: meta.id, title: meta.title, body, when: 'new trigger' }
   expect(await tool(sessionId, 'revise_experience', args)).toMatchObject({
-    isError: false, meta: { changes: [{ routingHunks: [{ lines: ['-when: old trigger', '-load: on_demand', '+when: new trigger', '+load: always'] }] }] },
+    isError: false, meta: { changes: [{ routingHunks: [{ lines: ['-when: old trigger', '+when: new trigger'] }] }] },
   })
   for (const [name, fields] of [['revise_experience', args], ['remember_experience', { ...memoryFields, body: 'another entry' }]] as const) {
     expect((await tool(sessionId, name, { ...fields, when: 'For every bash result, check the exit code.' })).isError).toBe(false)
   }
-  expect((await service.readSnapshot(roleId, 4)).memories.find(m => m.meta.id === meta.id)?.meta).toMatchObject({ load: 'always', when: 'new trigger' })
+  expect((await service.readSnapshot(roleId, 4)).memories.find(m => m.meta.id === meta.id)?.meta).toMatchObject({ load: 'on_demand', when: 'new trigger' })
 })
 
 it.each(['remember_experience', 'revise_experience'])('requires complete routing and a title for %s before publishing', async name => {
@@ -2872,7 +2886,7 @@ it.each(['remember_experience', 'revise_experience'])('requires complete routing
   const versions = await service.listRoles()
   const fields = { ...memoryFields, ...(name === 'revise_experience' && { memoryId }), body: 'Updated rule' }
   for (const invalid of [{ title: undefined }, { title: '  ' }, { when: undefined }, { when: '  ' },
-    { load: undefined }, { load: 'auto' }, { title: 'x'.repeat(161) }, { when: 'a\nb' }]) {
+    { load: 'always' }, { load: 'auto' }, { title: 'x'.repeat(161) }, { when: 'a\nb' }]) {
     const result = await tool(sessionId, name, { ...fields, ...invalid })
     expect(result.isError).toBe(true)
     expect(result.meta).toBeUndefined()

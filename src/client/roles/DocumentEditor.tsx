@@ -266,9 +266,7 @@ export function Documents({
                 <article key={m.id} className="rt-experience-card">
                   <div>
                     {!m.body.trimStart().startsWith(m.meta.title) && <strong>{m.meta.title}</strong>}
-                    <div className="rt-memory-meta"><small>{t(loadLabel(m.meta.load))}</small>
-                      {m.meta.when && <span>{t('memoryWhen')} · {m.meta.when}</span>}
-                    </div>
+                    {m.meta.when && <div className="rt-memory-meta">{t('memoryWhen')} · {m.meta.when}</div>}
                     <Markdown text={m.body} />
                   </div>
                   <MoreMenu
@@ -423,25 +421,13 @@ function RoleHistory({
     </section>
   )
 }
-type Routing = Pick<MemoryMeta, 'when' | 'load'>
-function loadLabel(load: Routing['load']) {
-  return load === 'always' ? 'memoryAlways' : load === 'on_demand' ? 'memoryOnDemand' : 'memoryAuto'
-}
-
-function MemoryRouting({ value, change }: { value: Routing; change: (patch: Routing) => void }) {
+function MemoryWhen({ value, change }: { value: string; change: (when: string) => void }) {
   const { t } = useUi()
   return <>
-    <label>{t('memoryLoad')}
-      <select required value={value.load ?? ''} onChange={e => change({ load: (e.target.value || undefined) as Routing['load'] })}>
-        {!value.load && <option value="" disabled>{t('chooseMemoryLoad')}</option>}
-        <option value="always">{t('memoryAlways')}</option>
-        <option value="on_demand">{t('memoryOnDemand')}</option>
-      </select>
-    </label>
     <label>{t('memoryWhen')}
-      <input required maxLength={200} value={value.when ?? ''} onChange={e => change({ when: e.target.value || undefined })} />
+      <input required maxLength={200} value={value} onChange={e => change(e.target.value)} />
     </label>
-    {value.load === 'on_demand' && !value.when?.trim() && <small>{t('memoryWhenHint')}</small>}
+    {!value.trim() && <small>{t('memoryWhenHint')}</small>}
   </>
 }
 
@@ -458,8 +444,8 @@ function ExperienceForm({
     action = useAction()
   const [body, setBody] = useState(''),
     [title, setTitle] = useState(''),
-    [routing, setRouting] = useState<Routing>({ load: 'on_demand' })
-  const fields = memoryWriteFields.safeParse({ title, ...routing })
+    [when, setWhen] = useState('')
+  const fields = memoryWriteFields.safeParse({ title, when })
   return (
     <Modal title={t('newMemory')} locked={action.busy} close={close}>
       <form
@@ -484,7 +470,7 @@ function ExperienceForm({
             onChange={(e) => setBody(e.target.value)}
           />
         </label>
-        <MemoryRouting value={routing} change={patch => setRouting(old => ({ ...old, ...patch }))} />
+        <MemoryWhen value={when} change={setWhen} />
         <label>{t('memoryTitle')}
           <input required maxLength={160} value={title} onChange={e => setTitle(e.target.value)} />
         </label>
@@ -581,7 +567,7 @@ export function DocumentEditor({
       const data = file.memoryId
         ? parseMarkdown(value, memoryMeta, id, path)
         : parseMarkdown(value, roleMeta, id, path)
-      return ['name' in data.meta ? data.meta.name : [data.meta.title, t(loadLabel(data.meta.load)), data.meta.when].filter(Boolean).join(' · '), data.body].join('\n')
+      return ['name' in data.meta ? data.meta.name : [data.meta.title, data.meta.when].filter(Boolean).join(' · '), data.body].join('\n')
     } catch {
       return value
     }
@@ -606,9 +592,12 @@ export function DocumentEditor({
   const save = (afterSave?: () => void) => a.run(async () => {
     try {
       if (diagnosis) throw new Error(diagnosis)
+      const savedText = doc && 'title' in doc.meta && doc.meta.load !== 'on_demand'
+        ? serializeMarkdown({ ...doc.meta, load: 'on_demand' }, doc.body)
+        : text
       const result = await call('saveDocument', {
         ...file,
-        text,
+        text: savedText,
         expectedHash: base?.hash ?? null,
       })
       if (!result.ok) {
@@ -627,7 +616,8 @@ export function DocumentEditor({
         return
       }
       buffers?.delete(path)
-      setBase(result.hash ? { text, hash: result.hash } : null)
+      if (savedText !== text) write(current => current === text ? savedText : current)
+      setBase(result.hash ? { text: savedText, hash: result.hash } : null)
       setSaved(true)
       changed()
       afterSave?.()
@@ -676,7 +666,7 @@ export function DocumentEditor({
                 }
               />
             </label>
-            {'title' in doc.meta && <MemoryRouting value={doc.meta} change={patch => editFields({ ...doc.meta, ...patch }, doc.body)} />}
+            {'title' in doc.meta && <MemoryWhen value={doc.meta.when ?? ''} change={when => editFields({ ...doc.meta, when }, doc.body)} />}
             {'name' in doc.meta && (
               <label>
                 {t('duty')}

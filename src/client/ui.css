@@ -650,7 +650,6 @@ body:has(.rt-divider[data-dragging]) * {
 .rt-docs :is(pre, table) { max-width: 100%; overflow-x: auto; }
 .rt-docs table { display: block; }
 .rt-memory-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-block: 4px; color: var(--dsw-alias-label-secondary); }
-.rt-memory-meta small { background: var(--dsw-alias-bg-layer-1); border-radius: 4px; padding: 1px 6px; }
 .rt-experience-card {
   background: var(--dsw-alias-bg-module-platform);
   border-radius: var(--dsw-radius-md);

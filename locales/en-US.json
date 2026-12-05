@@ -181,10 +181,6 @@
     "chooseModel": "Choose model",
     "effort": "Reasoning effort",
     "modelDefault": "Model default",
-    "memoryLoad": "Loading mode",
-    "memoryAuto": "Automatic",
-    "memoryAlways": "Always include",
-    "memoryOnDemand": "On demand",
     "memoryWhenHint": "Describe when this applies so the model can find the experience when needed.",
     "memoryWhen": "When to use",
     "memoryTitle": "Experience title",
@@ -352,10 +348,9 @@
     "defaultPermission": "Default permission",
     "defaultsEffectHint": "New sessions use this model. Training chats and team leaders use this permission. Team members follow their leader’s permission.",
     "unavailableModel": "Unavailable",
-    "chooseMemoryLoad": "Choose a loading mode",
-    "requiredMemoryFields": "Enter a one-line title and trigger, and choose a loading mode.",
+    "requiredMemoryFields": "Enter a one-line title and a trigger.",
     "migrationTitle": "Upgrade role experiences",
-    "migrationIntro": "Older experiences need an explicit trigger and loading mode. Start the upgrade to have each role’s coach organize its cards. The team workspace opens after the library passes verification.",
+    "migrationIntro": "Older experiences need an explicit trigger. Start the upgrade to have each role’s coach organize its cards. The team workspace opens after the library passes verification.",
     "migrationStart": "Start upgrade",
     "migrationWaiting": "Waiting",
     "migrationRunning": "Organizing",
@@ -370,6 +365,6 @@
     "migrationFoundMore": "Verification found additional experiences to organize.",
     "migrationDone": "Upgrade complete",
     "migrationEnter": "Start using teams",
-    "migrationInstruction": "For each experience below (ID and quoted title), preserve its core facts and full body. Use revise_experience to supply a concise single-line title, a specific when trigger and an explicit load (always for enduring constraints or on_demand for particular situations). Complete every entry directly. Do not delete or merge entries."
+    "migrationInstruction": "For each experience below (ID and quoted title), preserve its core facts and full body. Use revise_experience to supply a concise single-line title and a specific when trigger. Complete every entry directly. Do not delete or merge entries."
   }
 }

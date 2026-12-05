@@ -591,11 +591,10 @@ it('saves an experience with no status to choose', async () => {
   const file = { roleId: 'editor', memoryId: 'review' }
   const call = vi.fn().mockResolvedValue({ ok: true, hash: 'a'.repeat(64) })
   harness(call).mount(<DocumentEditor file={file} initial={null} changed={() => {}} />)
-  expect(screen.getAllByRole('combobox')).toEqual([screen.getByLabelText(en.ui.memoryLoad)])
+  expect(screen.queryByRole('combobox')).toBeNull()
   fireEvent.change(screen.getByLabelText(en.ui.memoryTitle), { target: { value: 'Review habit' } })
   expect((screen.getByText(en.ui.save) as HTMLButtonElement).disabled).toBe(true)
   fireEvent.change(screen.getByLabelText(en.ui.memoryWhen), { target: { value: 'At review time' } })
-  fireEvent.change(screen.getByLabelText(en.ui.memoryLoad), { target: { value: 'always' } })
   fireEvent.click(screen.getByText(en.ui.save))
   await screen.findByText(en.ui.saved)
   expect(call.mock.calls[0][1]).toMatchObject({
@@ -604,6 +603,7 @@ it('saves an experience with no status to choose', async () => {
     text: expect.stringContaining('Review habit'),
   })
   expect(call.mock.calls[0][1].text).not.toContain('status:')
+  expect(call.mock.calls[0][1].text).toContain('load: on_demand')
 })
 it('keeps team seat sessions alive across workspace switches and releases them on exit', async () => {
   const runs = ['alpha', 'beta'].map((id) => ({
@@ -933,11 +933,12 @@ it('requires a title and trigger for a plain-language experience, including for 
     target: { value: '  Check the source.  ' },
   })
   expect((screen.getByRole('button', { name: en.ui.remember }) as HTMLButtonElement).disabled).toBe(true)
+  expect(within(screen.getByRole('dialog')).queryByRole('combobox')).toBeNull()
   fireEvent.change(screen.getByLabelText(en.ui.memoryTitle), { target: { value: 'Source check' } })
   fireEvent.change(screen.getByLabelText(en.ui.memoryWhen), { target: { value: 'Review' } })
   fireEvent.click(screen.getByRole('button', { name: en.ui.remember }))
   await waitFor(() => expect(changed).toHaveBeenCalledOnce())
-  expect(call).toHaveBeenCalledWith('rememberExperience', { roleId: 'scout', title: 'Source check', when: 'Review', load: 'on_demand', body: 'Check the source.' })
+  expect(call).toHaveBeenCalledWith('rememberExperience', { roleId: 'scout', title: 'Source check', when: 'Review', body: 'Check the source.' })
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(screen.queryByText(en.ui.savedDirty)).toBeNull()
   expect(screen.queryByLabelText(en.ui.memoryTitle)).toBeNull()
@@ -1000,7 +1001,6 @@ it('reads with native Markdown, edits inline, and returns to reading after cance
   harness(call).mount(<RoleLibrary roles={[{ ...meta, revision: 3 }]} changed={changed} />)
   const btn = (name: string) => screen.getByRole('button', { name })
   await screen.findByText('- Note')
-  expect(screen.getByText(en.ui.memoryAuto)).toBeTruthy()
   const fields = screen.getAllByRole('term')
   expect(fields.map(field => field.textContent)).toEqual([en.ui.name, en.ui.duty, en.ui.body])
   const values = screen.getAllByRole('definition')
@@ -3135,7 +3135,7 @@ it('offers team review chips only in coaching inputs and replays them distinctly
   expect(view.container.textContent).toBe(raw)
 })
 
-it('M4 displays legacy loading settings and requires complete routing for edits on a legacy Markdown memory', async () => {
+it('edits legacy memory with just a title and a trigger, without a load selector', async () => {
   const meta = { id: 'lesson', title: 'Claim form', scope: 'role_long_term', createdAt: '2026-06-01T00:00:00Z' }
   let file = { text: serializeMarkdown(meta, 'Sign here'), hash: 'a'.repeat(64) }
   const call = vi.fn(async (method: string, input: { memoryId?: string; text?: string }) => {
@@ -3148,23 +3148,22 @@ it('M4 displays legacy loading settings and requires complete routing for edits 
     return []
   })
   harness(call).mount(<Documents roleId="editor" revision={1} changed={() => {}} />)
-  await screen.findByText(en.ui.memoryAuto)
+  await screen.findByText('Sign here')
   const open = async () => {
     fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · ' + meta.title }))
     fireEvent.click(await screen.findByText(en.ui.edit, { selector: '[role="menuitem"]' }))
   }
   await open()
-  fireEvent.change(screen.getByLabelText(en.ui.memoryLoad), { target: { value: 'on_demand' } })
+  expect(screen.queryByRole('combobox')).toBeNull()
   expect(screen.getByText(en.ui.memoryWhenHint)).toBeTruthy()
   fireEvent.change(screen.getByLabelText(en.ui.memoryWhen), { target: { value: 'Filing a claim' } })
   expect(screen.queryByText(en.ui.memoryWhenHint)).toBeNull()
   fireEvent.click(screen.getByText(en.ui.save))
   await screen.findByText(en.ui.memoryWhen + ' · Filing a claim')
-  expect(screen.getByText(en.ui.memoryOnDemand)).toBeTruthy()
   expect(file.text).toContain('load: on_demand')
   expect(file.text).toContain('when: Filing a claim')
   await open()
-  expect(screen.queryByRole('option', { name: en.ui.memoryAuto })).toBeNull()
+  expect(screen.queryByRole('combobox')).toBeNull()
   fireEvent.change(screen.getByLabelText(en.ui.memoryWhen), { target: { value: '' } })
   fireEvent.click(screen.getByText(en.ui.save))
   expect((screen.getByText(en.ui.save) as HTMLButtonElement).disabled).toBe(true)
@@ -3202,9 +3201,9 @@ it('blocks the workspace, migrates two roles at once, and rechecks all roles bef
   vi.useFakeTimers()
   const fixture = migrationLibrary({
     A: [{ id: 'one', title: 'Old' }, { id: 'two', title: 'A title @[Other](role-team-review:other)' }],
-    B: [{ id: 'three', title: 'Has trigger', when: 'Filing' }],
+    B: [{ id: 'three', title: 'Missing trigger' }],
     C: [{ id: 'four', title: 'Always', load: 'always' }],
-    D: [{ id: 'five', title: 'Complete', when: 'Filing', load: 'always' }],
+    D: [{ id: 'five', title: 'Complete', when: 'Filing' }],
   })
   const h = harness(fixture.call)
   const send = vi.mocked(h.ui.sendTrainingMessage)
@@ -3346,7 +3345,7 @@ it('keeps badges in a separate row and shows a title already present in the body
   expect(first.querySelector('strong')).toBeNull()
   expect(second.querySelector('strong')?.textContent).toBe('second')
   expect(second.querySelector('strong')?.nextElementSibling?.className).toBe('rt-memory-meta')
-  expect(first.querySelector('.rt-memory-meta small')?.textContent).toBe(en.ui.memoryAlways)
+  expect(first.querySelector('.rt-memory-meta')?.textContent).toBe(en.ui.memoryWhen + ' · Filing')
 })
 
 it('keeps one request for twelve unchanged cards throughout three minutes of native running heartbeats', async () => {
@@ -3675,7 +3674,7 @@ it('runs full seat coaching roundtrip with modal prompts, guards, temporary spli
     language: 'zh', runId: 'r1', teamTitle: 'Alpha', seatId: 's1', seatName: '侦察', note: '改配置前先核对', includeContext: true,
   })
   expect(zhTier2).toContain('用户关注点：改配置前先核对')
-  expect(zhTier2).toContain('请优先沉淀为经验（同主题先修订已有经验，仅长期岗位职责变化才改角色设定）')
+  expect(zhTier2).toContain('同主题先修订已有经验，常驻约束写进角色正文 body')
   const enTier1 = buildCoachPrompt({
     language: 'en', runId: 'r1', teamTitle: 'Alpha', seatId: 's1', seatName: 'Scout', note: '', includeContext: true,
   })
@@ -3686,6 +3685,11 @@ it('runs full seat coaching roundtrip with modal prompts, guards, temporary spli
   })
   expect(enTier2).toContain('User note: Verify fields first')
   expect(enTier2).toContain('save it directly')
+  for (const draft of [zhTier1, zhTier2, enTier1, enTier2]) {
+    expect(draft).toContain('title')
+    expect(draft).toContain('when')
+    expect(draft).not.toMatch(/\b(load|always|on_demand)\b/)
+  }
 
   const run = {
     runId: 'team-rt',
@@ -3991,8 +3995,8 @@ it.each(['en', 'zh'] as const)('prefills a localized team chip and a complete ro
       'specific cases, one-off project names and temporary paths', 'one update_role call', 'decision criteria',
       'Skip it if none', 'why none was needed']
   for (const term of [seatId, 'inspect_team_overview', 'read_team_transcript', 'generation', 'update_role', 'summary',
-    'body', 'remember_experience', 'title', 'when', 'load', 'on_demand', 'always', ...requirements]) expect(text).toContain(term)
-  expect(text).not.toMatch(/直接完成三项更新|complete all three updates|待我确认后再保存|wait for my confirmation/i)
+    'body', 'remember_experience', 'title', 'when', ...requirements]) expect(text).toContain(term)
+  expect(text).not.toMatch(/\b(load|on_demand|always)\b|直接完成三项更新|complete all three updates|待我确认后再保存|wait for my confirmation/i)
 })
 
 it.each(['missing', 'rejected', 'throws', 'no codec'])('falls back to a sendable team mention when reference insertion is %s', why => {

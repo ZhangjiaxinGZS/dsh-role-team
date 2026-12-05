@@ -258,8 +258,8 @@ export default class RoleTeamService extends TypertRemoteService implements Role
       .sort((a, b) => a.generation - b.generation)
   }
 
-  @Remote async rememberExperience({ roleId, body, title, ...routing }: Input<'rememberExperience'>) {
-    return this.runtime.training.rememberExperience(roleId, body, title, routing)
+  @Remote async rememberExperience({ roleId, body, title, when }: Input<'rememberExperience'>) {
+    return this.runtime.training.rememberExperience(roleId, body, title, when)
   }
 
   @Remote async openTraining(request: Input<'openTraining'>) {

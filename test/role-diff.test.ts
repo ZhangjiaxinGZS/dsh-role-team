@@ -49,3 +49,12 @@ it('distinguishes title-only edits and all-added experiences', () => {
   expect(added.summary.en).toBe('Added experience (+2/-0 lines)')
   expect(experienceDiff(note, { ...note, body: note.body + '\nthree' }).summary.en).toContain('+1/-0')
 })
+
+it('reports only the trigger when routing metadata changes', () => {
+  const old = { title: 'Check', body: 'Review', when: 'Before sign-off', load: 'always' }
+  const normalized = { ...old, load: 'on_demand' }
+  expect(experienceDiff(old, normalized).changes[0].routingHunks).toBeUndefined()
+  const diff = experienceDiff(old, { ...normalized, when: 'At handover' })
+  expect(diff.changes[0].routingHunks).toEqual([{ start: 1, lines: ['-when: Before sign-off', '+when: At handover'] }])
+  expect(diff.summary.en).toContain('Trigger changed')
+})

@@ -11,12 +11,16 @@ export function TrainingChangeCard({ receipts, t, language = 'en' }: Pick<Ui, 't
   const versions = [...new Set(receipts.flatMap(r => r.revision ? ['v' + r.revision] : []))]
   return <section className="rt-change-card" aria-label={t('savedUpdates')}>
     <header><strong>{t('savedUpdates')}</strong>{versions.length > 0 && <small>{versions.join(' · ')}</small>}</header>
-    <p>{[...new Set(receipts.map(r => r.summary[language]))].join(' · ')}</p>
-    {receipts.flatMap(r => r.changes.map((change, index) =>
-      <details key={r.callId + '/' + index}>
+    <p>{[...new Set(receipts.map(r => r.summary[language].replace(/ · (?:Loading settings changed|加载设置已更新)$/, '')))].join(' · ')}</p>
+    {receipts.flatMap(r => r.changes.map((change, index) => {
+      // Historical receipts also recorded the old load mode in these hunks.
+      const triggers = 'routingHunks' in change ? change.routingHunks?.map(h => ({
+        ...h, lines: h.lines.filter(line => /^[-+]when: /.test(line)),
+      })).filter(h => h.lines.length) : undefined
+      return <details key={r.callId + '/' + index}>
         <summary><b>{t(fieldLabels[change.field])}</b>{'title' in change && <span>{change.title}</span>}</summary>
-        {'routingHunks' in change && change.routingHunks?.length ? <div>
-          <b>{t('memoryLoad')}</b><DiffLines hunks={change.routingHunks} />
+        {triggers?.length ? <div>
+          <b>{t('memoryWhen')}</b><DiffLines hunks={triggers} />
         </div> : null}
         {'titleHunks' in change && change.titleHunks?.length ? <div>
           <b>{t('memoryTitle')}</b><DiffLines hunks={change.titleHunks} />
@@ -24,7 +28,8 @@ export function TrainingChangeCard({ receipts, t, language = 'en' }: Pick<Ui, 't
         {'savedText' in change ? <div className="rt-saved-text">{change.savedText || '—'}</div>
           : 'body' in change && !change.hunks ? <div className="rt-saved-text">{change.body}</div>
           : <DiffLines hunks={change.hunks ?? []} />}
-      </details>))}
+      </details>
+    }))}
   </section>
 }
 

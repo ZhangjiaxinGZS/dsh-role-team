@@ -57,7 +57,7 @@ function linePatch(before: string, after: string) {
   }))
 }
 
-type Experience = Pick<MemoryMeta, 'title' | 'when' | 'load'> & { body: string }
+type Experience = Pick<MemoryMeta, 'title' | 'when'> & { body: string }
 export function experienceDiff(before: Experience | undefined, after: Experience) {
   const hunksFor = (from: string, to: string) => {
     // Compare visible lines. Appending to a note without a final newline still leaves its last line intact.
@@ -66,8 +66,8 @@ export function experienceDiff(before: Experience | undefined, after: Experience
   }
   const hunks = hunksFor(before?.body ?? '', after.body)
   const titleHunks = before && before.title !== after.title ? hunksFor(before.title, after.title) : undefined
-  const routing = (entry?: Experience) => [entry?.when && 'when: ' + entry.when, 'load: ' + (entry?.load ?? 'auto')].filter(Boolean).join('\n')
-  const routingHunks = hunksFor(routing(before), routing(after))
+  const trigger = (entry?: Experience) => entry?.when ? 'when: ' + entry.when : ''
+  const routingHunks = hunksFor(trigger(before), trigger(after))
   let added = 0, removed = 0
   for (const { lines } of hunks) for (const line of lines) {
     if (line.startsWith('+')) added++
@@ -79,8 +79,8 @@ export function experienceDiff(before: Experience | undefined, after: Experience
     : { en: (before ? 'Revised experience' : 'Added experience') + count + ' lines)',
         zh: (before ? '修订经验' : '新增经验') + count + ' 行)' }
   if (routingHunks.length) {
-    summary.en += ' · Loading settings changed'
-    summary.zh += ' · 加载设置已更新'
+    summary.en += ' · Trigger changed'
+    summary.zh += ' · 适用场景已更新'
   }
   return { summary, changes: [{ field: before ? 'revisedExperience' : 'newExperience', title: after.title, body: after.body,
     hunks, ...(titleHunks && { titleHunks }), ...(routingHunks.length ? { routingHunks } : {}) }] } satisfies Pick<TrainingReceipt, 'summary' | 'changes'>

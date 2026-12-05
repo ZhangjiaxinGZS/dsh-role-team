@@ -7,7 +7,7 @@ import { experienceDiff, roleDiff, trainingReceipt, type TrainingReceipt } from 
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { fileId, roleMeta, memoryMeta, memoryWriteFields, type EditResult, type MemoryMeta, type IndexRecord } from '../../shared/index.js'
+import { fileId, roleMeta, memoryMeta, memoryWriteFields, type EditResult, type IndexRecord } from '../../shared/index.js'
 import type { Input } from '../../shared/runtime.js'
 import { coachingGuidance } from './write-boundary.js'
 import { RoleStore } from '../role-store/index.js'
@@ -20,7 +20,6 @@ import type { NativeTeam } from '../team-runtime/native.js'
 
 type Training = IndexRecord<'training_sessions'>
 const text = z.string().trim().min(1).max(24000)
-type Routing = Pick<Input<'rememberExperience'>, 'when' | 'load'>
 const inputs = [
   z.strictObject({
     name: z.string().trim().min(1).max(160).optional(),
@@ -174,26 +173,25 @@ export class TrainingRuntime {
     if (!row) throw new Error('Training session not found')
     return row
   }
-  async rememberExperience(roleId: string, body: string, title: string, routing: Routing) {
-    return (await this.saveExperience(roleId, body, title, routing)).id
+  async rememberExperience(roleId: string, body: string, title: string, when: string) {
+    return (await this.saveExperience(roleId, body, title, when)).id
   }
-  private async saveExperience(roleId: string, body: string, title: string, routing: Routing) {
-    const fields = memoryWriteFields.parse({ title, ...routing })
+  private async saveExperience(roleId: string, body: string, title: string, when: string) {
+    const fields = memoryWriteFields.parse({ title, when })
     const content = text.parse(body)
     const ref = { roleId: fileId.parse(roleId), memoryId: 'note-' + digest(content).slice(0, 32) }
     const role = await this.roles.readDocument({ roleId })
     if (!role && !this.current(roleId).length) throw new Error('Role not found')
     const current = await this.roles.readDocument(ref)
     const entry = current && parseMarkdown(current.text, memoryMeta, ref.memoryId, 'memory.md')
-    const sameRouting = (meta: Pick<MemoryMeta, 'when' | 'load'>) =>
-      fields.when === meta.when && fields.load === meta.load
-    if (entry && !sameRouting(entry.meta))
-      throw new Error('This experience already exists with different loading settings. Revise the existing entry.')
+    if (entry && entry.meta.when !== fields.when)
+      throw new Error('This experience already exists with a different trigger. Revise the existing entry.')
     if (entry && entry.body !== content)
       throw new Error('This experience was edited. Review the existing entry.')
     const meta = {
       id: ref.memoryId,
       ...fields,
+      load: 'on_demand' as const,
       scope: 'role_long_term',
       createdAt: new Date().toISOString(),
     }
@@ -213,7 +211,7 @@ export class TrainingRuntime {
     })
     if (!result.ok && result.code === 'conflict' && result.current) {
       const concurrent = parseMarkdown(result.current.text, memoryMeta, ref.memoryId, 'memory.md')
-      if (concurrent.body === content && sameRouting(concurrent.meta)) return { id: ref.memoryId, receipt: undefined }
+      if (concurrent.body === content && concurrent.meta.when === fields.when) return { id: ref.memoryId, receipt: undefined }
     }
     const revision = saved(result).status.publishedRevision!
     if (result.unchanged) return { id: ref.memoryId, receipt: undefined }
@@ -254,7 +252,7 @@ export class TrainingRuntime {
         snapshot?.role.meta.name ?? row.roleId,
         snapshot?.role.meta.summary,
         snapshot?.role.body,
-        ...(snapshot?.memories.map((m) => '[' + m.meta.id + '] (' + (m.meta.load ?? 'auto') + ') ' + m.meta.title + (m.meta.when ? ' — ' + m.meta.when : '') + '\n' + m.body) ?? []),
+        ...(snapshot?.memories.map((m) => '[' + m.meta.id + '] ' + m.meta.title + (m.meta.when ? ' — ' + m.meta.when : '') + '\n' + m.body) ?? []),
       ]
         .filter(Boolean)
         .join('\n'),
@@ -317,7 +315,7 @@ export class TrainingRuntime {
             if (!result.unchanged && diff.changes.length) receipt = { kind: 'role-team-change', revision: status.publishedRevision!,
               summary: diff.summary, changes: diff.changes }
           } else if (name === 'revise_experience') {
-            const { memoryId, title, body, when, load } = inputs[2].parse(args)
+            const { memoryId, title, body, when } = inputs[2].parse(args)
             const known = snapshot?.memories.find((m) => m.meta.id === memoryId)
             if (!known) throw new Error('Unknown published experience for this role')
             const file = await this.roles.readDocument({ ...ref, memoryId })
@@ -327,12 +325,12 @@ export class TrainingRuntime {
               !current ||
               current.body !== known.body ||
               current.meta.title !== known.meta.title ||
-              current.meta.when !== known.meta.when || current.meta.load !== known.meta.load
+              current.meta.when !== known.meta.when
             ) {
               snapshot = await loadSnapshot()
               throw new Error('The experience changed. Check the updated role profile before editing.')
             }
-            const meta = { ...current.meta, title, when, load }
+            const meta = { ...current.meta, title, when, load: 'on_demand' as const }
             const result = await this.roles.saveDocumentWithOutcome({
               ...ref, memoryId, expectedHash: file.hash, text: serializeMarkdown(meta, body),
             })
@@ -340,8 +338,8 @@ export class TrainingRuntime {
             if (!result.unchanged) receipt = { kind: 'role-team-change',
               revision: status.publishedRevision!, ...experienceDiff({ ...current.meta, body: current.body }, { ...meta, body }) }
           } else {
-            const { body, title, ...routing } = inputs[1].parse(args)
-            receipt = (await this.saveExperience(row.roleId, body, title, routing)).receipt
+            const { body, title, when } = inputs[1].parse(args)
+            receipt = (await this.saveExperience(row.roleId, body, title, when)).receipt
           }
           snapshot = await loadSnapshot()
           return receipt ?? null

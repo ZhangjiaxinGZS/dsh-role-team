@@ -181,10 +181,6 @@
     "chooseModel": "选择模型",
     "effort": "推理档位",
     "modelDefault": "模型默认",
-    "memoryLoad": "加载方式",
-    "memoryAuto": "自动",
-    "memoryAlways": "始终生效",
-    "memoryOnDemand": "按场景查阅",
     "memoryWhenHint": "建议填写适用场景，方便模型在需要时查阅这条经验。",
     "memoryWhen": "适用场景",
     "memoryTitle": "经验标题",
@@ -352,10 +348,9 @@
     "defaultPermission": "默认权限",
     "defaultsEffectHint": "新会话使用此模型。培养对话与新团队的队长使用此权限，队员跟随队长权限。",
     "unavailableModel": "当前不可用",
-    "chooseMemoryLoad": "请选择加载方式",
-    "requiredMemoryFields": "请填写单行标题、适用场景，并选择加载方式。",
+    "requiredMemoryFields": "请填写单行标题与具体适用场景。",
     "migrationTitle": "角色经验升级",
-    "migrationIntro": "旧经验需要补齐适用场景与加载方式。开始后，各角色私教会逐条整理；全库复核通过后即可进入团队工作台。",
+    "migrationIntro": "旧经验需要补齐适用场景。开始后，各角色私教会逐条整理；全库复核通过后即可进入团队工作台。",
     "migrationStart": "开始升级整理",
     "migrationWaiting": "等待中",
     "migrationRunning": "整理中",
@@ -370,6 +365,6 @@
     "migrationFoundMore": "全库复核发现还有待整理的经验。",
     "migrationDone": "全部升级完成",
     "migrationEnter": "开始使用",
-    "migrationInstruction": "以下每行是记忆 ID 与带引号的标题。请保留核心事实和完整正文，逐条用 revise_experience 补齐简洁的单行 title、具体的适用场景 when 和明确的 load（常驻约束选 always，特定场景选 on_demand）。直接整理完列出的每一条，无需停下反问，不删除或合并经验。"
+    "migrationInstruction": "以下每行是记忆 ID 与带引号的标题。请保留核心事实和完整正文，逐条用 revise_experience 补齐简洁的单行 title 和具体的适用场景 when。直接整理完列出的每一条，无需停下反问，不删除或合并经验。"
   }
 }

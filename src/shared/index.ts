@@ -47,10 +47,9 @@ export const memoryMeta = z.strictObject({
   source: z.string().optional(),
   createdAt: timestamp,
 })
-// New writes require explicit routing. Legacy Markdown and frozen snapshots keep the permissive reader above.
+// New writes require a title and a trigger. Legacy Markdown and frozen snapshots keep the permissive reader above.
 export const memoryWriteFields = z.object({
   when: memoryMeta.shape.when.unwrap(),
-  load: memoryMeta.shape.load.unwrap(),
   title: z.string().trim().min(1).max(160).regex(/^[^\r\n\u2028\u2029]+$/),
 })
 export type RoleMeta = z.infer<typeof roleMeta>

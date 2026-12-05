@@ -208,11 +208,12 @@ it('renders signed body and title edits, all-added lines, and verbatim historica
 
 it('M3 shows saved routing changes even when the experience body is unchanged', () => {
   const edited = result('revise_experience', {}, '', { meta: { kind: 'role-team-change', revision: 4,
-    summary: { en: 'Loading settings changed', zh: '加载设置已更新' },
+    summary: { en: 'Revised experience (+0/-0 lines) · Loading settings changed', zh: '修订经验 (+0/-0 行) · 加载设置已更新' },
     changes: [{ field: 'revisedExperience', title: 'Claim', body: 'Same', hunks: [],
       routingHunks: [{ start: 1, lines: ['-load: auto', '+when: Filing a claim', '+load: on_demand'] }] }] } })
   render(<TrainingChangeCard receipts={trainingChanges([edited])} t={t} />)
   fireEvent.click(screen.getByText(en.ui.revisedExperience).closest('summary')!)
   expect(screen.getByText('+when: Filing a claim').dataset.sign).toBe('+')
-  expect(screen.getByText('-load: auto').dataset.sign).toBe('-')
+  expect(screen.getByText(en.ui.memoryWhen)).toBeTruthy()
+  expect(screen.queryByText(/load:|on_demand|Loading settings/)).toBeNull()
 })
