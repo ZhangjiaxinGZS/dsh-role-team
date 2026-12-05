@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { fileId, roleMeta, memoryMeta, memoryWriteFields, type EditResult, type MemoryMeta, type IndexRecord } from '../../shared/index.js'
 import type { Input } from '../../shared/runtime.js'
-import { checkBodyPreservation, checkCoachingEdit, coachingGuidance } from './write-boundary.js'
+import { coachingGuidance } from './write-boundary.js'
 import { RoleStore } from '../role-store/index.js'
 import { digest, parseMarkdown, serializeMarkdown } from '../role-store/markdown.js'
 import type { Index } from '../storage/index.js'
@@ -172,9 +172,9 @@ export class TrainingRuntime {
     return row
   }
   async rememberExperience(roleId: string, body: string, title: string, routing: Routing) {
-    return (await this.saveExperience(roleId, body, title, 'zh', routing)).id
+    return (await this.saveExperience(roleId, body, title, routing)).id
   }
-  private async saveExperience(roleId: string, body: string, title: string, locale: 'en' | 'zh', routing: Routing) {
+  private async saveExperience(roleId: string, body: string, title: string, routing: Routing) {
     const fields = memoryWriteFields.parse({ title, ...routing })
     const content = text.parse(body)
     const ref = { roleId: fileId.parse(roleId), memoryId: 'note-' + digest(content).slice(0, 32) }
@@ -193,11 +193,6 @@ export class TrainingRuntime {
       ...fields,
       scope: 'role_long_term',
       createdAt: new Date().toISOString(),
-    }
-    if (!entry) {
-      checkCoachingEdit('memory body', undefined, content, locale)
-      checkCoachingEdit('title', undefined, meta.title, locale)
-      checkCoachingEdit('when', undefined, meta.when, locale)
     }
     if (!role) {
       const created = await this.roles.saveDocument({
@@ -288,7 +283,7 @@ export class TrainingRuntime {
             throw new Error('Training session mismatch')
           let receipt: TrainingReceipt | undefined
           if (name === 'update_role') {
-            const { name: displayName, summary, body, replaceAll } = inputs[0].parse(args)
+            const { name: displayName, summary, body } = inputs[0].parse(args)
             const previous = base ? parseMarkdown(base.text, roleMeta, row.roleId, 'role.md') : undefined
             const meta = previous?.meta ?? { id: row.roleId, name: row.roleId }
             if (displayName && displayName !== meta.name && /^(lead|root)$/i.test(displayName))
@@ -297,9 +292,6 @@ export class TrainingRuntime {
                   ? 'Reserved system name. Omit name to keep the current role name.'
                   : '系统名称不能用于改名。省略 name 即可保留当前角色名称。',
               )
-            checkCoachingEdit('name', meta.name, displayName, locale)
-            checkCoachingEdit('summary', meta.summary, summary, locale)
-            checkCoachingEdit('role body', previous?.body, body, locale)
             const next = serializeMarkdown(
               { ...meta, name: displayName ?? meta.name, ...(summary !== undefined && { summary }) },
               body,
@@ -308,7 +300,7 @@ export class TrainingRuntime {
               ...ref,
               text: next,
               expectedHash: base?.hash ?? null,
-            }, () => checkBodyPreservation(previous?.body, body, replaceAll, locale))
+            })
             if (!result.ok && result.code === 'conflict') {
               base = result.current
               snapshot = await loadSnapshot()
@@ -338,9 +330,6 @@ export class TrainingRuntime {
               throw new Error('The experience changed. Check the updated role profile before editing.')
             }
             const meta = { ...current.meta, title, when, load }
-            checkCoachingEdit('when', current.meta.when, meta.when, locale)
-            checkCoachingEdit('title', current.meta.title, title, locale)
-            checkCoachingEdit('memory body', current.body, body, locale)
             const result = await this.roles.saveDocumentWithOutcome({
               ...ref, memoryId, expectedHash: file.hash, text: serializeMarkdown(meta, body),
             })
@@ -349,7 +338,7 @@ export class TrainingRuntime {
               revision: status.publishedRevision!, ...experienceDiff({ ...current.meta, body: current.body }, { ...meta, body }) }
           } else {
             const { body, title, ...routing } = inputs[1].parse(args)
-            receipt = (await this.saveExperience(row.roleId, body, title, locale, routing)).receipt
+            receipt = (await this.saveExperience(row.roleId, body, title, routing)).receipt
           }
           snapshot = await loadSnapshot()
           return receipt ?? null

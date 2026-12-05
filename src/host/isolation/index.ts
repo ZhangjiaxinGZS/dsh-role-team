@@ -9,7 +9,6 @@ import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
 
 export const trainingTools = ['update_role', 'remember_experience', 'revise_experience'] as const
 
@@ -26,14 +25,6 @@ export async function workspacePath(path: string, roles: string) {
   return cwd
 }
 
-// Native references expand during pre-step, independently of the tool registry.
-export function safeInput(message: UserMessage) {
-  const kind: string = message.source.kind
-  return (
-    kind !== 'session-reference' &&
-    !message.content.some((block) => block.type === 'text' && block.text.includes('dsh-session:'))
-  )
-}
 // DSH's session-query and workspace-list plugins expose logs and identities outside the current tree.
 const crossSession = new Set([
   'session_search',
@@ -181,25 +172,11 @@ export function isolate(agent: Agent, roles: string, active: () => boolean, loca
         (inside(sandboxes, physical) && !(inside(sandboxes, cwd) && inside(cwd, physical)))
       )
         return deny
-      const info = await stat(physical).catch((e: NodeJS.ErrnoException) => {
-        if (e.code === 'ENOENT') return undefined
-        throw e
-      })
-      if (info?.isFile() && info.nlink > 1) return deny
     }
     return next()
   })
-  // Prepend and inspect both ends. A plugin can have prepared its reference before inbox admission.
-  scope.on(
-    'agent/pre-step',
-    async (payload, next) => {
-      if (payload.agent !== agent) return next()
-      if (!active() || payload.messages.some((message) => !safeInput(message))) return { kind: 'reject' }
-      const result = await next()
-      if (result.kind === 'reject') return result
-      if (result.messages.some((message) => !safeInput(message))) return { kind: 'reject' }
-      return result
-    },
-    { prepend: true },
-  )
+  scope.on('agent/pre-step', async (payload, next) => {
+    if (payload.agent === agent && !active()) return { kind: 'reject' }
+    return next()
+  }, { prepend: true })
 }

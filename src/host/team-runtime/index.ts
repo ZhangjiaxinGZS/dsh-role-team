@@ -318,13 +318,17 @@ export class TeamRuntime {
       if (!['permission/preset', 'sandbox/mode', 'approval/policy'].includes(event.type)) return
       const seat = this.index.seats.list().find((s) => s.currentSessionId === session.id)
       if (!seat) return
-      if (!seat.parentSeatId && event.type === 'permission/preset')
-        void this.index.runs
-          .update(seat.runId, (run) => ({ ...run, permissionPreset: event.data.preset }))
-          .catch((e) => ctx.logger.warn(String(e)))
-      // The preset and its knobs are appended together. Reconcile after the complete native switch.
+      // Read after all knob events in the switch have committed, including direct custom changes.
       queueMicrotask(() => {
+        if (this.disposed) return
         const { run, seats } = this.getTeam(seat.runId)
+        if (!seat.parentSeatId) {
+          void this.ordered('permission/' + run.runId, async () => {
+            const effective = ctx.get('permissionPresets')?.current(session)
+            if (effective && effective !== this.index.runs.get(run.runId)?.permissionPreset)
+              await this.index.runs.update(run.runId, row => ({ ...row, permissionPreset: effective }))
+          }).catch(e => ctx.logger.warn(String(e)))
+        }
         for (const s of seats.filter((s) => s.parentSeatId && s.status === 'active')) {
           const live = ctx.agents.get(s.currentSessionId as SessionId)
           if (live) {
@@ -670,8 +674,6 @@ export class TeamRuntime {
       this.active(seat.runId)
       if (seat.status !== 'active' || seat.joining || seat.removing || seat.currentGeneration !== input.generation)
         throw new Error('Seat generation is unavailable')
-      if (input.text.includes('dsh-session:'))
-        throw new Error('Cross-session references are unavailable')
       return seat
     }
     return this.ordered(check().runId, async () => {

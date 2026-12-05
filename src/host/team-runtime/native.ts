@@ -3,11 +3,12 @@ import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionSeq, type SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type SessionId, type SessionEvent, type SessionEventInput } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent-team'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import type { ModelChoice } from '../../shared/index.js'
 import type {} from '@deepseek-ai/dsh-permission-presets'
+import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type { Input } from '../../shared/runtime.js'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-workspace'
@@ -95,10 +96,36 @@ export class NativeTeam {
     const presets = this.ctx.get('permissionPresets')
     if (!presets) return
     const leader = this.ctx.agents.get(rootId as SessionId)
-    const mode = leader ? presets.current(leader.session) : saved
-    if (!mode) throw new Error('Team leader permission is unavailable')
-    if (mode === 'custom') throw new Error('Select a team permission preset on the lead')
-    presets.set(child.session, mode)
+    let mode = saved
+    try {
+      if (leader) mode = presets.current(leader.session)
+      if (!mode) throw new Error('Team leader permission is unavailable')
+    } catch (error) {
+      this.ctx.logger.warn(`Could not read permissions for team leader ${rootId}: ${String(error)}`)
+      return
+    }
+    if (mode !== 'custom') {
+      presets.set(child.session, mode)
+      return
+    }
+    try {
+      const sandbox = this.ctx.get('sandboxPolicy')
+      const approval = this.ctx.get('approval')
+      if (!leader || !sandbox?.resolve || !approval?.overrideOf || !child.session.append)
+        throw new Error('Host permission controls or live leader unavailable')
+      const sandboxMode = sandbox.resolve({ session: leader.session }).mode
+      const policyOf = (agent: Agent) => approval.overrideOf(agent.session) ?? approval.config.policy ?? 'ask'
+      const policy = policyOf(leader)
+      const changes: SessionEventInput[] = []
+      if (sandboxMode !== sandbox.resolve({ session: child.session }).mode)
+        changes.push(['sandbox/mode', { mode: sandboxMode }])
+      if (policy !== policyOf(child))
+        changes.push(['approval/policy', { policy }])
+      // These events are the native setters' durable state. Commit both changes together.
+      if (changes.length) child.session.append(changes)
+    } catch (error) {
+      this.ctx.logger.warn(`Could not mirror custom permissions from ${rootId} to ${child.id}: ${String(error)}`)
+    }
   }
   async exists(id: string) {
     try {
