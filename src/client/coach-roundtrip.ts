@@ -38,33 +38,15 @@ export function buildPromoteDebriefPrompt(language: 'en' | 'zh', teamTitle: stri
   const mention = { title: teamTitle, ref: reviewMention(teamTitle, runId) }
   if (language === 'zh') return {
     prefix: '请复盘你在 ', mention,
-    suffix: ` 中的工作（seatId 为 ${seatId}）。先用 inspect_team_overview 了解团队简报、成员分工和任务背景，再用 read_team_transcript 阅读本席位记录，必要时按 generation 回读早期记录。为理解全貌，可以查阅队长及相关成员的上下文。
+    suffix: ` 中的工作（seatId: ${seatId}）。用 inspect_team_overview 了解全队背景，用 read_team_transcript 读本席位记录。必要时按 generation 回读，或查队长及相关成员记录。
 
-只沉淀本角色自己的职责和工作方法。其他成员的职责、判断和经验不得记到自己名下。不要写入具体业务案例、一次性项目名或临时路径。
-
-请对照现有档案，逐一评估以下三项。只在本席位记录支持改进时更新，已经够用的内容保留原样。
-1. summary（职责简介）能否用一句话准确概括本角色的定位和职责？
-2. body（角色正文）是否写清职责、判断标准与协作方式？
-3. 长期经验：本角色是否实际用过某种可跨项目复用的方法，或发现了值得复用的避坑经验？
-
-若 summary 或 body 需要调整，在同一次 update_role 调用中填写这两项，保留仍适用的原有设定。只有发现值得新增的跨项目经验时才调用 remember_experience，写明简短的 title、触发条件 when、加载方式 load 和具体方法。优先使用 on_demand，核心通用约束可用 always。没有这样的经验就跳过，不必硬凑。
-
-最后按职责简介、角色正文、长期经验三项分别简述改了什么或为何无需更新，方便我在右侧档案区核对、微调或回滚。`,
+只沉淀本角色可跨项目复用的内容，不归入他人职责或经验，不写具体案例、一次性项目名或临时路径。检查简介、正文和长期经验。需改简介或正文时，用一次 update_role 填写 summary（一句话职责简介）与 body（职责、判断标准与协作方式），保留适用设定。确有可复用的方法或避坑经验时才用 remember_experience，附 title、when、load（优先 on_demand，核心约束可用 always），没有就跳过。简述三项各改了什么或为何无需更新。`,
   }
   return {
     prefix: 'Review your work in ', mention,
-    suffix: ` as seatId ${seatId}. Start with inspect_team_overview to understand the team brief, division of work and task background. Use read_team_transcript to read your seat’s records, including earlier generations by generation when needed. Consult the leader’s or relevant teammates’ transcripts when they clarify the project context.
+    suffix: ` (seatId: ${seatId}). Use inspect_team_overview for team context and read_team_transcript for your seat. Check earlier records by generation or consult the lead and relevant teammates as needed.
 
-Keep only this role’s own responsibilities and working methods. Never attribute another member’s duties, judgments or experience to this role. Exclude specific business cases, one-off project names and temporary paths.
-
-Review each of the following against the current profile. Make a change only when this seat’s records support an improvement. Keep any content that already serves its purpose.
-1. Does the summary capture this role’s purpose and responsibilities in one sentence?
-2. Does the body clearly describe the role’s responsibilities, decision criteria and ways of collaborating?
-3. For long-term experience, did this role use a method or identify a pitfall that would help on other projects?
-
-If either summary or body needs revision, include both fields in the same update_role call and preserve existing instructions that still apply. Call remember_experience only for a new lesson worth reusing across projects. Give it a short title, a when trigger, its load mode and the method itself. Prefer on_demand. Use always for core constraints that apply across projects. If there is no such lesson, skip the entry.
-
-Finish with a brief note for each of the three items explaining what changed or why no update was needed, so I can review, adjust or roll back changes in the profile panel on the right.`,
+Keep only this role’s reusable work. Exclude others’ duties and lessons, specific cases, one-off project names and temporary paths. Assess all three items. If either profile field needs revision, send both summary (one-sentence purpose) and body (duties, decision criteria and collaboration) in one update_role call. Keep valid guidance. Use remember_experience only for transferable methods or pitfalls, with title, when and load (prefer on_demand, use always for core constraints). Skip it if none. Briefly report each change or why none was needed.`,
   }
 }
 
