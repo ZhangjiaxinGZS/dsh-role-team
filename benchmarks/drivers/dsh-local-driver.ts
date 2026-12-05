@@ -218,8 +218,8 @@ async function execute(ctx: Context, trial: LiveTrial): ReturnType<LiveHostDrive
         generation: seat.currentGeneration,
         handoff: (answers.get(seat.currentSessionId) ?? '').slice(0, 8000),
       })
-      actors.set(next.currentSessionId, seat.roleId)
-      observe('reset', seat.roleId, 'new generation admitted')
+      actors.set(next.currentSessionId, workers[0])
+      observe('reset', workers[0], 'new generation admitted')
       await ctx.roleTeam.promptSeat({
         seatId: next.seatId,
         generation: next.currentGeneration,

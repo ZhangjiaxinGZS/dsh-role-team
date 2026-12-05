@@ -11,7 +11,7 @@ export function SeatCoachModal({
   launch,
 }: {
   run: Run
-  seat: Seat
+  seat: Seat & { roleId: string }
   layout: 'columns' | 'focus'
   drawerOpen: boolean
   close: () => void

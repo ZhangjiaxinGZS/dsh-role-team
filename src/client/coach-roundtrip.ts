@@ -25,6 +25,15 @@ export interface CoachLaunch {
   freshChat: boolean
 }
 
+export type TeamLaunch = CoachLaunch | (Omit<CoachLaunch, 'mode' | 'note' | 'includeContext' | 'freshChat'> & { mode: 'promotion' })
+
+export function buildPromoteDebriefPrompt(language: 'en' | 'zh', teamTitle: string, runId: string, seatId: string) {
+  const source = reviewMention(teamTitle, runId)
+  return language === 'zh'
+    ? `请复盘 ${source} 中 seatId 为 ${seatId} 的席位。用 read_team_transcript 仅读取此席位本人的记录，必要时按 generation 回读。禁止读取或混入其他成员的工作或经验。不要将具体业务案例、一次性项目名或临时路径写进档案。请先拟出可复用的角色职责（role.md）和跨项目通用方法（on_demand 按需经验卡及 when 触发条件），待我确认后再保存。`
+    : `Review only the records of seatId ${seatId} in ${source}. Use read_team_transcript for this seat alone, selecting earlier generations if needed. Never read or incorporate another member’s work or experience. Exclude specific business cases, one-off project names and temporary paths. Draft reusable responsibilities for role.md and cross-project methods as on_demand experience cards with explicit when triggers. Wait for my confirmation before saving.`
+}
+
 export interface TeamRestore {
   token: number
   runId: string

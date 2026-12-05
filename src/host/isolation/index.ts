@@ -103,7 +103,7 @@ export function installRolePrompt(agent: Agent, text: () => string, scope: Conte
 export function isolate(agent: Agent, roles: string, active: () => boolean, locale: 'zh' | 'en' = 'zh', team?: 'leader' | 'member', scope: Context = agent.ctx) {
   const tools = scope.tools
   // Mask inherited lookup tools for both native and PTC executors, including late registrations.
-  const blocked = (name: string) => blockedTool(name) || (!!team && name.startsWith('schedule_')) || (team === 'member' && (name.startsWith('team_schedule_') || name === 'update_team_brief'))
+  const blocked = (name: string) => blockedTool(name) || (!!team && name.startsWith('schedule_')) || (team === 'member' && (name.startsWith('team_schedule_') || name === 'update_team_brief' || name === 'add_team_member'))
   const masked = new Set<string>()
   const restrictLookup = () => {
     const names = tools

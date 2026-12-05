@@ -18,9 +18,8 @@ export async function replaceSeat(
     throw new Error('Replace or archive active descendants first')
   const parent = runtime.seat(seat.parentSeatId)
   if (!seat.reset) {
-    const snap = (await runtime.roles.isRetired(seat.roleId))
-      ? await runtime.snapshot(seat.roleId, seat.adoptedRoleRev)
-      : await runtime.latest(seat.roleId)
+    const snap = seat.roleId && !(await runtime.roles.isRetired(seat.roleId))
+      ? await runtime.latest(seat.roleId) : await runtime.resolveSeatSnapshot(seat)
     const intent = {
       sessionId: 'rt-child-' + randomUUID(),
       revision: snap.publishedRevision,
@@ -42,7 +41,7 @@ export async function replaceSeat(
   }))
   const next = generation + 1
   const name = runtime.nativeName(parent.seatId, seat.displayName, seat.roleId)
-  const snap = await runtime.snapshot(seat.roleId, intent.revision)
+  const snap = await runtime.resolveSeatSnapshot(seat, intent.revision)
   await index.generations.put({
     seatId,
     generation: next,

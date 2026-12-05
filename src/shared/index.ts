@@ -141,26 +141,27 @@ export const indexRecords = {
     seatId: key,
     runId: key,
     parentSeatId: key.nullable(),
-    roleId: fileId,
+    roleId: fileId.nullable(),
     displayName: key,
     currentGeneration: revision,
     currentSessionId: key,
     selection: modelChoice.optional(),
     nativeAgentName: key,
-    adoptedRoleRev: revision,
-    adoptedMemoryRev: revision,
+    adoptedRoleRev: z.int().nonnegative(),
+    adoptedMemoryRev: z.int().nonnegative(),
     approved: z.strictObject({ revision, afterTurn: z.int().nonnegative() }).optional(),
     seenRevision: revision.optional(),
     joining: z.literal(true).optional(),
     reset: z
-      .strictObject({ sessionId: key, revision, handoff: z.string(), startedAt: timestamp })
+      .strictObject({ sessionId: key, revision: z.int().nonnegative(), handoff: z.string(), startedAt: timestamp })
       .optional(),
     removing: z.strictObject({ startedAt: timestamp }).optional(),
     removedAt: timestamp.optional(),
     pendingRoleRev: revision.nullable(),
     pendingMemoryRev: revision.nullable(),
     status: z.enum(['active', 'resetting', 'archived']),
-  }),
+  }).refine(s => s.roleId === null ? s.adoptedRoleRev === 0 && s.adoptedMemoryRev === 0
+    : s.adoptedRoleRev > 0 && s.adoptedMemoryRev > 0, 'Adopted revisions must match the seat role'),
   seat_generations: z.strictObject({
     seatId: key,
     generation: revision,

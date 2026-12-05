@@ -2,9 +2,9 @@ import { MigrationGate, missingCards, type MigrationRole } from './MigrationGate
 import { UpdateNotice } from './UpdateNotice.js'
 import { rememberNavigation, useNavigation } from './navigation.js'
 import {
-  buildCoachPrompt,
+  buildCoachPrompt, buildPromoteDebriefPrompt,
   MissingRoleError,
-  type CoachLaunch,
+  type TeamLaunch,
   type CoachReturn,
   type TeamRestore,
 } from './coach-roundtrip.js'
@@ -13,6 +13,7 @@ import { useState, useRef, useEffect, useSyncExternalStore } from 'react'
 import { type WorkspacePreview, Notice, useAction, useLoad, useUi } from './ui.js'
 import { RoleLibrary, type LibraryRole } from './roles/RoleLibrary.js'
 import { EditorBuffers } from './roles/DocumentEditor.js'
+import { sessionTarget } from './workbench/SessionPane.js'
 import { Workbench } from './workbench/Workbench.js'
 import { SessionCache, WorkspaceSessions } from './workbench/session-cache.js'
 
@@ -40,8 +41,9 @@ export function App() {
 
 function RoleWorkspace({ recheck }: { recheck: () => void }) {
   const [migration, setMigration] = useState<MigrationRole[]>()
-  const { call, sendTrainingMessage, language, t, preview } = useUi(),
+  const { call, sendTrainingMessage, prefillTrainingDraft, retain, language, t, preview } = useUi(),
     [view, open] = useNavigation('page')
+  const [promotedRole, setPromotedRole] = useState<LibraryRole>()
   const [coachReturn, setCoachReturn] = useState<CoachReturn>()
   const [teamRestore, setTeamRestore] = useState<TeamRestore>()
   const restoreSeq = useRef(0)
@@ -110,6 +112,9 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
     }
     previousCatalog.current = catalog.data
   }, [catalog.data, sessions])
+  useEffect(() => {
+    if (promotedRole && catalog.data?.some(r => r.id === promotedRole.id)) setPromotedRole(undefined)
+  }, [catalog.data, promotedRole])
   const needed = catalog.data?.filter(r => r.missing.length)
   useEffect(() => {
     if (!migration && needed?.length) setMigration(needed)
@@ -118,7 +123,7 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
   if (!catalog.data) return <main className="rt-app" aria-busy={!catalog.error}>
     {catalog.error ? <><Notice>{catalog.error}</Notice><button onClick={catalog.refresh}>{t('retry')}</button></> : t('loading')}
   </main>
-  async function coachFromTeam(launch: CoachLaunch) {
+  async function coachFromTeam(launch: TeamLaunch) {
     const [liveRoles, liveTrainings] = await Promise.all([
       call('listRoles'),
       call('listTrainings', { roleId: launch.roleId }),
@@ -128,7 +133,20 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
       catalog.refresh()
       throw new MissingRoleError(t('coachRoleMissing'))
     }
-    if (launch.mode === 'withContext') {
+    if (launch.mode === 'promotion') {
+      const training = await call('createTraining', { roleId: launch.roleId, mode: 'debrief', sourceRunId: launch.runId })
+      const lease = sessions.acquire('role/' + launch.roleId, sessionTarget(training.sessionId), retain)
+      try {
+        await lease.reference.ready
+        prefillTrainingDraft(lease.reference.binding, buildPromoteDebriefPrompt(language ?? 'en', launch.runTitle, launch.runId, launch.seatId))
+        // The catalog refresh can finish after navigation. Mount the new chat immediately.
+        setPromotedRole({ id: launch.roleId, name: launch.seatName, revision: 1, empty: true,
+          trainingSessionIds: [training.sessionId], latestTraining: training })
+      } finally {
+        lease.release()
+        catalog.refresh()
+      }
+    } else if (launch.mode === 'withContext') {
       const training = launch.freshChat
         ? await call('createTraining', { roleId: launch.roleId, mode: 'debrief', sourceRunId: launch.runId })
         : await call('openTraining', { roleId: launch.roleId })
@@ -206,7 +224,7 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
         ) : (
           <EditorBuffers.Provider value={buffers}>
             <RoleLibrary
-              roles={catalog.data ?? []}
+              roles={promotedRole && !catalog.data.some(r => r.id === promotedRole.id) ? [...catalog.data, promotedRole] : catalog.data}
               changed={catalog.refresh}
               coachReturn={coachReturn}
               onReturnToTeam={returnToTeam}

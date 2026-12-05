@@ -119,8 +119,11 @@ export class TrainingRuntime {
     const { mode, sourceRunId } = input
     const roleId = fileId.parse(input.roleId)
     if (await this.roles.isRetired(roleId)) throw new Error('Role ID is retired: ' + roleId)
-    if (sourceRunId && this.index.runs.get(sourceRunId)?.status !== 'active')
-      throw new Error('Unknown active team')
+    if (sourceRunId) {
+      const status = this.index.runs.get(sourceRunId)?.status
+      if (status !== 'active' && !(mode === 'debrief' && status === 'archived'))
+        throw new Error('Unknown active team')
+    }
     if (mode !== 'create' && !(await this.roles.readDocument({ roleId })))
       throw new Error('Role must exist for coaching')
     const previous = this.current(roleId).at(-1)

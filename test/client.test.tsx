@@ -27,7 +27,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createPluginUpdate } from '../src/client/plugin-update.js'
 import { UpdateNotice } from '../src/client/UpdateNotice.js'
 import { App, LibrarySettings, PreviewToggle } from '../src/client/App.js'
-import { buildCoachPrompt } from '../src/client/coach-roundtrip.js'
+import { buildCoachPrompt, buildPromoteDebriefPrompt } from '../src/client/coach-roundtrip.js'
 import { rememberNavigation, rememberRoleView } from '../src/client/navigation.js'
 import { DocumentEditor, Documents, EditorBuffers } from '../src/client/roles/DocumentEditor.js'
 import { TeamSetup } from '../src/client/team-setup/TeamSetup.js'
@@ -154,7 +154,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
 }))
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 const Scope = createContext('')
-const seat = (sid: string, parent: string | null): Seat => ({
+const seat = (sid: string, parent: string | null): Seat & { roleId: string } => ({
   seatId: sid,
   runId: 'a',
   parentSeatId: parent,
@@ -243,6 +243,7 @@ function harness(call: ReturnType<typeof vi.fn>) {
     )
   }
   const ui: Ui = {
+    prefillTrainingDraft: vi.fn(),
     sendTrainingMessage: vi.fn(async () => {}),
     waitTrainingSession: vi.fn(() => new Promise<never>(() => {})),
     sessionList: sessionCatalog('ready'),
@@ -3801,4 +3802,73 @@ it('runs full seat coaching roundtrip with modal prompts, guards, temporary spli
   fireEvent.click(leadBack2)
   await screen.findByText(en.ui.coachTeamDeleted.replace('{title}', 'Alpha'))
   view.unmount()
+})
+
+it.each(['active', 'archived'] as const)('promotes a temporary seat in a %s team with a reviewable draft and returns to the same seat', async status => {
+  installTestStorage()
+  rememberNavigation('page', 'teams')
+  rememberNavigation('team', 'temp-team')
+  const lead = { ...seat('lead', null), runId: 'temp-team' }
+  let temp: Seat = { ...seat('analyst', 'lead'), roleId: null, displayName: 'Analyst', runId: 'temp-team',
+    status, adoptedRoleRev: 0, adoptedMemoryRev: 0 }
+  const teamRun = { runId: 'temp-team', title: 'Field', leaderSeatId: lead.seatId, rootSessionId: lead.currentSessionId, status }
+  let training: { sessionId: string; roleId: string; trainingId: string } | undefined
+  let conflict = status === 'active'
+  const call = vi.fn(async (method: string, req?: any) => {
+    if (method === 'listTeams') return [teamRun]
+    if (method === 'getTeam') return { run: teamRun, seats: [lead, temp] }
+    if (method === 'listTrainings') return training ? [training] : []
+    if (method === 'listRoles') return [lead.roleId, ...(temp.roleId ? [temp.roleId] : [])].map(roleId => ({ roleId, publishedRevision: 1 }))
+    if (method === 'readSnapshot') return { role: { meta: { id: req, name: req === 'lead' ? 'Lead' : temp.displayName }, body: '' }, memories: [] }
+    if (method === 'renameSeat') return temp = { ...temp, displayName: req.displayName }
+    if (method === 'promoteSeat') {
+      if (conflict) { conflict = false; throw Error('已存在同名角色，请重新输入') }
+      return temp = { ...temp, roleId: 'saved', displayName: req.name ?? temp.displayName, adoptedRoleRev: 1, adoptedMemoryRev: 1 }
+    }
+    if (method === 'createTraining') return training = { sessionId: 'new-debrief', roleId: req.roleId, trainingId: 'training01' }
+    if (method === 'openTraining') return training
+    if (method === 'listMemories' || method === 'teamSchedules') return []
+    return null
+  })
+  const h = harness(call)
+  h.mount(<App />)
+  await screen.findByText(en.ui.temporarySeat)
+  const chip = () => document.querySelector<HTMLButtonElement>('.rt-chip[data-seat="analyst"]')!
+  expect(document.querySelector('.rt-chip[data-seat="lead"]')?.textContent).not.toContain(en.ui.temporarySeat)
+  fireEvent.contextMenu(chip())
+  expect(screen.queryByRole('menuitem', { name: en.ui.coachInLibrary })).toBeNull()
+  if (status === 'active') {
+    fireEvent.click(screen.getByRole('menuitem', { name: en.ui.renameSeat }))
+    const rename = within(screen.getByRole('dialog'))
+    fireEvent.change(rename.getByRole('textbox'), { target: { value: 'Researcher' } })
+    fireEvent.click(rename.getByRole('button', { name: en.ui.renameSeat }))
+    await waitFor(() => expect(chip().textContent).toContain('Researcher'))
+    fireEvent.click(chip())
+    fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · Researcher' }))
+  } else expect(screen.queryByRole('menuitem', { name: en.ui.renameSeat })).toBeNull()
+  fireEvent.click(screen.getByRole('menuitem', { name: en.ui.promoteSeat }))
+  const modal = within(screen.getByRole('dialog'))
+  expect(modal.queryByRole('textbox')).toBeNull()
+  fireEvent.click(modal.getByRole('button', { name: en.ui.promoteSeat }))
+  if (status === 'active') {
+    expect(await modal.findByText(en.ui.seatNameConflict)).toBeTruthy()
+    fireEvent.change(modal.getByRole('textbox'), { target: { value: 'Field researcher' } })
+    fireEvent.click(modal.getByRole('button', { name: en.ui.promoteSeat }))
+  }
+  const back = await screen.findByRole('button', { name: en.ui.coachReturnTeam.replace('{title}', 'Field') })
+  expect(call).toHaveBeenCalledWith('createTraining', { roleId: 'saved', mode: 'debrief', sourceRunId: teamRun.runId })
+  expect(h.ui.prefillTrainingDraft).toHaveBeenCalledOnce()
+  const draft = vi.mocked(h.ui.prefillTrainingDraft).mock.calls[0][1]
+  for (const term of ['@[Field](role-team-review:temp-team)', 'seatId analyst', 'another member', 'one-off', 'temporary paths',
+    'role.md', 'on_demand', 'when', 'confirmation']) expect(draft).toContain(term)
+  expect(h.ui.sendTrainingMessage).not.toHaveBeenCalled()
+  fireEvent.click(back)
+  await waitFor(() => expect(chip().getAttribute('aria-pressed')).toBe('true'))
+  expect(chip().textContent).not.toContain(en.ui.temporarySeat)
+})
+
+it('prepares the Chinese promotion draft with the same seat and publication boundaries', () => {
+  const draft = buildPromoteDebriefPrompt('zh', '小组', 'team-001', 'seat-001')
+  for (const term of ['@[小组](role-team-review:team-001)', 'seat-001', '仅读取此席位本人', '禁止读取或混入其他成员',
+    '具体业务案例', '一次性项目名', '临时路径', 'role.md', 'on_demand', 'when', '待我确认后再保存']) expect(draft).toContain(term)
 })

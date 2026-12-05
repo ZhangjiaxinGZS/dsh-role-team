@@ -7,16 +7,18 @@ import type { Snapshot } from '../../shared/index.js'
 
 import { inlineText, splitMemories } from '../../shared/memory-layering.js'
 
+type MemorySnapshot = Pick<Snapshot, 'role' | 'memories'>
+
 function skillName(id: string) {
   const slug = id.replace(/[-_]+/g, '-').replace(/-$/, '')
   const suffix = slug === id ? '' : '-' + createHash('sha256').update(id).digest('hex').slice(0, 10)
   return 'role-exp-' + slug + suffix
 }
 
-export function installMemoryLayering(agent: Agent, memory: () => Snapshot, locale: 'zh' | 'en', scope: Context = agent.ctx) {
+export function installMemoryLayering(agent: Agent, memory: () => MemorySnapshot, locale: 'zh' | 'en', scope: Context = agent.ctx) {
   let control: SkillProviderControl | undefined
-  let cached: { snapshot: Snapshot; available: boolean; plan: ReturnType<typeof splitMemories> } | undefined
-  function channelAvailable(snapshot: Snapshot) {
+  let cached: { snapshot: MemorySnapshot; available: boolean; plan: ReturnType<typeof splitMemories> } | undefined
+  function channelAvailable(snapshot: MemorySnapshot) {
     const policy = snapshot.role.meta.tools
     return !!control && !control.signal.aborted && !policy?.deny?.includes('skill') &&
       (!policy?.allow || policy.allow.includes('skill')) &&

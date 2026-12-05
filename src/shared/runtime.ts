@@ -87,9 +87,11 @@ export const runtimeMethods = {
   archiveTeam: [run.extend({ expectedActiveSchedules: z.int().nonnegative().optional() }), indexRecords.team_runs],
   deleteTeam: [run, z.boolean()],
   addMember: [
-    run.extend({ roleId: fileId, parentSeatId: id.optional(), displayName: title.optional() }),
+    run.extend({ roleId: fileId, parentSeatId: id.optional(), displayName: title.optional(), model: modelChoice.optional() }),
     indexRecords.team_seats,
   ],
+  renameSeat: [run.extend({ seatId: id, displayName: z.string().trim().min(1).max(80) }), indexRecords.team_seats],
+  promoteSeat: [run.extend({ seatId: id, name: z.string().trim().max(80).optional() }), indexRecords.team_seats],
   removeMember: [
     run.extend({ seatId: id, generation: revision }),
     indexRecords.team_seats,

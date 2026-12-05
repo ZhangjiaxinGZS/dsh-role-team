@@ -108,6 +108,10 @@ function mount(ctx: Context) {
         return unwrap(await remote.catalog())
       },
     },
+    prefillTrainingDraft(binding, prompt) {
+      const result = ctx.get('conversation')?.input.requestDraftInitialization(binding, { prompt, whenDraftExists: 'replace' })
+      if (result !== 'applied') throw new Error(t('draftUnavailable'))
+    },
     async sendTrainingMessage(sessionId, text, signal) {
       unwrap(await sessionRemote().prompt({
         sessionId: sessionId as SessionId,

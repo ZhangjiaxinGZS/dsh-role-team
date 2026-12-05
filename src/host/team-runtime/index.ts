@@ -5,8 +5,10 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { installMemoryLayering } from './memory-layering.js'
-import { roleNameKey, type IndexRecord, type Snapshot, type ModelChoice } from '../../shared/index.js'
-import type { Input } from '../../shared/runtime.js'
+import { installAddMember } from './add-member.js'
+import { digest } from '../role-store/markdown.js'
+import { permissionPresetId, roleNameKey, type IndexRecord, type Snapshot, type ModelChoice } from '../../shared/index.js'
+import { runtimeMethods, type Input } from '../../shared/runtime.js'
 import { RoleStore } from '../role-store/index.js'
 import { generationKey, type Index } from '../storage/index.js'
 import { isolate, workspacePath, installRolePrompt } from '../isolation/index.js'
@@ -22,6 +24,13 @@ import { installInterrupt } from './interrupt.js'
 import { TeamSchedules } from './schedules.js'
 
 export type Seat = IndexRecord<'team_seats'>
+
+type SeatSnapshot = Pick<Snapshot, 'role' | 'memories' | 'publishedRevision' | 'sourceHash'> & { roleId: string | null }
+
+function blankSnapshot(row: Pick<Seat, 'displayName' | 'seatId'>): SeatSnapshot {
+  return { roleId: null, publishedRevision: 0, sourceHash: digest(''), memories: [],
+    role: { meta: { id: row.seatId, name: row.displayName }, body: '' } }
+}
 
 function survivesCompaction(
   events: readonly SessionEvent[],
@@ -135,6 +144,9 @@ export class TeamRuntime {
     if (!this.cache.has(key)) this.cache.set(key, await this.roles.readSnapshot(id, rev))
     return this.cache.get(key)!
   }
+  async resolveSeatSnapshot(row: Seat, revision = row.adoptedRoleRev): Promise<SeatSnapshot> {
+    return row.roleId === null ? blankSnapshot(row) : this.snapshot(row.roleId, revision)
+  }
   async latest(roleId: string) {
     const rev = (await this.roles.listRoles()).find((r) => r.roleId === roleId)?.publishedRevision
     if (!rev) throw new Error('Role has no published snapshot')
@@ -151,7 +163,7 @@ export class TeamRuntime {
     // The stored displayName is the seat's historical fallback. Resolve labels on read
     // so a new publication is visible without rewriting seat or generation records.
     const seats = this.index.seats.list().filter(s => s.runId === runId).map(s => ({
-      ...s, displayName: this.roles.published(s.roleId)?.role.meta.name ?? s.displayName,
+      ...s, displayName: (s.roleId ? this.roles.published(s.roleId)?.role.meta.name : undefined) ?? s.displayName,
     }))
     const reserved = new Set(seats.map(s => roleNameKey(s.displayName)))
     const counts = new Map<string, number>()
@@ -176,13 +188,13 @@ export class TeamRuntime {
   mentionRoster(runId: string, selfSeatId?: string) {
     const { seats } = this.getTeam(runId)
     const members = seats.filter(s => s.status === 'active' && !s.removing && (!s.joining || s.seatId === selfSeatId)).map(s => {
-      const role = this.roles.published(s.roleId) ?? this.cache.get(s.roleId + '/' + s.adoptedRoleRev)
+      const role = s.roleId ? this.roles.published(s.roleId) ?? this.cache.get(s.roleId + '/' + s.adoptedRoleRev) : undefined
       return { seatId: s.seatId, name: s.displayName, duty: role?.role.meta.summary ?? '',
         address: seatAddress(seats, s), leader: !s.parentSeatId }
     })
     return { runId, members }
   }
-  nativeName(parentId: string, label: string, roleId: string) {
+  nativeName(parentId: string, label: string, roleId: string | null) {
     const used = new Set(
       this.index.seats
         .list()
@@ -199,7 +211,7 @@ export class TeamRuntime {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-|-$/g, '')
-    let base = slug(label) || slug(roleId)
+    let base = slug(label) || slug(roleId ?? 'member')
     if (/^role-[a-f0-9]{10}$/.test(base)) base = 'member'
     if (!/^[a-z]/.test(base) || base === 'lead') base = 'member-' + base
     base = base.slice(0, 26)
@@ -234,7 +246,7 @@ export class TeamRuntime {
       const updated = await this.index.seats.update(s.seatId, (row) => ({ ...row, selection: choice }))
       const live = this.native.ctx.agents.get(s.currentSessionId as SessionId)
       if (live) this.native.select(live, choice)
-      await this.remember(s.roleId, choice)
+      if (s.roleId) await this.remember(s.roleId, choice)
       return updated
     })
   }
@@ -242,9 +254,9 @@ export class TeamRuntime {
     if (!this.roles.published(roleId)?.role.meta.defaultModel)
       return this.ordered('model/' + roleId, () => this.index.models.put({ roleId, selection }))
   }
-  private async restoreModel(agent: Agent, roleId: string, defaultModel?: ModelChoice, selected?: ModelChoice) {
-    await this.queue.get('model/' + roleId)
-    const choice = selected ?? (!agent.session.firstLiveSeq ? defaultModel ?? this.index.models.get(roleId)?.selection : undefined)
+  private async restoreModel(agent: Agent, roleId: string | null, defaultModel?: ModelChoice, selected?: ModelChoice) {
+    if (roleId) await this.queue.get('model/' + roleId)
+    const choice = selected ?? (!agent.session.firstLiveSeq ? defaultModel ?? (roleId ? this.index.models.get(roleId)?.selection : undefined) : undefined)
     if (!choice) return
     this.restoringModel.add(agent.id)
     try {
@@ -300,20 +312,24 @@ export class TeamRuntime {
       }
       if (event.type === 'model/selection' || event.type === 'request/header') {
         if (this.restoringModel.has(session.id)) return
-        const roleId =
-          this.index.seats.list().find((s) => s.currentSessionId === session.id && s.status === 'active')
-            ?.roleId ?? this.index.training.list().find((t) => t.sessionId === session.id)?.roleId
-        if (!roleId) return
+        const seat = this.index.seats.list().find(s => s.currentSessionId === session.id && s.status === 'active')
+        const roleId = seat?.roleId ?? this.index.training.list().find(t => t.sessionId === session.id)?.roleId
         const config = event.type === 'model/selection' ? event.data : event.data.header.config
-        if (event.type === 'request/header' && this.index.models.get(roleId)) return
-        void this.remember(roleId, {
+        const choice = {
           provider: config.provider,
           model: config.model,
           reasoningEffort:
             event.type === 'request/header' && event.data.header.adapterDefaults?.reasoningEffort
               ? undefined
               : config.reasoningEffort,
-        }).catch((e) => ctx.logger.warn(String(e)))
+        }
+        if (seat?.roleId === null) {
+          void this.ordered(seat.runId, () => this.index.seats.update(seat.seatId, row =>
+            row.roleId === null && row.currentSessionId === session.id ? { ...row, selection: choice } : row,
+          )).catch(e => ctx.logger.warn(String(e)))
+        } else if (roleId && !(event.type === 'request/header' && this.index.models.get(roleId))) {
+          void this.remember(roleId, choice).catch(e => ctx.logger.warn(String(e)))
+        }
       }
       if (!['permission/preset', 'sandbox/mode', 'approval/policy'].includes(event.type)) return
       const seat = this.index.seats.list().find((s) => s.currentSessionId === session.id)
@@ -342,19 +358,19 @@ export class TeamRuntime {
       })
     })
   }
-  async reserve(
+  private async reserve(
     runId: string,
     parentSeatId: string | null,
-    snap: Snapshot,
-    displayName?: string,
-    seatId = randomUUID(),
-    sessionId = 'rt-child-' + randomUUID(),
+    snap: SeatSnapshot,
+    { seatId, sessionId = 'rt-child-' + randomUUID(), displayName, selection }:
+      { seatId: string; sessionId?: string; displayName?: string; selection?: ModelChoice },
   ) {
     const seat: Seat = {
       seatId,
       runId,
       parentSeatId,
       roleId: snap.roleId,
+      ...(selection && { selection }),
       displayName: displayName ?? snap.role.meta.name,
       currentGeneration: 1,
       currentSessionId: sessionId,
@@ -401,7 +417,7 @@ export class TeamRuntime {
       createdAt: new Date().toISOString(),
     })
     try {
-      await this.reserve(runId, null, snap, undefined, seatId, rootSessionId)
+      await this.reserve(runId, null, snap, { seatId, sessionId: rootSessionId })
       await this.native.create(rootSessionId, cwd, input.agentPreset)
       await this.native.enable(rootSessionId)
       await this.index.runs.update(runId, (run) => ({ ...run, status: 'active' }))
@@ -411,18 +427,72 @@ export class TeamRuntime {
       throw error
     }
   }
+  private currentModel(seat: Seat) {
+    const live = this.native.ctx.agents.get(seat.currentSessionId as SessionId)
+    const config = live?.session.requestHeader()?.config ?? seat.selection ?? live?.model.current()
+    if (config) return { provider: config.provider, model: config.model, reasoningEffort: config.reasoningEffort }
+    return seat.roleId ? this.roles.published(seat.roleId)?.role.meta.defaultModel ?? this.index.models.get(seat.roleId)?.selection : undefined
+  }
+  renameSeat(input: Input<'renameSeat'>) {
+    const { runId, seatId, displayName } = runtimeMethods.renameSeat[0].parse(input)
+    return this.ordered(runId, async () => {
+      this.active(runId)
+      const s = this.seat(seatId)
+      if (s.runId !== runId || s.roleId !== null || s.status !== 'active' || s.joining || s.removing)
+        throw new Error('Only active temporary seats in this team can be renamed')
+      return this.index.seats.update(seatId, row => ({ ...row, displayName }))
+    })
+  }
+  promoteSeat(input: Input<'promoteSeat'>) {
+    const { runId, seatId, name } = runtimeMethods.promoteSeat[0].parse(input)
+    return this.ordered(runId, async () => {
+      const { run } = this.getTeam(runId)
+      const s = this.seat(seatId)
+      if (s.runId !== runId || s.roleId !== null || (run.status !== 'archived' &&
+          (run.status !== 'active' || s.joining || s.removing)))
+        throw new Error('Temporary seat unavailable')
+      const finalName = name || s.displayName
+      const leader = this.seat(run.leaderSeatId)
+      const liveLeader = this.native.ctx.agents.get(run.rootSessionId as SessionId)
+      const permission = permissionPresetId.safeParse((liveLeader &&
+        this.native.ctx.get('permissionPresets')?.current(liveLeader.session)) ?? run.permissionPreset)
+      const result = await this.roles.createRole(finalName, undefined, {
+        defaultModel: s.selection ?? this.currentModel(s) ?? this.currentModel(leader),
+        defaultPermission: permission.data,
+      })
+      if (!result.ok) throw new Error(result.code === 'invalid' ? result.error.message : 'Role creation conflict')
+      try {
+        if (result.status.error || result.status.publishedRevision !== 1) throw new Error(result.status.error?.message ?? 'Role was not published')
+        // A live seat must keep its adopted snapshot even if the user retires the role before its next turn.
+        await this.snapshot(result.status.roleId, 1)
+        return await this.index.seats.update(seatId, row => ({ ...row, roleId: result.status.roleId,
+          displayName: finalName, ...(row.reset && { reset: { ...row.reset, revision: 1 } }),
+          adoptedRoleRev: 1, adoptedMemoryRev: 1, pendingRoleRev: null, pendingMemoryRev: null }))
+      } catch (error) {
+        this.cache.delete(result.status.roleId + '/1')
+        const rollback = await this.roles.retireRole({ roleId: result.status.roleId, expectedHash: result.hash })
+        if (!rollback.ok) throw new Error('Promotion failed and the newly created role changed before rollback', { cause: error })
+        throw error
+      }
+    })
+  }
   addMember(input: Input<'addMember'>) {
+    return this.joinMember(input)
+  }
+  addTemporaryMember(runId: string, displayName: string, model?: ModelChoice) {
+    return this.joinMember({ runId, roleId: null, displayName, model })
+  }
+  private joinMember(input: Input<'addMember'> | { runId: string; roleId: null; displayName: string; parentSeatId?: undefined; model?: ModelChoice }) {
     return this.ordered(input.runId, async () => {
       const run = this.active(input.runId)
       const parent = this.seat(input.parentSeatId ?? run.leaderSeatId)
       if (parent.runId !== run.runId || parent.status !== 'active' || parent.removing)
         throw new Error('Select an active parent in this team')
-      const seat = await this.reserve(
-        run.runId,
-        parent.seatId,
-        await this.latest(input.roleId),
-        input.displayName,
-      )
+      const seatId = randomUUID()
+      const snap = input.roleId === null ? blankSnapshot({ seatId, displayName: input.displayName }) : await this.latest(input.roleId)
+      if (input.model) await this.native.ctx.llm.resolveCallConfig(input.model as Parameters<typeof this.native.ctx.llm.resolveCallConfig>[0])
+      const selection = input.model ?? (input.roleId === null ? this.currentModel(parent) : undefined)
+      const seat = await this.reserve(run.runId, parent.seatId, snap, { seatId, displayName: input.displayName, selection })
       try {
         await this.native.spawn(
           run.rootSessionId,
@@ -798,7 +868,7 @@ export class TeamRuntime {
       )
     }
     const run = this.getTeam(seat.runId).run
-    const role = await this.snapshot(seat.roleId, seat.reset?.sessionId === agent.id ? seat.reset.revision : seat.adoptedRoleRev)
+    const role = await this.resolveSeatSnapshot(seat, seat.reset?.sessionId === agent.id ? seat.reset.revision : seat.adoptedRoleRev)
     if (!seat.parentSeatId) {
       const presets = this.native.ctx.get('permissionPresets')
       const configured = role.role.meta.defaultPermission
@@ -818,9 +888,9 @@ export class TeamRuntime {
       seat.reset?.sessionId === agent.id ? seat.currentGeneration + 1 : seat.currentGeneration
     const history = index.generations.get(generationKey(seat.seatId, generation))
     if (!history) throw new Error('Missing generation')
-    await this.snapshot(seat.roleId, seat.adoptedRoleRev)
-    await this.snapshot(seat.roleId, seat.adoptedMemoryRev)
-    if (seat.reset) await this.snapshot(seat.roleId, seat.reset.revision)
+    await this.resolveSeatSnapshot(seat, seat.adoptedRoleRev)
+    await this.resolveSeatSnapshot(seat, seat.adoptedMemoryRev)
+    if (seat.reset) await this.resolveSeatSnapshot(seat, seat.reset.revision)
     await this.mountScoped(agent, async (scope) => {
       const briefReminder = !seat.parentSeatId ? await trackBriefProgress(scope, agent, this.native.ctx.sessionQuery) : undefined
       scope.on(
@@ -838,6 +908,7 @@ export class TeamRuntime {
         { prepend: true },
       )
       isolate(agent, this.roles.root, active, run.locale, seat.parentSeatId ? 'member' : 'leader', scope)
+      if (!seat.parentSeatId) installAddMember(this, scope, agent, run)
       installInterrupt(this, agent, seat, run.locale === 'en', scope)
       this.briefs.install(agent, seat.runId, !seat.parentSeatId, scope, run.locale ?? 'zh')
       if (!seat.parentSeatId) scope.inject(['schedule'], scheduleScope => this.schedules.install(agent, seat.runId, scheduleScope))
@@ -913,16 +984,17 @@ export class TeamRuntime {
         }
       })
       let frozen:
-        | { turn: number | undefined; role: Snapshot; memory: Snapshot; adopting: boolean }
+        | { turn: number | undefined; role: SeatSnapshot; memory: SeatSnapshot; adopting: boolean }
         | undefined
       const view = () => {
         const turn = scope.get('agents')?.turnBoundaryOf(agent.session).lastTurn
         if (frozen && (turn === undefined || frozen.turn === turn)) return frozen
         const row = current()
         const replacement = row.reset?.sessionId === agent.id ? row.reset.revision : undefined
-        const published = replacement === undefined ? this.roles.published(row.roleId) : undefined
+        const published = replacement === undefined && row.roleId ? this.roles.published(row.roleId) : undefined
         if (published) this.cache.set(row.roleId + '/' + published.publishedRevision, published)
         const read = (revision: number) => {
+          if (row.roleId === null) return blankSnapshot(row)
           const s = this.cache.get(row.roleId + '/' + revision)
           if (!s) throw new Error('Required role snapshot is unavailable')
           return s

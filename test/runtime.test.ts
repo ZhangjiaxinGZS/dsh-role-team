@@ -3857,3 +3857,183 @@ it('waits for the next human turn after the tenth send_message through the nativ
   await prompt(root.id, 'Continue after delegation')
   expect(briefReminders(root.id)).toHaveLength(1)
 })
+
+async function tempSeatTurn(runId: string, seatId: string, text: string) {
+  const root = ctx.agents.get(service.index.runs.get(runId)!.rootSessionId as SessionId)!
+  await service.promptSeat({ seatId, generation: service.index.seats.get(seatId)!.currentGeneration,
+    delivery: 'queue', requestId: crypto.randomUUID(), text })
+  await ctx.subagents.waitForTreeWork(root)
+  await root.whenIdle()
+}
+async function addSeatTool(id: string, args: Record<string, unknown>) {
+  const agent = ctx.agents.get(id as SessionId)!
+  const set = await agent.ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' },
+    signal: new AbortController().signal })
+  try { return await tool(id, 'add_team_member', args, set) } finally { set.dispose() }
+}
+
+it('admits temporary seats silently, resolves library names, and keeps member native and PTC tools isolated', async () => {
+  const { run } = await newTeam('Admission')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const add = (args: Record<string, unknown>) => addSeatTool(root.id, args)
+  const selection = { provider: 'fixture', model: 'authoring' }
+  root.model.select(selection)
+  await prompt(root.id, 'Ready')
+  const requests = model.requests.length
+  expect(await add({ source: 'library', name: 'missing' })).toMatchObject({ isError: true })
+  expect(JSON.stringify(await add({ source: 'library', name: 'missing' }))).toContain('Reviewer')
+  expect(await add({ source: 'library', name: 'rEvIeWeR', model: selection })).toMatchObject({
+    isError: false, value: { source: 'library', roleId },
+  })
+  expect(await add({ source: 'temporary', name: '  ' })).toMatchObject({ isError: true })
+  const result = await add({ source: 'temporary', name: ' Scout ' })
+  expect(result).toMatchObject({ isError: false, value: { roleId: null, source: 'temporary', displayName: 'Scout', address: 'scout' } })
+  const { seatId } = result.value as { seatId: string }
+  const s = service.index.seats.get(seatId)!
+  expect(s).toMatchObject({ selection, adoptedRoleRev: 0, adoptedMemoryRev: 0 })
+  expect(await service.listGenerations({ seatId })).toMatchObject([{ roleSnapshotHash: expect.stringMatching(/^[0-9a-f]{64}$/), memoryIds: [] }])
+  expect(model.requests).toHaveLength(requests)
+  expect(await service.listRoles()).toHaveLength(1)
+  let checked = false
+  model.pause = async req => {
+    if (req.sessionId !== s.currentSessionId) return
+    expect(req.tools?.map(t => t.name)).not.toContain('add_team_member')
+    expect(await addSeatTool(s.currentSessionId, { source: 'temporary', name: 'Denied' })).toMatchObject({ isError: true })
+    checked = true
+  }
+  await tempSeatTurn(run.runId, seatId, 'check isolation')
+  expect(checked).toBe(true)
+  model.pause = undefined
+  await installReviewTestPtc()
+  const ptcTeam = await service.createTeam({ title: 'PTC scope', roleId, agentPreset: 'ptc', workspaceCwd: cwd })
+  model.program = 'await tools.add_team_member({source:"temporary", name:"PTC"})'
+  await prompt(ptcTeam.run.rootSessionId, 'Please add a temporary PTC seat')
+  const ptc = (await service.getTeam({ runId: ptcTeam.run.runId })).seats.find(s => s.roleId === null)!
+  expect(ptc).toBeDefined()
+  model.program = 'if (typeof tools.add_team_member !== "undefined") throw Error("unexpected member tool"); console.log("verified-member-scope")'
+  await tempSeatTurn(ptcTeam.run.runId, ptc.seatId, 'check PTC isolation')
+  const history = await ctx.sessionQuery.readSession(ptc.currentSessionId as SessionId)
+  expect(history.events.filter(e => e.type === 'tool/result' && !e.data.error).map(e => JSON.stringify(e.data)).join('')).toContain('verified-member-scope')
+  expect((await service.getTeam({ runId: ptcTeam.run.runId })).seats).toHaveLength(2)
+})
+
+it('keeps the route and history through temporary rename, reset and promotion, then loads new publications in place', async () => {
+  await permissions()
+  const { run } = await newTeam('Lifecycle')
+  const runId = run.runId
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  ctx.permissionPresets.set(root.session, 'read-only')
+  const result = await addSeatTool(root.id, { source: 'temporary', name: 'Scout' })
+  const { seatId } = result.value as { seatId: string }
+  const addr = { runId, seatId }
+  const original = service.index.seats.get(seatId)!
+  await expect(service.renameSeat({ ...addr, seatId: run.leaderSeatId, displayName: 'New lead' })).rejects.toThrow()
+  await expect(service.renameSeat({ ...addr, runId: (await newTeam('Other')).run.runId, displayName: 'Other' })).rejects.toThrow()
+  const renamed = await service.renameSeat({ ...addr, displayName: ' Field analyst ' })
+  expect(renamed).toEqual({ ...original, displayName: 'Field analyst' })
+  expect((await service.teamMentionRoster({ sessionId: root.id }))?.members).toContainEqual(expect.objectContaining({
+    seatId, name: 'Field analyst', address: original.nativeAgentName, duty: '',
+  }))
+  await tempSeatTurn(runId, seatId, 'First generation evidence')
+  const reset = await service.resetSeat({ seatId, generation: 1, handoff: 'handoff evidence' })
+  expect(reset).toMatchObject({ roleId: null, displayName: renamed.displayName, currentGeneration: 2, adoptedRoleRev: 0 })
+  const nextId = reset.currentSessionId
+  await tempSeatTurn(runId, seatId, 'Next generation evidence')
+  expect(JSON.stringify(request(nextId).messages)).toContain('handoff evidence')
+  const beforeModels = service.index.models.list()
+  const selection = { provider: 'fixture', model: 'authoring', reasoningEffort: 'high' }
+  await service.selectSeatModel({ seatId, generation: 2, selection })
+  await tempSeatTurn(runId, seatId, 'Changed selection')
+  expect(service.index.models.list()).toEqual(beforeModels)
+  const before = service.index.seats.get(seatId)
+  await expect(service.promoteSeat({ ...addr, name: 'reviewer' })).rejects.toThrow('已存在同名角色')
+  expect(service.index.seats.get(seatId)).toEqual(before)
+  expect(await service.listRoles()).toHaveLength(1)
+  const promoted = await service.promoteSeat(addr)
+  const id = promoted.roleId!
+  expect(promoted).toEqual({ ...before, roleId: id, adoptedRoleRev: 1, adoptedMemoryRev: 1 })
+  expect((await service.readSnapshot(id, 1)).role).toMatchObject({
+    meta: { name: renamed.displayName, defaultModel: selection, defaultPermission: 'read-only' }, body: '',
+  })
+  await expect(service.promoteSeat(addr)).rejects.toThrow()
+  const doc = (await service.readDocument({ roleId: id }))!
+  await service.saveDocument({ roleId: id, expectedHash: doc.hash, text: doc.text + '\nPublished after promotion\n' })
+  await service.rememberExperience({ roleId: id, ...memoryFields, body: 'Method after promotion' })
+  await tempSeatTurn(runId, seatId, 'Load the new publication')
+  const messages = JSON.stringify(request(nextId).messages)
+  for (const term of ['Published after promotion', 'Method after promotion', 'Next generation evidence']) expect(messages).toContain(term)
+  expect(service.index.seats.get(seatId)?.currentGeneration).toBe(2)
+})
+
+it('reviews earlier temporary generations and prepares a debrief for an archived promotion without a model turn', async () => {
+  const { run } = await newTeam('Archive')
+  const runId = run.runId
+  const { value } = await addSeatTool(run.rootSessionId, { source: 'temporary', name: 'On call' })
+  const { seatId } = value as { seatId: string }
+  const s = service.index.seats.get(seatId)!
+  await tempSeatTurn(runId, seatId, 'Earlier observations')
+  await service.resetSeat({ seatId, generation: 1, handoff: '' })
+  await service.archiveTeam({ runId })
+  const reviewer = await service.createTraining({ roleId, mode: 'debrief', sourceRunId: runId })
+  await humanMessage(reviewer.sessionId, reviewToken(runId))
+  expect(await tool(reviewer.sessionId, 'inspect_team_overview', { runId })).toMatchObject({ isError: false,
+    value: { seats: expect.arrayContaining([expect.objectContaining({ seatId, roleId: null, currentGeneration: 2 })]) } })
+  const read = (generation?: number) => tool(reviewer.sessionId, 'read_team_transcript', { runId, seatId, generation })
+  expect((await read()).value).toMatchObject({ generation: 2 })
+  expect(JSON.stringify((await read(1)).value)).toContain('Earlier observations')
+  expect((await read(3)).isError).toBe(true)
+  await expect(service.renameSeat({ runId, seatId, displayName: 'No' })).rejects.toThrow()
+  const promoted = await service.promoteSeat({ runId, seatId })
+  const debrief = await service.createTraining({ roleId: promoted.roleId!, mode: 'debrief', sourceRunId: runId })
+  expect(model.requests.filter(r => r.sessionId === debrief.sessionId)).toHaveLength(0)
+  expect((await tool(debrief.sessionId, 'read_team_transcript', { runId, seatId })).isError).toBe(true)
+})
+
+it('rolls back an unpublished seat binding failure and accepts exactly one concurrent promotion', async () => {
+  const presets = await permissions()
+  const { run } = await newTeam('Rollback')
+  const lead = ctx.agents.get(run.rootSessionId as SessionId)!
+  lead.session.append('approval/policy', { policy: 'never' })
+  expect(presets.current(lead.session)).toBe('custom')
+  const { value } = await addSeatTool(lead.id, { source: 'temporary', name: 'Field notes' })
+  const addr = { runId: run.runId, seatId: (value as { seatId: string }).seatId }
+  const before = service.index.seats.get(addr.seatId)
+  vi.spyOn(service.index.seats, 'update').mockRejectedValueOnce(new Error('disk full'))
+  await expect(service.promoteSeat(addr)).rejects.toThrow('disk full')
+  expect(service.index.seats.get(addr.seatId)).toEqual(before)
+  expect((await service.listRoles()).map(r => r.roleId)).toEqual([roleId])
+  const results = await Promise.allSettled([service.promoteSeat(addr), service.promoteSeat(addr)])
+  expect(results.map(r => r.status)).toEqual(['fulfilled', 'rejected'])
+  const id = service.index.seats.get(addr.seatId)!.roleId!
+  expect((await service.readSnapshot(id, 1)).role.meta.defaultPermission).toBeUndefined()
+  expect(await service.listRoles()).toHaveLength(2)
+})
+
+it('loads a promoted role on the next queued turn of the same live agent', async () => {
+  const { run } = await newTeam('In flight')
+  const { value } = await addSeatTool(run.rootSessionId, { source: 'temporary', name: 'Observer' })
+  const seatId = (value as { seatId: string }).seatId
+  const id = service.index.seats.get(seatId)!.currentSessionId as SessionId
+  const ready = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
+  const identities: unknown[] = []
+  model.pause = async req => {
+    if (req.sessionId !== id) return
+    identities.push(ctx.agents.get(id))
+    ready.resolve()
+    await resume.promise
+  }
+  const first = tempSeatTurn(run.runId, seatId, 'First turn')
+  await ready.promise
+  try {
+    const roleId = (await service.promoteSeat({ runId: run.runId, seatId })).roleId!
+    const doc = (await service.readDocument({ roleId }))!
+    await service.saveDocument({ roleId, expectedHash: doc.hash, text: doc.text + '\nNew permanent duty\n' })
+    await service.promptSeat({ seatId, generation: 1, delivery: 'queue', requestId: crypto.randomUUID(), text: 'Second turn' })
+  } finally { resume.resolve(); await first }
+  const requests = model.requests.filter(r => r.sessionId === id)
+  expect(requests).toHaveLength(2)
+  expect(JSON.stringify(requests[0].messages)).not.toContain('New permanent duty')
+  expect(JSON.stringify(requests[1].messages)).toContain('New permanent duty')
+  expect(identities[0]).toBeDefined()
+  expect(identities[0]).toBe(identities[1])
+})

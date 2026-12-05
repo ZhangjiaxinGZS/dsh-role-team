@@ -43,6 +43,7 @@ export interface Ui {
     method: K,
     ...args: Parameters<RoleTeamRpc[K]>
   ): ReturnType<RoleTeamRpc[K]>
+  prefillTrainingDraft(binding: SessionReference['binding'], prompt: string): void
   sendTrainingMessage(sessionId: string, text: string, signal?: AbortSignal): Promise<void>
   waitTrainingSession(sessionId: string, signal?: AbortSignal): Promise<'running' | 'idle' | 'input-required'>
   retain(target: SessionTarget): SessionReference

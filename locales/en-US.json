@@ -4,6 +4,12 @@
     "description": "Manage editable role cards, memories and published revisions."
   },
   "ui": {
+    "temporarySeat": "Temp",
+    "renameSeat": "Rename",
+    "promoteSeat": "Save as a library role",
+    "promoteSeatHint": "Create a library role named “{name}” and prepare a debrief draft for your review.",
+    "seatNameConflict": "A role already uses this name. Choose another name.",
+    "draftUnavailable": "The debrief draft could not be initialized.",
     "updateAvailable": "Update available",
     "updateOpenPlugin": "Open Plugins to update",
     "updatePluginPage": "Open Plugins",

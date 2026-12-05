@@ -4,6 +4,12 @@
     "description": "管理可直接编辑的角色卡、记忆和发布版本。"
   },
   "ui": {
+    "temporarySeat": "临时",
+    "renameSeat": "重命名",
+    "promoteSeat": "沉淀为长期角色",
+    "promoteSeatHint": "将按「{name}」创建长期角色，并为你准备一份可编辑的复盘草稿。",
+    "seatNameConflict": "已有同名角色，请输入其他名称。",
+    "draftUnavailable": "无法预填复盘草稿。",
     "updateAvailable": "有新版本",
     "updateOpenPlugin": "前往插件页更新",
     "updatePluginPage": "前往插件页",

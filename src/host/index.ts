@@ -221,6 +221,13 @@ export default class RoleTeamService extends TypertRemoteService implements Role
     return this.runtime.addMember(request)
   }
 
+  @Remote async renameSeat(request: Input<'renameSeat'>) {
+    return this.runtime.renameSeat(request)
+  }
+  @Remote async promoteSeat(request: Input<'promoteSeat'>) {
+    return this.runtime.promoteSeat(request)
+  }
+
   @Remote async removeMember(request: Input<'removeMember'>) {
     return this.runtime.removeMember(request)
   }

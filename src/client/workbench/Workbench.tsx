@@ -24,7 +24,8 @@ import { useActivity, useReadReceipt } from './activity.js'
 import { ActivityLabel } from './ActivityLabel.js'
 import { Fragment, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { SessionCache } from './session-cache.js'
-import { MissingRoleError, type CoachLaunch, type TeamRestore } from '../coach-roundtrip.js'
+import { MissingRoleError, type TeamLaunch, type TeamRestore } from '../coach-roundtrip.js'
+import { SeatNameModal } from './SeatNameModal.js'
 import { SeatCoachModal } from './SeatCoachModal.js'
 import {
   MoreMenu,
@@ -48,7 +49,7 @@ export function Workbench({
   onRestoreHandled,
 }: {
   roles: RoleChoice[]
-  onCoachSeat?: (launch: CoachLaunch) => Promise<void>
+  onCoachSeat?: (launch: TeamLaunch) => Promise<void>
   restore?: TeamRestore
   onRestoreHandled?: (token: number) => void
 }) {
@@ -224,7 +225,7 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
   roles: RoleChoice[]
   toggle: React.ReactNode
   onMembersChanged: () => void
-  onCoachSeat?: (launch: CoachLaunch) => Promise<void>
+  onCoachSeat?: (launch: TeamLaunch) => Promise<void>
   restore?: TeamRestore
   onRestoreHandled?: (token: number) => void
 }) {
@@ -244,6 +245,7 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
   const board = useRef<HTMLDivElement>(null)
   const [reset, setReset] = useState<Seat>()
   const [remove, setRemove] = useState<Seat>()
+  const [editing, setEditing] = useState<{ seat: Seat; action: 'renameSeat' | 'promoteSeat' }>()
   const [coach, setCoach] = useState<Seat>()
   const [coachError, setCoachError] = useState('')
   const sessions = useContext(SessionCache)
@@ -330,7 +332,7 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
   const canResetSeat = (seat: Seat) => active && seat.status === 'active' && !seat.joining &&
     seats.some(s => s.seatId === seat.parentSeatId) && !seats.some(s => s.parentSeatId === seat.seatId && s.status !== 'archived')
   const canRemoveSeat = (seat: Seat) => active && seat.status === 'active' && !seat.joining && seat.parentSeatId !== null
-  async function performCoachLaunch(payload: CoachLaunch) {
+  async function performCoachLaunch(payload: TeamLaunch) {
     if (!onCoachSeat) return
     setCoachError('')
     try {
@@ -345,7 +347,7 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
       throw error
     }
   }
-  async function handleCoachLaunch(payload: CoachLaunch) {
+  async function handleCoachLaunch(payload: TeamLaunch) {
     if (!drawer.current) return performCoachLaunch(payload)
     let inSyncCall = true
     let syncPromise: Promise<void> | undefined
@@ -418,8 +420,21 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
           }
           setCoach(seat)
         }}
+        onRename={seat => setEditing({ seat, action: 'renameSeat' })}
+        onPromote={seat => {
+          const show = () => setEditing({ seat, action: 'promoteSeat' })
+          if (drawer.current) drawer.current.requestLeave(show)
+          else show()
+        }}
         onReset={setReset} onRemove={setRemove} />
-      {coach && <SeatCoachModal run={data.run} seat={coach} layout={layout} drawerOpen={drawerOpen}
+      {editing && <SeatNameModal {...editing} roles={roles} close={() => setEditing(undefined)} done={async updated => {
+        setEditing(undefined)
+        team.refresh()
+        if (!updated.roleId) return
+        await performCoachLaunch({ mode: 'promotion', runTitle: run.title, runId: run.runId, seatId: updated.seatId,
+          seatName: updated.displayName, roleId: updated.roleId, layout, drawerOpen }).catch(e => setCoachError(String(e)))
+      }} />}
+      {coach?.roleId && <SeatCoachModal run={data.run} seat={{ ...coach, roleId: coach.roleId }} layout={layout} drawerOpen={drawerOpen}
         close={() => setCoach(undefined)} launch={handleCoachLaunch} />}
       {reset && <SeatResetModal seat={reset} close={() => setReset(undefined)} done={() => {
         setReset(undefined)
@@ -524,12 +539,14 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
     </>
   )
 }
-function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRole, canReset, canRemove, onCoach, onReset, onRemove }: {
+function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRole, canReset, canRemove, onCoach, onRename, onPromote, onReset, onRemove }: {
   selected?: Seat
   canCoach: (seat: Seat) => boolean
   hasRole: (seat: Seat) => boolean
   canReset: (seat: Seat) => boolean
   canRemove: (seat: Seat) => boolean
+  onRename: (seat: Seat) => void
+  onPromote: (seat: Seat) => void
   onCoach: (seat: Seat) => void
   onReset: (seat: Seat) => void
   onRemove: (seat: Seat) => void
@@ -544,13 +561,17 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
   const [picker, showPicker] = useState(false)
   const [seatMenu, showSeatMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ seat: Seat; point: { x: number; y: number }; trigger: HTMLElement }>()
-  const hasSeatActions = (seat: Seat) => canCoach(seat) || canReset(seat) || canRemove(seat)
+  const hasSeatActions = (seat: Seat) => seat.roleId === null || canCoach(seat) || canReset(seat) || canRemove(seat)
   function renderSeatMenuItems(seat: Seat, close: () => void) {
-    const showCoach = canCoach(seat)
+    const temporary = seat.roleId === null
+    const available = !active || (seat.status === 'active' && !seat.joining && !seat.removing)
+    const showCoach = !temporary && canCoach(seat)
     const roleMissing = showCoach && !hasRole(seat)
     const showReset = canReset(seat)
     const showRemove = canRemove(seat)
     return <>
+      {temporary && available && active && <MenuItemButton onSelect={() => { close(); onRename(seat) }}>{t('renameSeat')}</MenuItemButton>}
+      {temporary && available && <MenuItemButton onSelect={() => { close(); onPromote(seat) }}>{t('promoteSeat')}</MenuItemButton>}
       {showCoach && (
         <MenuItemButton
           icon={<IconEditOutlineRegular size={16} />}
@@ -674,6 +695,7 @@ function SeatLabel({ seat, active }: { seat: Seat; active: boolean }) {
   return <>
     <span className="rt-seat-dot" data-status={active ? status === 'seatUnread' ? 'seatIdle' : status : 'archived'} role="img" aria-label={t(status)} title={t(status)} />
     <span className="rt-seat-name" data-unread={status === 'seatUnread' || undefined} title={seat.displayName}>{seat.displayName}</span>
+    {seat.roleId === null && <small className="rt-temp-badge">{t('temporarySeat')}</small>}
     {leader && <span className="rt-lead-badge">{t('leader')}</span>}
     {leader && status === 'seatUnread' && <span className="rt-seat-dot" data-status="seatUnread" aria-hidden />}
   </>

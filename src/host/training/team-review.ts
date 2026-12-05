@@ -6,6 +6,7 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type RemoteAccess from '@deepseek-ai/dsh-api-remote-access'
 import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
 import { z } from 'zod'
+import { generationKey } from '../storage/index.js'
 import { nextReviewMention } from '../../shared/review-mention.js'
 import type { IndexRecord } from '../../shared/index.js'
 import type { TeamRuntime } from '../team-runtime/index.js'
@@ -13,7 +14,7 @@ import type { TeamRuntime } from '../team-runtime/index.js'
 type Training = IndexRecord<'training_sessions'>
 const overviewInput = z.strictObject({ runId: z.string().min(1).max(128) })
 const transcriptInput = overviewInput.extend({ seatId: z.string().min(1).max(256).optional(),
-  fromTurn: z.int().min(1).optional(), limit: z.int().min(1).max(15).optional(), tail: z.boolean().optional() })
+  generation: z.int().positive().optional(), fromTurn: z.int().min(1).optional(), limit: z.int().min(1).max(15).optional(), tail: z.boolean().optional() })
 // Tool outputs use the host's enforced JSON Schema subset (oneOf, no Zod anyOf/minimum keywords).
 function objectResult(properties: Record<string, JsonSchemaNode>, optional: string[] = []): JsonSchemaNode {
   return { type: 'object', properties, additionalProperties: false, required: Object.keys(properties).filter(k => !optional.includes(k)) }
@@ -23,7 +24,7 @@ const nullableInt: JsonSchemaNode = { oneOf: [int, { type: 'null' }] }
 const generationSummary = objectResult({ generation: int, sessionId: str, totalTurns: nullableInt })
 const overviewOutput = objectResult({
   runId: str, title: str, status: str, workspaceCwd: str, brief: str,
-  seats: { type: 'array', items: objectResult({ seatId: str, displayName: str, roleId: str, status: str, isLeader: bool, isSelf: bool,
+  seats: { type: 'array', items: objectResult({ seatId: str, displayName: str, roleId: { oneOf: [str, { type: 'null' }] }, status: str, isLeader: bool, isSelf: bool,
     currentSessionId: str, currentGeneration: int, generations: { type: 'array', items: generationSummary } }) },
   taskBoard: objectResult({ total: int, tasks: { type: 'array', items: objectResult({ subject: str, status: str }) } }),
 }, ['taskBoard'])
@@ -205,7 +206,7 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
     const overviewTool = name === 'inspect_team_overview'
     scope.tools.register({ name,
       description: overviewTool ? 'Inspect all seats, generations, brief and tasks in a team explicitly mentioned by the user (read only).'
-        : 'Read a page of conversation from one seat in a team explicitly mentioned by the user. Defaults to its leader and current generation; fromTurn is 1-based, limit is 1–15. Pass tail: true (without fromTurn) to read the most recent limit turns directly.',
+        : 'Read a page of conversation from one seat in a team explicitly mentioned by the user. Defaults to its leader and current generation. Supply generation to read an earlier session of that seat; fromTurn is 1-based, limit is 1–15. Pass tail: true (without fromTurn) to read the most recent limit turns directly.',
       parameters: { ...z.toJSONSchema(overviewTool ? overviewInput : transcriptInput) },
       output: { schema: overviewTool ? overviewOutput : transcriptOutput, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       execute: async (args, exec) => {
@@ -219,8 +220,11 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
         const { run, seats } = team.getTeam(runId)
         const seat = seats.find(s => s.seatId === (seatId ?? run.leaderSeatId))
         if (!seat) throw new Error(english ? 'Seat does not belong to the mentioned team.' : '该席位不属于所引用的团队。')
-        return withEvents(team, seat.currentSessionId, (events, start) =>
-          transcript(events, start, fromTurn, limit, seat.seatId, seat.currentGeneration, tail), exec.signal)
+        const generation = input.generation ?? seat.currentGeneration
+        const history = team.index.generations.get(generationKey(seat.seatId, generation))
+        if (!history) throw new Error(english ? 'Seat generation not found.' : '未找到该席位代次。')
+        return withEvents(team, history.sessionId, (events, start) =>
+          transcript(events, start, fromTurn, limit, seat.seatId, generation, tail), exec.signal)
       },
     })
   }
