@@ -2300,6 +2300,82 @@ it('follows horizontal visibility, preserves an explicit pick during motion and 
   expect(document.querySelectorAll('.rt-column > header')).toHaveLength(0)
 })
 
+it.each([
+  ['renameSeat', 'renameSeat', 'renameSeat', { runId: 'a', seatId: 'Beta', displayName: 'Beta' }],
+  ['promoteSeat', 'promoteSeat', 'promoteSeat', { runId: 'a', seatId: 'Beta', name: 'Beta' }],
+  ['resetSession', 'reset', 'resetSeat', { seatId: 'Beta', generation: 1, handoff: '' }],
+  ['removeMember', 'removeMember', 'removeMember', { runId: 'a', seatId: 'Beta', generation: 1 }],
+] as const)('keeps %s on Beta when a horizontal scroll selects Alpha', async (item, confirm, method, expected) => {
+  installTestStorage()
+  const run = { runId: 'a', title: 'Field', leaderSeatId: 'lead', rootSessionId: 'lead-session', status: 'active' }
+  const seats = ['lead', 'one', 'two', 'Beta', 'Alpha'].map(id => ({
+    ...seat(id, id === 'lead' ? null : 'lead'), roleId: id === 'lead' ? id : null,
+  }))
+  const call = vi.fn(async (op: string) =>
+    op === 'listTeams' ? [run] : op === 'getTeam' ? { run, seats } : op === method ? seats[3] : [])
+  harness(call).mount(<Workbench roles={[]} />)
+  fireEvent.click(await screen.findByText(en.ui.columns))
+  await screen.findByText('stream:Alpha-session')
+  fireEvent.click(document.querySelector('.rt-chip[data-seat="Beta"]')!)
+  const more = en.ui.moreActions + ' · Beta'
+  fireEvent.click(screen.getByRole('button', { name: more }))
+  const board = document.querySelector<HTMLElement>('.rt-columns')!
+  Object.defineProperties(board, { clientWidth: { value: 400 }, scrollWidth: { value: 2000 } })
+  fireEvent.wheel(board, { deltaX: 400 })
+  board.scrollLeft = 1600
+  fireEvent.scroll(board)
+  expect(document.querySelector('.rt-chip[aria-pressed="true"]')?.getAttribute('data-seat')).toBe('Alpha')
+  expect(screen.getByRole('button', { name: more }).getAttribute('aria-expanded')).toBe('true')
+  fireEvent.click(screen.getByRole('menuitem', { name: en.ui[item] }))
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: en.ui[confirm] }))
+  expect(call.mock.calls.filter(([op]) => op === method)).toEqual([[method, expected]])
+})
+
+it('uses the refreshed seat name and generation in an open chip context menu', async () => {
+  installTestStorage()
+  vi.useFakeTimers()
+  try {
+    const run = { runId: 'a', title: 'Field', leaderSeatId: 'lead', rootSessionId: 'lead-session', status: 'active' }
+    let member = seat('Beta', 'lead')
+    const call = vi.fn(async (op: string) => op === 'listTeams' ? [run]
+      : op === 'getTeam' ? { run, seats: [seat('lead', null), member] } : [])
+    await act(async () => { harness(call).mount(<Workbench roles={[]} />) })
+    fireEvent.contextMenu(document.querySelector('.rt-chip[data-seat="Beta"]')!)
+    member = { ...member, displayName: 'Renamed', currentGeneration: 2, currentSessionId: 'new-session' }
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+    fireEvent.click(screen.getByRole('menuitem', { name: en.ui.resetSession }))
+    const modal = within(screen.getByRole('dialog'))
+    expect(modal.getByText(en.ui.resetHint.replace('{name}', 'Renamed'))).toBeTruthy()
+    await act(async () => { fireEvent.click(modal.getByRole('button', { name: en.ui.reset })) })
+    expect(call).toHaveBeenCalledWith('resetSeat', { seatId: 'Beta', generation: 2, handoff: '' })
+  } finally { vi.useRealTimers() }
+})
+
+it.each(['removed', 'no actions'])('dismisses an open member menu when polling reports %s', async change => {
+  installTestStorage()
+  vi.useFakeTimers()
+  try {
+    const run = { runId: 'a', title: 'Field', leaderSeatId: 'lead', rootSessionId: 'lead-session', status: 'active' }
+    const lead = seat('lead', null), beta = { ...seat('Beta', 'lead'), roleId: null }
+    let seats: Seat[] = [lead, beta]
+    const call = vi.fn(async (op: string) => op === 'listTeams' ? [run] : op === 'getTeam' ? { run, seats } : [])
+    await act(async () => { harness(call).mount(<Workbench roles={[]} />) })
+    const chip = document.querySelector('.rt-chip[data-seat="Beta"]')!
+    if (change === 'removed') fireEvent.contextMenu(chip)
+    else {
+      fireEvent.click(chip)
+      fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · Beta' }))
+    }
+    expect(screen.getByRole('menuitem', { name: en.ui.renameSeat })).toBeTruthy()
+    seats = change === 'removed' ? [lead] : [lead, { ...beta, joining: true }]
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+    expect(screen.queryByRole('menu')).toBeNull()
+    seats = [lead, beta]
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+    expect(screen.queryByRole('menu')).toBeNull()
+  } finally { vi.useRealTimers() }
+})
+
 it('renders settlement outcomes, removes only the notice wrapper and toggles overflowing Markdown', async () => {
   const { teamMessage, TeamMessageCard } = await import('../src/client/workbench/TeamTrigger.js')
   const notice = (ending: string, stopReason?: string, body = '**结果**\n\n- 第一项') => teamMessage({

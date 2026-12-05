@@ -559,19 +559,30 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
   const menuButton = useRef<HTMLButtonElement>(null)
   const [overflow, setOverflow] = useState(false)
   const [picker, showPicker] = useState(false)
-  const [seatMenu, showSeatMenu] = useState(false)
-  const [contextMenu, setContextMenu] = useState<{ seat: Seat; point: { x: number; y: number }; trigger: HTMLElement }>()
-  const hasSeatActions = (seat: Seat) => seat.roleId === null || canCoach(seat) || canReset(seat) || canRemove(seat)
+  const [seatMenuSeatId, setSeatMenuSeatId] = useState<string>()
+  const [contextMenu, setContextMenu] = useState<{ seatId: string; point: { x: number; y: number }; trigger: HTMLElement }>()
+  const canEditTemporary = (seat: Seat) => seat.roleId === null &&
+    (!active || (seat.status === 'active' && !seat.joining && !seat.removing))
+  const hasSeatActions = (seat: Seat) => canEditTemporary(seat) || (seat.roleId !== null && canCoach(seat) && hasRole(seat)) ||
+    canReset(seat) || canRemove(seat)
+  const openSeatId = seatMenuSeatId ?? contextMenu?.seatId
+  const menuSeat = seats.find(s => s.seatId === openSeatId && hasSeatActions(s))
+  useEffect(() => {
+    if (openSeatId && !menuSeat) {
+      setSeatMenuSeatId(undefined)
+      setContextMenu(undefined)
+    }
+  }, [openSeatId, menuSeat])
   function renderSeatMenuItems(seat: Seat, close: () => void) {
     const temporary = seat.roleId === null
-    const available = !active || (seat.status === 'active' && !seat.joining && !seat.removing)
+    const editable = canEditTemporary(seat)
     const showCoach = !temporary && canCoach(seat)
     const roleMissing = showCoach && !hasRole(seat)
     const showReset = canReset(seat)
     const showRemove = canRemove(seat)
     return <>
-      {temporary && available && active && <MenuItemButton onSelect={() => { close(); onRename(seat) }}>{t('renameSeat')}</MenuItemButton>}
-      {temporary && available && <MenuItemButton onSelect={() => { close(); onPromote(seat) }}>{t('promoteSeat')}</MenuItemButton>}
+      {editable && active && <MenuItemButton onSelect={() => { close(); onRename(seat) }}>{t('renameSeat')}</MenuItemButton>}
+      {editable && <MenuItemButton onSelect={() => { close(); onPromote(seat) }}>{t('promoteSeat')}</MenuItemButton>}
       {showCoach && (
         <MenuItemButton
           icon={<IconEditOutlineRegular size={16} />}
@@ -602,7 +613,9 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
       )}
     </>
   }
-  const hasMenu = selected ? hasSeatActions(selected) : false
+  const ellipsisSeat = seatMenuSeatId ? menuSeat : undefined
+  const buttonSeat = ellipsisSeat ?? selected
+  const hasMenu = !!buttonSeat && hasSeatActions(buttonSeat)
   useLayoutEffect(() => {
     const strip = chips.current!, content = track.current!, bar = row.current!
     const edges = () => {
@@ -639,10 +652,10 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
   }, [target, overflow, hasMenu])
   function select(id: string) {
     showPicker(false)
-    showSeatMenu(false)
+    setSeatMenuSeatId(undefined)
     pickSeat(id)
   }
-  const menuLabel = selected ? t('moreActions') + ' · ' + selected.displayName : ''
+  const menuLabel = buttonSeat ? t('moreActions') + ' · ' + buttonSeat.displayName : ''
   return (
     <nav ref={row} className="rt-member-bar" aria-label={t('members')}>
       <div className="rt-chips" ref={chips}>
@@ -653,8 +666,8 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
               onContextMenu={e => {
                 if (!hasSeatActions(s)) return
                 e.preventDefault()
-                showSeatMenu(false)
-                setContextMenu({ seat: s, point: { x: e.clientX, y: e.clientY }, trigger: e.currentTarget })
+                setSeatMenuSeatId(undefined)
+                setContextMenu({ seatId: s.seatId, point: { x: e.clientX, y: e.clientY }, trigger: e.currentTarget })
               }}>
               <SeatLabel seat={s} active={active} />
             </button>
@@ -670,20 +683,20 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
           label: <span className="rt-menu-member"><SeatLabel seat={s} active={active} /></span>,
         })) : []}
         onClose={() => showPicker(false)} onSelect={select} />}
-      {hasMenu && selected && <Menu open={seatMenu} align="end" portal autoFocus
+      {hasMenu && buttonSeat && <Menu open={!!ellipsisSeat} align="end" portal autoFocus
         anchor={<button ref={menuButton} type="button" className="rt-icon rt-seat-menu" aria-label={menuLabel} title={menuLabel}
-          aria-haspopup="menu" aria-expanded={seatMenu} onClick={() => { setContextMenu(undefined); showSeatMenu(!seatMenu) }}>
+          aria-haspopup="menu" aria-expanded={!!ellipsisSeat} onClick={() => { setContextMenu(undefined); setSeatMenuSeatId(ellipsisSeat ? undefined : buttonSeat.seatId) }}>
           <IconEllipsisOutlineRegular size={16} />
         </button>}
-        onClose={() => showSeatMenu(false)}>
-        {seatMenu ? renderSeatMenuItems(selected, () => showSeatMenu(false)) : null}
+        onClose={() => setSeatMenuSeatId(undefined)}>
+        {ellipsisSeat ? renderSeatMenuItems(ellipsisSeat, () => setSeatMenuSeatId(undefined)) : null}
       </Menu>}
-      <Menu open={!!contextMenu} contextual portal autoFocus
+      <Menu open={!!contextMenu && !!menuSeat} contextual portal autoFocus
         anchor={<span aria-hidden />}
         anchorPoint={contextMenu?.point}
         returnFocus={() => contextMenu?.trigger ?? null}
         onClose={() => setContextMenu(undefined)}>
-        {contextMenu ? renderSeatMenuItems(contextMenu.seat, () => setContextMenu(undefined)) : null}
+        {contextMenu && menuSeat ? renderSeatMenuItems(menuSeat, () => setContextMenu(undefined)) : null}
       </Menu>
     </nav>
   )
