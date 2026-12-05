@@ -324,9 +324,14 @@ export class TeamRuntime {
               : config.reasoningEffort,
         }
         if (seat?.roleId === null) {
-          void this.ordered(seat.runId, () => this.index.seats.update(seat.seatId, row =>
-            row.roleId === null && row.currentSessionId === session.id ? { ...row, selection: choice } : row,
-          )).catch(e => ctx.logger.warn(String(e)))
+          const fromHeader = event.type === 'request/header'
+          if (fromHeader && seat.selection) return
+          void this.ordered(seat.runId, async () => {
+            const current = this.index.seats.get(seat.seatId)
+            if (current?.roleId !== null || current.currentSessionId !== session.id ||
+                current.status !== 'active' || (fromHeader && current.selection)) return
+            await this.index.seats.update(seat.seatId, row => ({ ...row, selection: choice }))
+          }).catch(e => ctx.logger.warn(String(e)))
         } else if (roleId && !(event.type === 'request/header' && this.index.models.get(roleId))) {
           void this.remember(roleId, choice).catch(e => ctx.logger.warn(String(e)))
         }

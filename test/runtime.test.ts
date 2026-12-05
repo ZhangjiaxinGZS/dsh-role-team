@@ -28,6 +28,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
   LlmAdapter,
+  ReasoningEffortId,
   createUserMessage,
   type StreamChunk,
   type GenerateOptions,
@@ -3915,6 +3916,43 @@ it('admits temporary seats silently, resolves library names, and keeps member na
   const history = await ctx.sessionQuery.readSession(ptc.currentSessionId as SessionId)
   expect(history.events.filter(e => e.type === 'tool/result' && !e.data.error).map(e => JSON.stringify(e.data)).join('')).toContain('verified-member-scope')
   expect((await service.getTeam({ runId: ptcTeam.run.runId })).seats).toHaveLength(2)
+})
+
+it('seeds a temporary model selection once from headers and preserves later explicit effort', async () => {
+  const { run } = await newTeam('Temporary model selection')
+  const { value } = await addSeatTool(run.rootSessionId, { source: 'temporary', name: 'Analyst' })
+  const { seatId } = value as { seatId: string }
+  const { currentSessionId } = service.index.seats.get(seatId)!
+  const ready = Promise.withResolvers<Session>(), resume = Promise.withResolvers<void>()
+  model.pause = async request => {
+    if (request.sessionId !== currentSessionId) return
+    ready.resolve(ctx.agents.get(currentSessionId as SessionId)!.session)
+    await resume.promise
+  }
+  const turn = tempSeatTurn(run.runId, seatId, 'Open the session')
+  const session = await ready.promise
+  try {
+    await service.index.seats.update(seatId, row => ({ ...row, selection: undefined }))
+    const writes = vi.spyOn(service.index.seats, 'update')
+    const route = { provider: 'fixture', model: 'fixture' }
+    const header = () => session.append('request/header', {
+      reason: 'change', header: { config: { ...route, reasoningEffort: ReasoningEffortId('low') }, adapterDefaults: { reasoningEffort: true } },
+    })
+    header()
+    header()
+    await vi.waitFor(() => expect(service.index.seats.get(seatId)?.selection).toEqual(route))
+    const explicit = { ...route, model: 'authoring', reasoningEffort: ReasoningEffortId('high') }
+    session.append('model/selection', explicit)
+    await vi.waitFor(() => expect(service.index.seats.get(seatId)?.selection).toEqual(explicit))
+    header()
+    // Rename runs on the same queue and returns the seat after all earlier events.
+    const seat = await service.renameSeat({ runId: run.runId, seatId, displayName: 'Reviewer' })
+    expect(seat.selection).toEqual(explicit)
+    expect(writes.mock.calls.filter(([id]) => id === seatId)).toHaveLength(3)
+  } finally {
+    resume.resolve()
+    await turn
+  }
 })
 
 it('keeps the route and history through temporary rename, reset and promotion, then loads new publications in place', async () => {

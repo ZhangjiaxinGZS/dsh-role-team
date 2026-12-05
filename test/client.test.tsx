@@ -3804,7 +3804,11 @@ it('runs full seat coaching roundtrip with modal prompts, guards, temporary spli
   view.unmount()
 })
 
-it.each(['active', 'archived'] as const)('promotes a temporary seat in a %s team with a reviewable draft and returns to the same seat', async status => {
+it.each([
+  { status: 'active', draftAvailable: true },
+  { status: 'archived', draftAvailable: true },
+  { status: 'archived', draftAvailable: false },
+] as const)('opens the promoted role and returns to its $status team seat (draft available: $draftAvailable)', async ({ status, draftAvailable }) => {
   installTestStorage()
   rememberNavigation('page', 'teams')
   rememberNavigation('team', 'temp-team')
@@ -3831,6 +3835,10 @@ it.each(['active', 'archived'] as const)('promotes a temporary seat in a %s team
     return null
   })
   const h = harness(call)
+  if (!draftAvailable) {
+    h.ui.t = key => key === 'coachSubmit' ? zh.ui.coachSubmit : en.ui[key]
+    vi.mocked(h.ui.prefillTrainingDraft).mockImplementation(() => { throw new Error('draftUnavailable') })
+  }
   h.mount(<App />)
   await screen.findByText(en.ui.temporarySeat)
   const chip = () => document.querySelector<HTMLButtonElement>('.rt-chip[data-seat="analyst"]')!
@@ -3859,12 +3867,17 @@ it.each(['active', 'archived'] as const)('promotes a temporary seat in a %s team
   expect(call).toHaveBeenCalledWith('createTraining', { roleId: 'saved', mode: 'debrief', sourceRunId: teamRun.runId })
   expect(h.ui.prefillTrainingDraft).toHaveBeenCalledOnce()
   const draft = vi.mocked(h.ui.prefillTrainingDraft).mock.calls[0][1]
-  for (const term of ['@[Field](role-team-review:temp-team)', 'seatId analyst', 'another member', 'one-off', 'temporary paths',
-    'role.md', 'on_demand', 'when', 'confirmation']) expect(draft).toContain(term)
+  const terms = draftAvailable ? ['seatId analyst', 'another member', 'one-off', 'temporary paths', 'confirmation']
+    : ['seatId 为 analyst', '仅读取此席位本人', '禁止读取或混入其他成员', '待我确认后再保存']
+  for (const term of ['@[Field](role-team-review:temp-team)', 'role.md', 'on_demand', 'when', ...terms]) expect(draft).toContain(term)
+  if (draftAvailable) expect(screen.queryByText(en.ui.draftUnavailable)).toBeNull()
+  else expect(screen.getByText(en.ui.draftUnavailable).getAttribute('role')).toBe('status')
+  await screen.findByText('stream:new-debrief')
   expect(h.ui.sendTrainingMessage).not.toHaveBeenCalled()
   fireEvent.click(back)
   await waitFor(() => expect(chip().getAttribute('aria-pressed')).toBe('true'))
   expect(chip().textContent).not.toContain(en.ui.temporarySeat)
+  expect(screen.queryByText(en.ui.draftUnavailable)).toBeNull()
 })
 
 it('prepares the Chinese promotion draft with the same seat and publication boundaries', () => {

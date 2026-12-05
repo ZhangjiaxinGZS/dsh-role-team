@@ -133,25 +133,28 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
       catalog.refresh()
       throw new MissingRoleError(t('coachRoleMissing'))
     }
+    const promptLanguage = language ?? (t('coachSubmit') === '带着问题去培养' ? 'zh' : 'en')
+    let draftUnavailable = false
     if (launch.mode === 'promotion') {
       const training = await call('createTraining', { roleId: launch.roleId, mode: 'debrief', sourceRunId: launch.runId })
       const lease = sessions.acquire('role/' + launch.roleId, sessionTarget(training.sessionId), retain)
       try {
         await lease.reference.ready
-        prefillTrainingDraft(lease.reference.binding, buildPromoteDebriefPrompt(language ?? 'en', launch.runTitle, launch.runId, launch.seatId))
-        // The catalog refresh can finish after navigation. Mount the new chat immediately.
-        setPromotedRole({ id: launch.roleId, name: launch.seatName, revision: 1, empty: true,
-          trainingSessionIds: [training.sessionId], latestTraining: training })
+        prefillTrainingDraft(lease.reference.binding, buildPromoteDebriefPrompt(promptLanguage, launch.runTitle, launch.runId, launch.seatId))
+      } catch {
+        draftUnavailable = true
       } finally {
         lease.release()
-        catalog.refresh()
       }
+      // The catalog refresh can finish after navigation. Mount the new chat immediately.
+      setPromotedRole({ id: launch.roleId, name: launch.seatName, revision: 1, empty: true,
+        trainingSessionIds: [training.sessionId], latestTraining: training })
+      catalog.refresh()
     } else if (launch.mode === 'withContext') {
       const training = launch.freshChat
         ? await call('createTraining', { roleId: launch.roleId, mode: 'debrief', sourceRunId: launch.runId })
         : await call('openTraining', { roleId: launch.roleId })
       if (launch.freshChat) sessions.forget('role/' + launch.roleId)
-      const promptLanguage = language ?? (t('coachSubmit') === '带着问题去培养' ? 'zh' : 'en')
       const prompt = buildCoachPrompt({
         language: promptLanguage,
         runId: launch.runId,
@@ -174,6 +177,7 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
       layout: launch.layout,
       drawerOpen: launch.drawerOpen,
       baseRevision: liveRole?.publishedRevision ?? null,
+      draftUnavailable,
     })
     open('library')
   }

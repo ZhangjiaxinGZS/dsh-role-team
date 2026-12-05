@@ -218,6 +218,7 @@ function RoleDetail({
             <IconChevronLeftOutlineRegular size={16} aria-hidden="true" />
             <span>{t('coachReturnTeam').replace('{title}', () => coachReturn.runTitle)}</span>
           </button>
+          {coachReturn.draftUnavailable && <small role="status">{t('draftUnavailable')}</small>}
           {updatedRevision !== null && (
             <small className="rt-coach-updated">
               {t('coachUpdatedHint').replace('{n}', () => String(updatedRevision))}

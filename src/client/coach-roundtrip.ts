@@ -8,6 +8,7 @@ export interface CoachReturn {
   roleId: string
   layout: 'columns' | 'focus'
   drawerOpen: boolean
+  draftUnavailable?: boolean
   baseRevision: number | null
 }
 
