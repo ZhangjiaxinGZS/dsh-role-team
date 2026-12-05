@@ -1591,7 +1591,7 @@ function installTestStorage() {
 }
 
 // jsdom has no pane geometry or pointer capture. Real layout and hit testing are checked in Chrome.
-function dragDivider(handle: HTMLElement, delta: number, left: number, right: number, available = left + right + 1) {
+function dragDivider(handle: HTMLElement, delta: number, left: number, right: number, available = left + right + 1, afterMove?: () => void) {
   Object.defineProperty(handle.parentElement, 'clientWidth', { configurable: true, value: available })
   for (const [sibling, width] of [[handle.previousElementSibling!, left], [handle.nextElementSibling!, right]] as const) {
     vi.spyOn(sibling, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, width, 600))
@@ -1601,6 +1601,7 @@ function dragDivider(handle: HTMLElement, delta: number, left: number, right: nu
     const event = new MouseEvent(type, { bubbles: true, clientX, button: 0 })
     Object.defineProperty(event, 'pointerId', { value: 1 })
     fireEvent(handle, event)
+    if (type === 'pointermove') afterMove?.()
   }
 }
 const widthPreference = (selector: string) =>
@@ -1664,6 +1665,55 @@ it('stores team list and adjacent member widths, scoped to team and seats across
   mount()
   await pair()
   expect(sizes()).toEqual(['', '', ''])
+})
+
+it.each(['focus', 'columns'] as const)('resizes and restores the team drawer in the %s layout', async layout => {
+  installTestStorage()
+  const run = { runId: 'drawer-width', title: 'Drawer width', status: 'active', rootSessionId: 'lead-session', leaderSeatId: 'lead' }
+  const h = harness(vi.fn(async (method: string) => {
+    if (method === 'listTeams') return [run]
+    if (method === 'getTeam') return { run, seats: [seat('lead', null), seat('peer', 'lead')] }
+    if (method === 'getTeamBrief') return null
+    return []
+  }))
+  const mount = () => h.mount(<Workbench roles={[]} />)
+  const toggle = () => screen.findByRole('button', { name: en.ui.teamPanel })
+  const separator = () => screen.queryByRole('separator', { name: 'Resize · ' + en.ui.teamPanel })
+  const width = () => widthPreference('.rt-team-drawer')
+  const view = mount()
+  fireEvent.click(await screen.findByRole('button', { name: en.ui[layout] }))
+  expect(separator()).toBeNull()
+  fireEvent.click(await toggle())
+  const handle = separator()!
+  expect(handle.previousElementSibling?.classList.contains('rt-single')).toBe(layout === 'focus')
+  expect(handle.nextElementSibling?.classList.contains('rt-team-drawer')).toBe(true)
+  expect(width()).toBe('')
+  dragDivider(handle, -60, 620, 380, 1001, () => expect(width()).toBe('440px'))
+  view.unmount()
+  mount()
+  const opener = await toggle()
+  if (opener.getAttribute('aria-expanded') !== 'true') fireEvent.click(opener)
+  expect(width()).toBe('440px')
+  const restored = separator()!
+  dragDivider(restored, -1000, 560, 440, 1001)
+  expect(width()).toBe('680px')
+  dragDivider(restored, 1000, 320, 680, 1001)
+  expect(width()).toBe('280px')
+  vi.spyOn(restored.nextElementSibling!, 'getBoundingClientRect')
+    .mockImplementation(() => new DOMRect(0, 0, parseFloat(width()) || 380, 600))
+  fireEvent.keyDown(restored, { key: 'ArrowLeft' })
+  expect(width()).toBe('296px')
+  fireEvent.keyDown(restored, { key: 'ArrowRight' })
+  expect(width()).toBe('280px')
+  fireEvent.doubleClick(restored)
+  expect(width()).toBe('')
+  fireEvent.keyDown(restored, { key: 'ArrowLeft' })
+  expect(width()).toBe('396px')
+  fireEvent.keyDown(restored, { key: 'Home' })
+  expect(width()).toBe('')
+  expect(localStorage.getItem('dsh.roleTeam.widths.workbench')).toBeNull()
+  fireEvent.click(opener)
+  expect(separator()).toBeNull()
 })
 
 it('keeps the layout and column preference, locates members, and shows live session status', async () => {
@@ -2663,8 +2713,8 @@ it('guards drawer drafts and CAS conflicts, remembers tabs, restores focus and s
   const draft = screen.getByRole('textbox',{name:en.ui.teamBrief})
   expect((draft as HTMLTextAreaElement).value).toBe('')
   fireEvent.change(draft,{target:{value:'目标 [report](docs/a.md)'}})
-  expect(screen.getByText('3 / 1500')).toBeTruthy()
-  fireEvent.change(draft,{target:{value:'字'.repeat(1501)}})
+  expect(screen.getByText('3 / 1000')).toBeTruthy()
+  fireEvent.change(draft,{target:{value:'字'.repeat(1001)}})
   expect(screen.getByText(en.ui.briefLengthHint)).toBeTruthy()
   expect((screen.getByRole('button',{name:en.ui.save}) as HTMLButtonElement).disabled).toBe(true)
   using countUnits = vi.spyOn(briefLength, 'countBriefUnits')
@@ -2674,9 +2724,9 @@ it('guards drawer drafts and CAS conflicts, remembers tabs, restores focus and s
   expect(screen.getByText(en.ui.briefRawLengthHint)).toBeTruthy()
   expect(screen.queryByText(en.ui.briefLengthHint)).toBeNull()
   expect((screen.getByRole('button',{name:en.ui.save}) as HTMLButtonElement).disabled).toBe(true)
-  fireEvent.change(draft,{target:{value:'testing '.repeat(1500)}})
-  expect(countUnits).toHaveBeenCalledWith('testing '.repeat(1500))
-  expect(screen.getByText('1500 / 1500')).toBeTruthy()
+  fireEvent.change(draft,{target:{value:'deliverable '.repeat(1000)}})
+  expect(countUnits).toHaveBeenCalledWith('deliverable '.repeat(1000))
+  expect(screen.getByText('1000 / 1000')).toBeTruthy()
   expect((screen.getByRole('button',{name:en.ui.save}) as HTMLButtonElement).disabled).toBe(false)
   fireEvent.click(tabs()[1])
   fireEvent.click(screen.getByRole('button',{name:en.ui.keepEditing}))

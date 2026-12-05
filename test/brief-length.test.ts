@@ -39,8 +39,8 @@ it('separates adjacent CJK units from words in other scripts', () => {
   expect(countBriefUnits('проверка完成δοκιμή カナΕλλάδα 테스트')).toBe(10)
 })
 
-it('accepts a 1500-word brief at the raw RPC limit and rejects one more raw character', () => {
-  const text = 'testing '.repeat(1500)
+it('accepts a 1000-word brief at the raw RPC limit and rejects one more raw character', () => {
+  const text = 'deliverable '.repeat(1000)
   expect(countBriefUnits(text)).toBe(BRIEF_UNIT_LIMIT)
   expect(countBriefUnits(text + '字')).toBe(BRIEF_UNIT_LIMIT + 1)
   expect(text.length).toBe(BRIEF_RAW_LIMIT)

@@ -1,6 +1,7 @@
 import { IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useRef, useState } from 'react'
 import { useUi, type Seat, type Team } from '../ui.js'
+import { paneStyle } from '../PaneDivider.js'
 import { BriefPanel, type BriefGuard } from './BriefPanel.js'
 import { TaskBoard, type useTeamTasks } from './TaskBoard.js'
 import { SchedulePanel, useTeamSchedules } from './SchedulePanel.js'
@@ -18,8 +19,8 @@ function initialTab(): Tab {
 
 export interface DrawerHandle { requestClose(): void; requestLeave(action: () => void): void }
 export const TeamDrawer = forwardRef<DrawerHandle, {
-  team: Team; seats: Seat[]; tasks: ReturnType<typeof useTeamTasks>; close(): void; onOwner(id: string): void
-}>(function TeamDrawer({ team, seats, tasks, close, onOwner }, ref) {
+  team: Team; seats: Seat[]; tasks: ReturnType<typeof useTeamTasks>; width?: number; close(): void; onOwner(id: string): void
+}>(function TeamDrawer({ team, seats, tasks, width, close, onOwner }, ref) {
   const { t } = useUi()
   const id = useId()
   const [tab, setTab] = useState(initialTab)
@@ -55,7 +56,7 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
       tabList.current?.querySelector<HTMLButtonElement>(`[data-tab="${next}"]`)?.focus()
     })
   }
-  return <aside className="rt-team-drawer" aria-label={t('teamPanel')}>
+  return <aside className="rt-team-drawer" style={paneStyle(width)} aria-label={t('teamPanel')}>
     <header><div className="rt-segment" role="tablist" aria-label={t('teamPanel')} ref={tabList}>
       {tabs.map((key, i) => <button key={key} role="tab" data-tab={key} id={id + key} aria-controls={id + '-page'} aria-selected={key === tab} tabIndex={key === tab ? 0 : -1}
         onClick={() => select(key)} onKeyDown={e => {

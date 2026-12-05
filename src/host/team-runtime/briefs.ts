@@ -28,8 +28,8 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 export const briefContents = {
-  zh: `团队简报让全队（包括队长自己）看见全貌，在长对话中也记得整体目标和规矩。用自由 Markdown 在 ${BRIEF_UNIT_LIMIT} 字/词内写清全局目标、团队共定的规矩与用户要求、已拍板的关键取舍、当前进展，以及关键产物的位置或待决项。链接、路径、域名、邮箱与标点不计入。常规分工可查花名册，详细清单和报告放在工作区，留下路径即可。更新进度、清理过期项时，保留仍生效的目标、规矩与决定。`,
-  en: `The brief gives everyone, including the leader, a shared view of the work so the team can keep its goals and rules in sight through long conversations. Use free-form Markdown within ${BRIEF_UNIT_LIMIT} words or CJK characters to capture the overall goal, team agreements and user requirements, key decisions and trade-offs, current progress, and links to key outputs or open questions. Links, paths, domains, email addresses and punctuation do not count. The roster already covers routine duties. Keep detailed checklists and reports in workspace files and link to them. Refresh progress and remove stale items while keeping goals, rules and decisions that still apply.`,
+  zh: `团队简报是全队共用的白板速览。用 Markdown 短句分条，日常建议 300–500 字/词，硬上限 ${BRIEF_UNIT_LIMIT} 字/词。链接、路径、域名、邮箱和标点不计入。只写全局目标、团队共定的规矩与用户红线、已拍板的关键取舍、当前阶段、关键产物路径和待决项。细则已有工作区路径或文档链接时，只写一句结论并附路径或链接。严禁抄入检查清单、参数指标、接口或函数名、全量路由、临时进程或快照 ID。更新进度或清理过期项时，保留仍生效的目标、规矩与决定。`,
+  en: `Use the shared brief as the team’s whiteboard. Write short Markdown bullets. Aim for 300–500 words or CJK characters, with a hard limit of ${BRIEF_UNIT_LIMIT}. Links, paths, domains, email addresses and punctuation do not count. Include only the overall goal, agreed rules and user constraints, settled trade-offs, current stage, key artifact paths and open questions. When details have a workspace path or document link, give a one-sentence conclusion and that reference. Never copy checklists, parameters or metrics, interface or function names, full route lists, or temporary process or snapshot IDs. When updating progress or removing stale items, keep goals, rules and decisions that still apply.`,
 }
 
 export function briefNotice(brief: TeamBrief | null, english: boolean) {
@@ -125,9 +125,9 @@ export class TeamBriefs {
     const current = await this.read(runId)
     if (expectedHash !== undefined && expectedHash !== (current?.hash ?? null))
       return { ok: false, code: 'conflict', current }
-    if (text.length > BRIEF_RAW_LIMIT) throw new Error(`Team brief exceeds ${BRIEF_RAW_LIMIT} raw characters. Keep long logs in a workspace file and link to it.`)
+    if (text.length > BRIEF_RAW_LIMIT) throw new Error(`Team brief exceeds ${BRIEF_RAW_LIMIT} raw characters. Link to long logs and summarize the outcome in one sentence.`)
     const units = countBriefUnits(text)
-    if (units > BRIEF_UNIT_LIMIT) throw new Error(`Team brief exceeds ${BRIEF_UNIT_LIMIT} words or CJK characters (got ${units}). Links, paths, domains, email addresses and punctuation do not count. Move details to workspace files and include their paths. Keep goals, rules and decisions that still apply.`)
+    if (units > BRIEF_UNIT_LIMIT) throw new Error(`Team brief exceeds ${BRIEF_UNIT_LIMIT} words or CJK characters (got ${units}). Keep the conclusion, link to the detailed workspace files, and keep goals, rules and decisions that still apply.`)
     if (updatedBy === 'leader') {
       text = text.trim()
       if (!text) throw new Error('Team brief cannot be blank')

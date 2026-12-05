@@ -976,8 +976,9 @@ button.rt-task-owner { min-height: 22px; padding: 1px 6px; font-size: 12px; colo
 .rt-child-panel > .rt-session { flex: 1; }
 
 .rt-team-drawer {
-  flex: 0 0 min(380px, 46%); display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
-  box-sizing: border-box; border-inline-start: 1px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-base);
+  flex: 0 0 var(--rt-pane-width, min(380px, 46%)); max-width: max(46%, calc(100% - 321px));
+  display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
+  box-sizing: border-box; background: var(--dsw-alias-bg-base);
 }
 .rt-team-drawer > header, .rt-brief-panel > header, .rt-brief-panel > footer {
   display: flex; align-items: center; justify-content: space-between; gap: 4px;

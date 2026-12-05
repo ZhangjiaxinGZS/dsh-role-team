@@ -330,7 +330,7 @@
     "createBrief": "编写简报",
     "briefUpdatedByLeader": "队长更新",
     "briefUpdatedByUser": "手动编辑",
-    "briefLengthHint": "简报已超过 1500 字/词。链接、路径、域名、邮箱与标点不计入。请将细则放在工作区文件中并留下路径，保留仍生效的目标、规矩与决定。",
+    "briefLengthHint": "简报超过 1000 字/词。链接、路径、域名、邮箱和标点不计入。请只留结论和细则路径，保留仍生效的目标、规矩与决定。",
     "briefRawLengthHint": "原文已超过 12000 个字符。请把长日志放在工作区文件中，并在简报里留下路径。",
     "briefConflict": "简报刚在其他位置更新，请确认如何处理。",
     "briefUseLatest": "采用最新版本",

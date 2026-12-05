@@ -520,9 +520,12 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
               </Fragment>
             ))}
         </div>
-        {drawerOpen && <TeamDrawer ref={drawer} team={data} seats={seats} tasks={tasks}
-          close={() => { showDrawer(false); taskButton.current?.focus() }}
-          onOwner={id => { setFocus(id); setLayout('focus'); showDrawer(false); taskButton.current?.focus() }} />}
+        {drawerOpen && <>
+          <PaneDivider kind="drawer" label={t('teamPanel')} pane="drawer" resize={defaults.resize} />
+          <TeamDrawer ref={drawer} team={data} seats={seats} tasks={tasks} width={defaults.widths.drawer}
+            close={() => { showDrawer(false); taskButton.current?.focus() }}
+            onOwner={id => { setFocus(id); setLayout('focus'); showDrawer(false); taskButton.current?.focus() }} />
+        </>}
       </div>
       {add && (
         <TeamSetup

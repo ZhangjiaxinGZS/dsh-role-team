@@ -2097,9 +2097,9 @@ it('stores isolated team briefs atomically and enforces CAS, file boundaries and
   expect(await service.getTeamBrief({ runId })).toEqual(current)
   expect(await save('   ', current.hash)).toEqual({ ok: true, brief: null })
   await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' })
-  await expect(save('字'.repeat(1501), null)).rejects.toThrow(/1500/)
+  await expect(save('字'.repeat(1001), null)).rejects.toThrow(/1000/)
   await expect(save('!'.repeat(12001), null)).rejects.toThrow(/12000/)
-  const longBrief = 'testing '.repeat(1500)
+  const longBrief = 'deliverable '.repeat(1000)
   expect(longBrief).toHaveLength(12000)
   expect((await save(longBrief, null)).ok).toBe(true)
   await service.archiveTeam({ runId })
@@ -2242,8 +2242,8 @@ it('synchronizes one brief suffix per generation, restores after compaction, and
   await prompt(id, 'first'); await prompt(id, 'second')
   expect(notices()).toHaveLength(1)
   expect(request(id).messages.filter(m => m.role === 'system').map(m => m.content)).toEqual(system)
-  expect((await tool(id, 'update_team_brief', { text: '字'.repeat(1501) })).content).toEqual(expect.arrayContaining([
-    expect.objectContaining({ text: expect.stringMatching(/1500.*1501.*workspace files/) }),
+  expect((await tool(id, 'update_team_brief', { text: '字'.repeat(1001) })).content).toEqual(expect.arrayContaining([
+    expect.objectContaining({ text: expect.stringMatching(/1000.*1001.*workspace files/) }),
   ]))
   const oversized = await tool(id, 'update_team_brief', { text: '字'.repeat(12001) })
   expect(oversized.isError).toBe(true)
@@ -2435,8 +2435,8 @@ it.each(['en', 'zh'] as const)('delivers the %s collaboration contract and allow
   await prompt(root.id, 'Inspect brief')
   const briefTool = request(root.id).tools?.find(t => t.name === 'update_team_brief')
   const anchors = en
-    ? ['including the leader', 'team agreements and user requirements', 'key decisions and trade-offs', 'open questions', 'workspace files', 'keeping goals, rules and decisions that still apply']
-    : ['包括队长自己', '团队共定的规矩与用户要求', '已拍板的关键取舍', '待决项', '工作区', '保留仍生效的目标、规矩与决定']
+    ? ['whiteboard', 'short Markdown bullets', '300–500', 'hard limit of 1000', 'agreed rules and user constraints', 'settled trade-offs', 'open questions', 'one-sentence conclusion', 'Never copy checklists', 'temporary process or snapshot IDs', 'keep goals, rules and decisions that still apply']
+    : ['白板速览', '短句分条', '300–500', '硬上限 1000', '团队共定的规矩与用户红线', '已拍板的关键取舍', '待决项', '只写一句结论', '严禁抄入检查清单', '临时进程或快照 ID', '保留仍生效的目标、规矩与决定']
   const system = JSON.stringify(request(member.currentSessionId).messages.filter(m => m.role === 'system'))
   for (const anchor of anchors) {
     expect(system).toContain(anchor)
@@ -3862,7 +3862,7 @@ it.each(['user', 'leader'] as const)('resets brief progress on a successful %s s
   for (let i = 0; i < 5; i++) await prompt(id, 'Progress since new brief')
   expect(briefReminders(id)).toHaveLength(0)
   // A rejected overwrite must not postpone the reminder.
-  expect((await tool(id, 'update_team_brief', { text: '字'.repeat(1501) })).isError).toBe(true)
+  expect((await tool(id, 'update_team_brief', { text: '字'.repeat(1001) })).isError).toBe(true)
   await prompt(id, 'Review stage')
   expect(briefReminders(id)).toHaveLength(1)
   const reminder = JSON.stringify(briefReminders(id)[0].content)

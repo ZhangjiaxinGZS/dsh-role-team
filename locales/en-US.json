@@ -330,7 +330,7 @@
     "createBrief": "Write brief",
     "briefUpdatedByLeader": "Updated by lead",
     "briefUpdatedByUser": "Edited manually",
-    "briefLengthHint": "The brief exceeds 1500 words or CJK characters. Links, paths, domains, email addresses and punctuation do not count. Link to detailed workspace files and keep goals, rules and decisions that still apply.",
+    "briefLengthHint": "Brief exceeds 1000 words or CJK characters. Links, paths, domains, email addresses and punctuation do not count. Summarize the conclusion, link to the details, and keep goals, rules and decisions that still apply.",
     "briefRawLengthHint": "The brief exceeds 12000 raw characters. Store long logs in a workspace file and link to it here.",
     "briefConflict": "The brief changed elsewhere. Choose how to proceed.",
     "briefUseLatest": "Load latest",

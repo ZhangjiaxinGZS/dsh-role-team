@@ -45,7 +45,7 @@ export function paneStyle(width?: number): CSSProperties {
   return { '--rt-pane-width': width ? width + 'px' : undefined } as CSSProperties
 }
 
-type Kind = 'list' | 'profile' | 'members'
+type Kind = 'list' | 'profile' | 'members' | 'drawer'
 type Sizes = { start: number; neighbor: number; max: number }
 export function PaneDivider({ label, kind, pane, neighbor, resize }: {
   label: string
@@ -58,14 +58,15 @@ export function PaneDivider({ label, kind, pane, neighbor, resize }: {
   const ref = useRef<HTMLDivElement>(null)
   const drag = useRef<{ pointer: number; x: number; sizes: Sizes; change?: Change }>()
   const [dragging, setDragging] = useState(false)
-  const min = kind === 'list' ? 140 : kind === 'profile' ? 310 : 300
+  const min = { list: 140, profile: 310, members: 300, drawer: 280 }[kind]
+  const rightPane = kind === 'profile' || kind === 'drawer'
   const [range, setRange] = useState({ now: min, max: min })
   const measure = (el: HTMLElement): Sizes => {
     const left = el.previousElementSibling?.getBoundingClientRect().width ?? 0
     const right = el.nextElementSibling?.getBoundingClientRect().width ?? 0
     const available = (el.parentElement?.clientWidth ?? 0) - 321
     const limit = kind === 'members' ? 4096 : kind === 'list' ? Math.min(340, available) : available
-    return { start: kind === 'profile' ? right : left, neighbor: right, max: Math.max(min, limit) }
+    return { start: rightPane ? right : left, neighbor: right, max: Math.max(min, limit) }
   }
   useLayoutEffect(() => {
     const el = ref.current!
@@ -82,7 +83,7 @@ export function PaneDivider({ label, kind, pane, neighbor, resize }: {
     return () => observer.disconnect()
   }, [kind, min, pane, neighbor])
   const changeBy = (sizes: Sizes, delta: number): Change => {
-    const applied = clamp(Math.round(sizes.start + (kind === 'profile' ? -delta : delta)), min, sizes.max)
+    const applied = clamp(Math.round(sizes.start + (rightPane ? -delta : delta)), min, sizes.max)
     const change: Change = { [pane]: applied }
     if (neighbor) change[neighbor] = clamp(Math.round(sizes.neighbor + sizes.start - applied), min, sizes.max)
     return change
