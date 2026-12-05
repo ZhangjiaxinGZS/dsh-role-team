@@ -2245,6 +2245,11 @@ it('synchronizes one brief suffix per generation, restores after compaction, and
   expect((await tool(id, 'update_team_brief', { text: '字'.repeat(1501) })).content).toEqual(expect.arrayContaining([
     expect.objectContaining({ text: expect.stringMatching(/1500.*1501.*workspace files/) }),
   ]))
+  const oversized = await tool(id, 'update_team_brief', { text: '字'.repeat(12001) })
+  expect(oversized.isError).toBe(true)
+  expect(oversized.content).toEqual(expect.arrayContaining([
+    expect.objectContaining({ text: expect.stringContaining('12000 raw characters') }),
+  ]))
   expect((await tool(id, 'update_team_brief', { text: 'unique-brief-two' })).isError).toBeFalsy()
   await prompt(id, 'no echo')
   expect(notices()).toHaveLength(1)

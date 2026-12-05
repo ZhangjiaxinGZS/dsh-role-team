@@ -15,9 +15,9 @@ export function BriefPanel({ run, guard }: { run: Run; guard: RefObject<BriefGua
   const [departure, setDeparture] = useState<() => void>()
   const active = run.status === 'active'
   const brief = loaded.data
-  const units = draft ? countBriefUnits(draft.text) : 0
-  const warning = units > BRIEF_UNIT_LIMIT ? 'briefLengthHint'
-    : draft && draft.text.length > BRIEF_RAW_LIMIT ? 'briefRawLengthHint' : undefined
+  const rawTooLong = !!draft && draft.text.length > BRIEF_RAW_LIMIT
+  const units = draft && !rawTooLong ? countBriefUnits(draft.text) : 0
+  const warning = rawTooLong ? 'briefRawLengthHint' : units > BRIEF_UNIT_LIMIT ? 'briefLengthHint' : undefined
 
   useImperativeHandle(guard, () => leave => {
     if (action.busy) return
@@ -58,7 +58,7 @@ export function BriefPanel({ run, guard }: { run: Run; guard: RefObject<BriefGua
       <textarea autoFocus aria-label={t('teamBrief')} value={draft.text} disabled={action.busy}
         onChange={e => setDraft({ ...draft, text: e.target.value })}/>
       {warning && <small className="rt-brief-warning">{t(warning)}</small>}
-      <footer><small data-warning={!!warning || undefined}>{units} / {BRIEF_UNIT_LIMIT}</small>
+      <footer><small data-warning={!!warning || undefined}>{rawTooLong ? draft.text.length : units} / {rawTooLong ? BRIEF_RAW_LIMIT : BRIEF_UNIT_LIMIT}</small>
         <button disabled={action.busy} onClick={() => { setDraft(undefined); setConflict(undefined); action.clear() }}>{t('cancel')}</button>
         <button className="rt-primary" disabled={action.busy || !!warning || conflict !== undefined} onClick={() => save(draft.hash)}>{t('save')}</button>
       </footer>

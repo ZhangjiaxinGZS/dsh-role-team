@@ -125,9 +125,9 @@ export class TeamBriefs {
     const current = await this.read(runId)
     if (expectedHash !== undefined && expectedHash !== (current?.hash ?? null))
       return { ok: false, code: 'conflict', current }
+    if (text.length > BRIEF_RAW_LIMIT) throw new Error(`Team brief exceeds ${BRIEF_RAW_LIMIT} raw characters. Keep long logs in a workspace file and link to it.`)
     const units = countBriefUnits(text)
     if (units > BRIEF_UNIT_LIMIT) throw new Error(`Team brief exceeds ${BRIEF_UNIT_LIMIT} words or CJK characters (got ${units}). Links, paths, domains, email addresses and punctuation do not count. Move details to workspace files and include their paths. Keep goals, rules and decisions that still apply.`)
-    if (text.length > BRIEF_RAW_LIMIT) throw new Error(`Team brief exceeds ${BRIEF_RAW_LIMIT} raw characters. Keep long logs in a workspace file and link to it.`)
     if (updatedBy === 'leader') {
       text = text.trim()
       if (!text) throw new Error('Team brief cannot be blank')

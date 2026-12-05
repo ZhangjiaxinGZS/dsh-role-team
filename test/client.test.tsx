@@ -34,6 +34,7 @@ import { buildCoachPrompt, buildPromoteDebriefPrompt } from '../src/client/coach
 import { rememberNavigation, rememberRoleView } from '../src/client/navigation.js'
 import { DocumentEditor, Documents, EditorBuffers } from '../src/client/roles/DocumentEditor.js'
 import { TeamSetup } from '../src/client/team-setup/TeamSetup.js'
+import * as briefLength from '../src/shared/brief-length.js'
 import { roleMeta } from '../src/shared/index.js'
 import { parseMarkdown, serializeMarkdown } from '../src/shared/markdown.js'
 import type { SessionListState, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -2666,10 +2667,15 @@ it('guards drawer drafts and CAS conflicts, remembers tabs, restores focus and s
   fireEvent.change(draft,{target:{value:'字'.repeat(1501)}})
   expect(screen.getByText(en.ui.briefLengthHint)).toBeTruthy()
   expect((screen.getByRole('button',{name:en.ui.save}) as HTMLButtonElement).disabled).toBe(true)
-  fireEvent.change(draft,{target:{value:'!'.repeat(12001)}})
+  using countUnits = vi.spyOn(briefLength, 'countBriefUnits')
+  fireEvent.change(draft,{target:{value:'字'.repeat(12001)}})
+  expect(countUnits).not.toHaveBeenCalled()
+  expect(screen.getByText('12001 / 12000')).toBeTruthy()
   expect(screen.getByText(en.ui.briefRawLengthHint)).toBeTruthy()
+  expect(screen.queryByText(en.ui.briefLengthHint)).toBeNull()
   expect((screen.getByRole('button',{name:en.ui.save}) as HTMLButtonElement).disabled).toBe(true)
   fireEvent.change(draft,{target:{value:'testing '.repeat(1500)}})
+  expect(countUnits).toHaveBeenCalledWith('testing '.repeat(1500))
   expect(screen.getByText('1500 / 1500')).toBeTruthy()
   expect((screen.getByRole('button',{name:en.ui.save}) as HTMLButtonElement).disabled).toBe(false)
   fireEvent.click(tabs()[1])
