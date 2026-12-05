@@ -1,5 +1,6 @@
 import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useImperativeHandle, useState, type RefObject } from 'react'
+import { BRIEF_RAW_LIMIT, BRIEF_UNIT_LIMIT, countBriefUnits } from '../../shared/brief-length.js'
 import type { TeamBrief } from '../../shared/index.js'
 import { Modal, Notice, useAction, useLoad, useUi, type Run } from '../ui.js'
 
@@ -14,8 +15,9 @@ export function BriefPanel({ run, guard }: { run: Run; guard: RefObject<BriefGua
   const [departure, setDeparture] = useState<() => void>()
   const active = run.status === 'active'
   const brief = loaded.data
-  const template = run.locale === 'en' ? '## Current goal\n\n## Decisions and guardrails\n\n## Stage and artifact paths\n'
-    : '## 当前主线目标\n\n## 已拍板决定与红线\n\n## 当前阶段与产物路径\n'
+  const units = draft ? countBriefUnits(draft.text) : 0
+  const warning = units > BRIEF_UNIT_LIMIT ? 'briefLengthHint'
+    : draft && draft.text.length > BRIEF_RAW_LIMIT ? 'briefRawLengthHint' : undefined
 
   useImperativeHandle(guard, () => leave => {
     if (action.busy) return
@@ -24,13 +26,13 @@ export function BriefPanel({ run, guard }: { run: Run; guard: RefObject<BriefGua
   })
 
   function edit(current: TeamBrief | null) {
-    const text = current?.text ?? template
+    const text = current?.text ?? ''
     setDraft({ text, original: text, hash: current?.hash ?? null })
     setConflict(undefined)
   }
 
   function save(expectedHash: string | null, leave?: () => void) {
-    if (!draft || !active) return
+    if (!draft || !active || warning) return
     void action.run(async () => {
       setDeparture(undefined)
       const result = await call('saveTeamBrief', { runId: run.runId, text: draft.text, expectedHash })
@@ -51,14 +53,14 @@ export function BriefPanel({ run, guard }: { run: Run; guard: RefObject<BriefGua
       {conflict !== undefined && <div className="rt-brief-conflict" role="alert">
         {t('briefConflict')}
         <button disabled={action.busy} onClick={() => edit(conflict)}>{t('briefUseLatest')}</button>
-        <button disabled={action.busy} onClick={() => save(conflict?.hash ?? null)}>{t('briefOverwrite')}</button>
+        <button disabled={action.busy || !!warning} onClick={() => save(conflict?.hash ?? null)}>{t('briefOverwrite')}</button>
       </div>}
-      <textarea autoFocus aria-label={t('teamBrief')} maxLength={4000} value={draft.text} disabled={action.busy}
+      <textarea autoFocus aria-label={t('teamBrief')} value={draft.text} disabled={action.busy}
         onChange={e => setDraft({ ...draft, text: e.target.value })}/>
-      {draft.text.length > 1500 && <small className="rt-brief-warning">{t('briefLengthHint')}</small>}
-      <footer><small data-warning={draft.text.length > 1500 || undefined}>{draft.text.length} / 1500</small>
+      {warning && <small className="rt-brief-warning">{t(warning)}</small>}
+      <footer><small data-warning={!!warning || undefined}>{units} / {BRIEF_UNIT_LIMIT}</small>
         <button disabled={action.busy} onClick={() => { setDraft(undefined); setConflict(undefined); action.clear() }}>{t('cancel')}</button>
-        <button className="rt-primary" disabled={action.busy || conflict !== undefined} onClick={() => save(draft.hash)}>{t('save')}</button>
+        <button className="rt-primary" disabled={action.busy || !!warning || conflict !== undefined} onClick={() => save(draft.hash)}>{t('save')}</button>
       </footer>
     </> : brief === undefined ? !loaded.error && t('loading') : brief ? <>
       <header><small><time dateTime={brief.updatedAt}>{new Date(brief.updatedAt).toLocaleString()}</time> · {t(brief.updatedBy === 'leader' ? 'briefUpdatedByLeader' : 'briefUpdatedByUser')}</small>
@@ -73,7 +75,7 @@ export function BriefPanel({ run, guard }: { run: Run; guard: RefObject<BriefGua
     {departure && draft && <Modal title={t('briefUnsaved')} close={() => setDeparture(undefined)}>
       <footer><button autoFocus onClick={() => setDeparture(undefined)}>{t('keepEditing')}</button>
         <button onClick={departure}>{t('briefDiscard')}</button>
-        <button disabled={!active} onClick={() => save(draft.hash, departure)}>{t('briefSaveAndLeave')}</button>
+        <button disabled={!active || !!warning} onClick={() => save(draft.hash, departure)}>{t('briefSaveAndLeave')}</button>
       </footer>
     </Modal>}
   </section>

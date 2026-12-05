@@ -74,8 +74,8 @@ export async function trackBriefProgress(scope: Context, agent: Agent, query: Co
       : (byTurns ? `至少 ${userThreshold} 轮用户消息` : `至少 ${dispatchThreshold} 次派单`)
     const text = brief
       ? english
-        ? `The shared brief “${heading}” was updated ${minutes} min ago. Recent activity includes ${progress}. If the main stage, team-wide limits or acceptance criteria changed, replace the outdated stage with update_team_brief. Otherwise ignore this reminder.`
-        : `共享简报「${heading}」距上次更新已过 ${minutes} 分钟，本次已累计${progress}。若主线阶段、全队红线或验收口径已变，请用 update_team_brief 覆盖更新，淘汰旧阶段；无变化则忽略。`
+        ? `The shared brief “${heading}” was updated ${minutes} min ago. Recent activity includes ${progress}. If the main stage, team-wide limits or acceptance criteria changed, use update_team_brief to refresh the current stage and stale progress while keeping goals, rules and decisions that still apply. Otherwise ignore this reminder.`
+        : `共享简报「${heading}」距上次更新已过 ${minutes} 分钟，本次已累计${progress}。若主线阶段、全队红线或验收口径已变，请用 update_team_brief 刷新当前阶段与过期进展，保留仍生效的全局目标、规矩与决定；无变化则忽略。`
       : english ? 'There is no shared brief yet. If the team needs shared constraints or acceptance criteria, create one with update_team_brief.'
         : '目前尚无共享简报。如需对齐全队红线或验收口径，可用 update_team_brief 建立简报。'
     return createUserMessage({

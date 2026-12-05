@@ -1,3 +1,4 @@
+import { BRIEF_RAW_LIMIT } from './brief-length.js'
 import { bilingual } from './role-diff.js'
 import { z } from 'zod'
 import {
@@ -65,7 +66,7 @@ export const runtimeMethods = {
     p => p.mode !== 'custom' || !!p.customText?.trim(), 'Custom policy text is required',
   ) }), indexRecords.team_runs],
   getTeamBrief: [run, teamBrief.nullable()],
-  saveTeamBrief: [run.extend({ text: z.string().max(4000), expectedHash: hash.nullable() }), briefSaveResult],
+  saveTeamBrief: [run.extend({ text: z.string().max(BRIEF_RAW_LIMIT, `Team brief exceeds ${BRIEF_RAW_LIMIT} raw characters. Keep long logs in a workspace file and link to it.`), expectedHash: hash.nullable() }), briefSaveResult],
   getTeam: [run, team.extend({ capabilities: z.strictObject({ schedules: z.boolean() }).optional(), formalSessionIds: z.array(id).optional() })],
   trainingReviewTeams: [z.strictObject({ sessionId: id }), z.array(z.strictObject({
     runId: id, title: z.string(), status: z.enum(['active', 'archived']), memberCount: z.int().nonnegative(),
