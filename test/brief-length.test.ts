@@ -21,6 +21,24 @@ it.each([
   expect(countBriefUnits(text)).toBe(expected)
 })
 
+it.each([
+  ['目标/规矩/决定', 6], ['桌面/手机交互', 6], ['read/write', 2], ['120/120', 2],
+  ['src/host/中文', 4], ['目标/next/步骤', 5], ['read/write.', 2],
+  ['/Users/zjx/Desktop/thunder-lake/哥飞节日站分析/work/a.json', 0],
+  ['/games/minellion', 0], ['./docs/guide.md', 0], ['../目录/清单', 0], ['~/清单', 0],
+  [String.raw`C:\目录\文件`, 0], [String.raw`docs\清单.md`, 0],
+  ['docs/qa-gate.md', 0], ['src/host/briefs.ts', 0], ['work/清单.json', 0],
+  ['research/wave9-adversarial-trial/', 0], ['src/host/team-runtime', 0],
+] as const)('distinguishes paths from prose with or without quotes: %s', (text, expected) => {
+  for (const quote of ['', '"', "'", '`']) {
+    expect(countBriefUnits(quote + text + quote)).toBe(expected)
+  }
+})
+
+it('separates adjacent CJK units from words in other scripts', () => {
+  expect(countBriefUnits('проверка完成δοκιμή カナΕλλάδα 테스트')).toBe(10)
+})
+
 it('accepts a 1500-word brief at the raw RPC limit and rejects one more raw character', () => {
   const text = 'testing '.repeat(1500)
   expect(countBriefUnits(text)).toBe(BRIEF_UNIT_LIMIT)
