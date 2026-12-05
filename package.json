@@ -1,6 +1,6 @@
 {
   "name": "dsh-role-team",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "description": "Plain-text role and memory library for DeepSeek Harness teams",
   "type": "module",
   "engines": {
