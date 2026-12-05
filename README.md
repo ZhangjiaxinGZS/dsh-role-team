@@ -87,12 +87,14 @@ That is why `dsh-role-team` takes a deliberate middle path:
 
 ## Does It Actually Pay Off?
 
-- **Coached experience.** In 72 single-session AppWorld runs (v0.3.2), learned experience (M12) and length-matched generic guidance (G12) passed **9/9 and 0/9** normal tasks, and **5/9 and 0/9** challenge tasks. Each test split covered three scenarios.
-- **Large rule libraries.** With 400 cards (311k tokens), the v0.5.0 scoped team cost **83% less** than an all-inline solo agent on Astra/high at discounted cache rates (both passed 4/4). On Terra/medium it cost **79.7% less** (team 3/4, solo 4/4). A solo agent with on-demand lookup was fastest and cheapest on both configurations.
-- **Reusing a temporary role.** Two routine tasks triggered zero additions. On three new projects, a blank seat passed **0/3** and the promoted role passed **3/3**, reading its card each time. The comparison covers the whole snapshot, including the role instructions and experience card.
-- **Parallel Vue 3 development.** Across two runs of the same three issues (v0.4.4 candidate and v0.5.0), solo passed **5/6** issue attempts and teams **4/6**. Total solo/team wall time was **1.07×**. The first v0.5.0 team run hit a transport error. Its replacement and the original solo run both passed 2/3.
+- **Human review.** When automatic capture dropped an old workaround’s project scope, the agent passed **0/6** cases. With the workaround filtered out in review, it passed **6/6**. When the scope stayed explicit, both passed 4/4.
+- **AppWorld.** Across 72 single-session runs (v0.3.2), learned experience (M12) and length-matched generic guidance (G12) passed **9/9 vs 0/9** normal tasks and **5/9 vs 0/9** challenge tasks (three scenarios per test split).
+- **400 rule cards (311k tokens).** At discounted cache rates, the v0.5.0 team cost **83% less** than an all-inline solo agent on Astra/high (both 4/4) and **79.7% less** on Terra/medium (team 3/4, solo 4/4). Solo on-demand lookup was fastest and cheapest on both.
+- **Reusing a temporary role.** Two routine tasks triggered zero additions. Across three new projects, a blank seat passed **0/3** and a promoted role passed **3/3**, reading its card each time. The snapshot included both role instructions and the card.
+- **Mid-task changes.** Interrupting one seat saved **36.7%** in elapsed time and **48.6%** in cache-discounted cost over restarting the team. Two scenarios with eight brief revisions each recorded **93.3%–94.1%** cache hits. Eight team runs recorded zero join warmups and zero empty task-board polls.
+- **Vue 3 sprint.** Across two runs of the same three issues (v0.4.4 candidate and v0.5.0), solo passed **5/6** and teams **4/6**. Total solo/team elapsed time was **1.07×**. The first v0.5.0 team run hit a transport error. Its replacement and the original solo run both passed 2/3.
 
-Start with one trained role for a well-defined task or static lookup. Use a team when the work calls for distinct specialties, parallel execution or peer review, and compare what actually passes. [Full results, cost assumptions and failures](docs/BENCHMARKS.md)
+Start with one trained role for a bounded task or static lookup. Use a team for parallel work across specialties or peer review, and judge it by what passes. [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
 
 ---
 
