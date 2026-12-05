@@ -51,6 +51,7 @@ Create the roles you need (Architect, Backend Engineer, Code Reviewer) and talk 
 - **Match models to roles**: pair strategists and reviewers with strong reasoning models, and implementers with fast coding models.
 - **Steer one without stopping all**: `@mention` any member directly, or **interrupt a single seat** that drifted off track while everyone else keeps moving.
 - **Change scope in one place**: update the **Shared Team Brief** on the right once, and every active teammate picks it up cleanly.
+- **Add temporary seats on demand, promote only what earns a spot**: ask the Lead mid-project to pull in an existing library specialist or add a blank team-only **Temp** seat (inherits the Lead's model and never clutters your role library). Rename it anytime, or click **Save as a library role** to promote it in place with a pre-filled `@Team` debrief draft ready for you to review and send.
 
 ### 3. Debrief once, benefit on every future project
 
@@ -135,15 +136,16 @@ dsh plugin --profile web add "$PWD/dsh-role-team-0.4.7.tgz"
 
 ---
 
-## 5 Habits to Train Great Roles
+## 6 Habits to Train Great Roles
 
-Once you're up and running, these five habits make a huge difference:
+Once you're up and running, these six habits make a huge difference:
 
 1. **State what the role does *not* own** — Skip 3,000-word prompts. Two sentences on ownership plus one boundary (*"Review specs only; don't edit code"*) stops teammates from stepping on each other.
 2. **Teach from real mistakes, one at a time** — Whenever a role slips up, tell it directly: *"Remember: check Y before doing X."* It organizes the note itself; you just skim the diff.
 3. **Pair each role with the right model** — Bind strong reasoning models to planners/reviewers and fast coding models to implementers in Role Settings once, then reuse everywhere.
 4. **Add a dedicated skeptic** — Tell your reviewer/QA role: *"Reject anything missing first-hand evidence."* Healthy pushback prevents polite groupthink.
 5. **Retire old habits in one sentence** — When workflows change, say *"Drop the old rule on X; follow Y instead,"* or roll back any of the last 10 versions in one click.
+6. **Trial new roles as Temp seats first** — Not sure a role deserves a permanent slot? Ask the Lead to add a blank Temp seat (the Lead never adds or suggests roles unprompted). If it proves useful, click **Save as a library role** to promote it in place and run the pre-filled debrief to capture only what's worth reusing.
 
 ---
 
@@ -157,7 +159,7 @@ For developers curious about internals: `dsh-role-team` embeds natively inside D
 
 - **简体中文文档**: [README.zh-CN.md](README.zh-CN.md)
 - **Benchmarks & Reproduction**: [Full Benchmark Report](docs/BENCHMARKS.md) · [Evaluation Protocol](docs/EVALUATION.md) · [Reproduction Guide](benchmarks/README.md)
-- **Architecture & API**: [Design Notes](docs/DESIGN-v0.2.0.md) · [Host Runtime & RPC API](docs/HOST-API.md)
+- **Architecture & API**: [Design Notes](docs/DESIGN-v0.2.0.md) · [Temporary Seats Design](docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md) · [Host Runtime & RPC API](docs/HOST-API.md)
 
 ## License
 
