@@ -87,20 +87,12 @@ That is why `dsh-role-team` takes a deliberate middle path:
 
 ## Does It Actually Pay Off?
 
-All numbers come from real isolated-host benchmarks (`v0.4.3`–`v0.4.5`, `openai-codex:gpt-6.2-astra / high`, zero retries, zero cherry-picking). Full tables and reproduction scripts live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+- **Coached experience.** In 72 single-session AppWorld runs (v0.3.2), learned experience (M12) and length-matched generic guidance (G12) passed **9/9 and 0/9** normal tasks, and **5/9 and 0/9** challenge tasks. Each test split covered three scenarios.
+- **Large rule libraries.** With 400 cards (311k tokens), the v0.5.0 scoped team cost **83% less** than an all-inline solo agent on Astra/high at discounted cache rates (both passed 4/4). On Terra/medium it cost **79.7% less** (team 3/4, solo 4/4). A solo agent with on-demand lookup was fastest and cheapest on both configurations.
+- **Reusing a temporary role.** Two routine tasks triggered zero additions. On three new projects, a blank seat passed **0/3** and the promoted role passed **3/3**, reading its card each time. The comparison covers the whole snapshot, including the role instructions and experience card.
+- **Parallel Vue 3 development.** Across two runs of the same three issues (v0.4.4 candidate and v0.5.0), solo passed **5/6** issue attempts and teams **4/6**. Total solo/team wall time was **1.07×**. The first v0.5.0 team run hit a transport error. Its replacement and the original solo run both passed 2/3.
 
-- **`8 / 8` on cross-domain rules (`0 / 8` without lessons) & `79%` cheaper at 311k tokens**
-  Each specialist loaded only **`12.7%`** of domain cards on average with **0** mix-ups; at 400 cards (`311k` tokens), scoped teams cut discounted cost by **`79%`** (`4.71×` cheaper) vs cramming everything into one prompt.
-- **Human-gated memory vs un-scoped stale auto-memory: `6 / 6` vs `0 / 6`**
-  When an outdated workaround sneaks in without scope boundaries, even a top reasoning model fell for the stale rule `6/6` times despite the valid rule being present; human diff gating kept it **`6/6` clean**.
-- **Single-seat interrupt saves `36.7%` time & `48.6%` discounted cost**
-  Correcting 1 drifted specialist mid-flight left all innocent parallel teammates untouched (**`0` cancellations**) and cut total requests by **`38.8%`** vs restarting the team.
-- **`93.3%–94.1%` cache hit across 8 scope changes + `0` warmup/polling tax**
-  Incremental Shared Team Brief sync cut uncached input by **`40%–58.5%`** and cost by **`11%–35%`**, with **`0`** warmup turns and **`0`** empty task-board polls.
-- **`19%` faster fixing 3 independent Vue 3 bugs in parallel**
-  3 specialists finished in **`10.2 min`** vs **`12.2 min`** solo (`1.9×` effective concurrency). Honest caveat: the team missed 1 edge-case test (`2/3` vs solo `3/3`).
-
-**Honest rule of thumb**: Use one trained specialist for clear, single-domain tasks—it's faster and cheaper. Spin up a team for cross-disciplinary work, built-in review, evolving requirements, or parallel tracks.
+Start with one trained role for a well-defined task or static lookup. Use a team when the work calls for distinct specialties, parallel execution or peer review, and compare what actually passes. [Full results, cost assumptions and failures](docs/BENCHMARKS.md)
 
 ---
 
