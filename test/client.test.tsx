@@ -3985,13 +3985,16 @@ it.each(['en', 'zh'] as const)('prefills a localized team chip and a complete ro
   expect(nextReviewMention(draft.prefix + sentRef + draft.suffix, 0)).toMatchObject({ label: title, runId, start: span.start })
   const requirements = language === 'zh'
     ? ['成员分工', '队长及相关成员', '只沉淀本角色', '不得记到自己名下', '具体业务案例', '一次性项目名', '临时路径',
-      '同一次调用', '一句话', '判断标准与协作方式', '保存后简短说明']
+      '逐一评估', '已经够用的内容保留原样', '一句话', '判断标准与协作方式', '若 summary 或 body 需要调整',
+      '同一次 update_role 调用中填写这两项', '才调用 remember_experience', '没有这样的经验就跳过', '改了什么或为何无需更新']
     : ['division of work', 'leader’s or relevant teammates', 'only this role’s own', 'Never attribute another member',
-      'specific business cases', 'one-off project names', 'temporary paths', 'same call', 'one sentence', 'decision criteria',
-      'ways of collaborating', 'After saving, briefly report']
+      'specific business cases', 'one-off project names', 'temporary paths', 'Review each', 'Keep any content that already serves its purpose',
+      'one sentence', 'decision criteria', 'ways of collaborating', 'If either summary or body needs revision',
+      'both fields in the same update_role call', 'remember_experience only for a new lesson worth reusing across projects',
+      'If there is no such lesson, skip the entry', 'what changed or why no update was needed']
   for (const term of [seatId, 'inspect_team_overview', 'read_team_transcript', 'generation', 'update_role', 'summary',
     'body', 'remember_experience', 'title', 'when', 'load', 'on_demand', 'always', ...requirements]) expect(text).toContain(term)
-  expect(text).not.toMatch(/待我确认后再保存|wait for my confirmation/i)
+  expect(text).not.toMatch(/直接完成三项更新|complete all three updates|待我确认后再保存|wait for my confirmation/i)
 })
 
 it.each(['missing', 'rejected', 'throws', 'no codec'])('falls back to a sendable team mention when reference insertion is %s', why => {

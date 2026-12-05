@@ -42,12 +42,14 @@ export function buildPromoteDebriefPrompt(language: 'en' | 'zh', teamTitle: stri
 
 只沉淀本角色自己的职责和工作方法。其他成员的职责、判断和经验不得记到自己名下。不要写入具体业务案例、一次性项目名或临时路径。
 
-请在本次复盘中直接完成三项更新：
-1. 调用 update_role，在同一次调用里填写 summary 和 body。summary 用一句话概括本角色的定位和职责。
-2. body 写明本角色可复用的职责、判断标准与协作方式，保留仍然适用的原有设定。
-3. 调用 remember_experience，记录本角色可跨项目复用的长期经验。每条填写简短的 title、适用条件 when、加载方式 load 和具体方法。优先使用 on_demand，核心通用约束可以使用 always。
+请对照现有档案，逐一评估以下三项。只在本席位记录支持改进时更新，已经够用的内容保留原样。
+1. summary（职责简介）能否用一句话准确概括本角色的定位和职责？
+2. body（角色正文）是否写清职责、判断标准与协作方式？
+3. 长期经验：本角色是否实际用过某种可跨项目复用的方法，或发现了值得复用的避坑经验？
 
-保存后简短说明职责简介、角色正文和长期经验各改了什么，方便我在右侧档案区核对、微调或回滚。`,
+若 summary 或 body 需要调整，在同一次 update_role 调用中填写这两项，保留仍适用的原有设定。只有发现值得新增的跨项目经验时才调用 remember_experience，写明简短的 title、触发条件 when、加载方式 load 和具体方法。优先使用 on_demand，核心通用约束可用 always。没有这样的经验就跳过，不必硬凑。
+
+最后按职责简介、角色正文、长期经验三项分别简述改了什么或为何无需更新，方便我在右侧档案区核对、微调或回滚。`,
   }
   return {
     prefix: 'Review your work in ', mention,
@@ -55,12 +57,14 @@ export function buildPromoteDebriefPrompt(language: 'en' | 'zh', teamTitle: stri
 
 Keep only this role’s own responsibilities and working methods. Never attribute another member’s duties, judgments or experience to this role. Exclude specific business cases, one-off project names and temporary paths.
 
-Complete all three updates in this review:
-1. Call update_role with both summary and body in the same call. In summary, describe this role’s purpose and responsibilities in one sentence.
-2. In body, record reusable responsibilities, decision criteria and ways of collaborating. Preserve existing instructions that still apply.
-3. Call remember_experience to save this role’s transferable long-term experience. Give each lesson a short title, a when trigger, its load mode and the method itself. Prefer on_demand. Use always for core constraints that apply across projects.
+Review each of the following against the current profile. Make a change only when this seat’s records support an improvement. Keep any content that already serves its purpose.
+1. Does the summary capture this role’s purpose and responsibilities in one sentence?
+2. Does the body clearly describe the role’s responsibilities, decision criteria and ways of collaborating?
+3. For long-term experience, did this role use a method or identify a pitfall that would help on other projects?
 
-After saving, briefly report what changed in the summary, body and long-term experience so I can review, adjust or roll back each change in the profile panel on the right.`,
+If either summary or body needs revision, include both fields in the same update_role call and preserve existing instructions that still apply. Call remember_experience only for a new lesson worth reusing across projects. Give it a short title, a when trigger, its load mode and the method itself. Prefer on_demand. Use always for core constraints that apply across projects. If there is no such lesson, skip the entry.
+
+Finish with a brief note for each of the three items explaining what changed or why no update was needed, so I can review, adjust or roll back changes in the profile panel on the right.`,
   }
 }
 
