@@ -32,7 +32,7 @@ import { TYPERT_REMOTE } from '../shared/remote.js'
 import { createPluginUpdate } from './plugin-update.js'
 import { Client, unwrap, type Labels, type Ui } from './ui.js'
 import { observeCompletions } from './workbench/activity.js'
-import { registerReviewMentions } from './roles/ReviewMentions.js'
+import { prefillReviewDraft, registerReviewMentions } from './roles/ReviewMentions.js'
 import { registerTeamMentions } from './workbench/TeamMentions.js'
 import { registerTeamTrigger } from './workbench/TeamTrigger.js'
 import { registerTeamReportTail } from './workbench/TeamReportTail.js'
@@ -108,10 +108,7 @@ function mount(ctx: Context) {
         return unwrap(await remote.catalog())
       },
     },
-    prefillTrainingDraft(binding, prompt) {
-      const result = ctx.get('conversation')?.input.requestDraftInitialization(binding, { prompt, whenDraftExists: 'replace' })
-      if (result !== 'applied') throw new Error(t('draftUnavailable'))
-    },
+    prefillTrainingDraft: (binding, draft) => prefillReviewDraft(ctx, binding, draft, t),
     async sendTrainingMessage(sessionId, text, signal) {
       unwrap(await sessionRemote().prompt({
         sessionId: sessionId as SessionId,

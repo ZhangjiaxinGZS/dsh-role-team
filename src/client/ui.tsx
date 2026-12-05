@@ -19,6 +19,7 @@ import type { ISessions, SessionReference } from '@deepseek-ai/dsh-api-session-c
 import type { SessionProviderComponent } from '@deepseek-ai/dsh-client-ui-slots'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { RoleTeamRpc, IndexRecord } from '../shared/index.js'
+import type { PromoteDebriefDraft } from './coach-roundtrip.js'
 import type en from '../../locales/en-US.json'
 
 export type Labels = keyof typeof en.ui
@@ -43,7 +44,7 @@ export interface Ui {
     method: K,
     ...args: Parameters<RoleTeamRpc[K]>
   ): ReturnType<RoleTeamRpc[K]>
-  prefillTrainingDraft(binding: SessionReference['binding'], prompt: string): void
+  prefillTrainingDraft(binding: SessionReference['binding'], draft: PromoteDebriefDraft): void
   sendTrainingMessage(sessionId: string, text: string, signal?: AbortSignal): Promise<void>
   waitTrainingSession(sessionId: string, signal?: AbortSignal): Promise<'running' | 'idle' | 'input-required'>
   retain(target: SessionTarget): SessionReference

@@ -28,11 +28,40 @@ export interface CoachLaunch {
 
 export type TeamLaunch = CoachLaunch | (Omit<CoachLaunch, 'mode' | 'note' | 'includeContext' | 'freshChat'> & { mode: 'promotion' })
 
-export function buildPromoteDebriefPrompt(language: 'en' | 'zh', teamTitle: string, runId: string, seatId: string) {
-  const source = reviewMention(teamTitle, runId)
-  return language === 'zh'
-    ? `请复盘 ${source} 中 seatId 为 ${seatId} 的席位。用 read_team_transcript 仅读取此席位本人的记录，必要时按 generation 回读。禁止读取或混入其他成员的工作或经验。不要将具体业务案例、一次性项目名或临时路径写进档案。请先拟出可复用的角色职责（role.md）和跨项目通用方法（on_demand 按需经验卡及 when 触发条件），待我确认后再保存。`
-    : `Review only the records of seatId ${seatId} in ${source}. Use read_team_transcript for this seat alone, selecting earlier generations if needed. Never read or incorporate another member’s work or experience. Exclude specific business cases, one-off project names and temporary paths. Draft reusable responsibilities for role.md and cross-project methods as on_demand experience cards with explicit when triggers. Wait for my confirmation before saving.`
+export interface PromoteDebriefDraft {
+  prefix: string
+  mention: { title: string; ref: string }
+  suffix: string
+}
+
+export function buildPromoteDebriefPrompt(language: 'en' | 'zh', teamTitle: string, runId: string, seatId: string): PromoteDebriefDraft {
+  const mention = { title: teamTitle, ref: reviewMention(teamTitle, runId) }
+  if (language === 'zh') return {
+    prefix: '请复盘你在 ', mention,
+    suffix: ` 中的工作（seatId 为 ${seatId}）。先用 inspect_team_overview 了解团队简报、成员分工和任务背景，再用 read_team_transcript 阅读本席位记录，必要时按 generation 回读早期记录。为理解全貌，可以查阅队长及相关成员的上下文。
+
+只沉淀本角色自己的职责和工作方法。其他成员的职责、判断和经验不得记到自己名下。不要写入具体业务案例、一次性项目名或临时路径。
+
+请在本次复盘中直接完成三项更新：
+1. 调用 update_role，在同一次调用里填写 summary 和 body。summary 用一句话概括本角色的定位和职责。
+2. body 写明本角色可复用的职责、判断标准与协作方式，保留仍然适用的原有设定。
+3. 调用 remember_experience，记录本角色可跨项目复用的长期经验。每条填写简短的 title、适用条件 when、加载方式 load 和具体方法。优先使用 on_demand，核心通用约束可以使用 always。
+
+保存后简短说明职责简介、角色正文和长期经验各改了什么，方便我在右侧档案区核对、微调或回滚。`,
+  }
+  return {
+    prefix: 'Review your work in ', mention,
+    suffix: ` as seatId ${seatId}. Start with inspect_team_overview to understand the team brief, division of work and task background. Use read_team_transcript to read your seat’s records, including earlier generations by generation when needed. Consult the leader’s or relevant teammates’ transcripts when they clarify the project context.
+
+Keep only this role’s own responsibilities and working methods. Never attribute another member’s duties, judgments or experience to this role. Exclude specific business cases, one-off project names and temporary paths.
+
+Complete all three updates in this review:
+1. Call update_role with both summary and body in the same call. In summary, describe this role’s purpose and responsibilities in one sentence.
+2. In body, record reusable responsibilities, decision criteria and ways of collaborating. Preserve existing instructions that still apply.
+3. Call remember_experience to save this role’s transferable long-term experience. Give each lesson a short title, a when trigger, its load mode and the method itself. Prefer on_demand. Use always for core constraints that apply across projects.
+
+After saving, briefly report what changed in the summary, body and long-term experience so I can review, adjust or roll back each change in the profile panel on the right.`,
+  }
 }
 
 export interface TeamRestore {

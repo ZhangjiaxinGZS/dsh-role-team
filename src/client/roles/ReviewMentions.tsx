@@ -1,4 +1,6 @@
 import { IconUsersOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { PromoteDebriefDraft } from '../coach-roundtrip.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type { UserTextRule, UserTextNodeProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { InputTriggerSource } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
@@ -15,6 +17,31 @@ export const reviewRule: UserTextRule<typeof reviewSource> = {
     const m = nextReviewMention(text, from)
     if (m) return { id: reviewSource, start: m.start, end: m.end, data: { label: m.label } }
   },
+}
+
+function reviewReference(title: string, ref: string, t: Ui['t']) {
+  return { source: reviewSource, ref, label: t('reviewTeamPrefix') + ' · ' + title, clipboardText: ref }
+}
+
+export function prefillReviewDraft(ctx: Context, binding: SessionBinding, { prefix, mention, suffix }: PromoteDebriefDraft, t: Ui['t']) {
+  const input = ctx.get('conversation')?.input
+  function initialize(prompt: string) {
+    if (input?.requestDraftInitialization(binding, { prompt, whenDraftExists: 'replace' }) !== 'applied')
+      throw new Error(t('draftUnavailable'))
+  }
+  const reference = reviewReference(mention.title, mention.ref, t)
+  if (ctx.get('inputTriggers') && ctx.get('uiConversation')) {
+    initialize(prefix + suffix)
+    try {
+      const editor = input?.for?.(binding.ctx)
+      if (editor?.insertReference?.(reference, {
+        start: prefix.length, end: prefix.length, draftRev: editor.state.getSnapshot().draftRev,
+      })) return
+    } catch {
+      // An older composer may lack the session-scoped reference API.
+    }
+  }
+  initialize(prefix + reference.clipboardText + suffix)
 }
 
 export function reviewTeamSource(call: Ui['call'], t: Ui['t']): InputTriggerSource {
@@ -34,10 +61,9 @@ export function reviewTeamSource(call: Ui['call'], t: Ui['t']): InputTriggerSour
         }))
     },
     onPick({ session, candidate }) {
-      if (session.sessionId.startsWith('rt-training-') && candidate.value) return { insert: {
-        source: reviewSource, ref: candidate.value, label: t('reviewTeamPrefix') + ' · ' + candidate.name,
-        clipboardText: candidate.value,
-      } }
+      if (session.sessionId.startsWith('rt-training-') && candidate.value) return {
+        insert: reviewReference(candidate.name, candidate.value, t),
+      }
     },
     codec: { clipboardText: ref => ref, serialize: async ref => ref },
   }

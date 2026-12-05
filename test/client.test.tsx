@@ -27,6 +27,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createPluginUpdate } from '../src/client/plugin-update.js'
 import { UpdateNotice } from '../src/client/UpdateNotice.js'
 import { App, LibrarySettings, PreviewToggle } from '../src/client/App.js'
+import { prefillReviewDraft, reviewTeamSource } from '../src/client/roles/ReviewMentions.js'
+import { nextReviewMention, reviewMention } from '../src/shared/review-mention.js'
+import type { ReferenceInsert, TokenSpan } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { buildCoachPrompt, buildPromoteDebriefPrompt } from '../src/client/coach-roundtrip.js'
 import { rememberNavigation, rememberRoleView } from '../src/client/navigation.js'
 import { DocumentEditor, Documents, EditorBuffers } from '../src/client/roles/DocumentEditor.js'
@@ -3943,9 +3946,7 @@ it.each([
   expect(call).toHaveBeenCalledWith('createTraining', { roleId: 'saved', mode: 'debrief', sourceRunId: teamRun.runId })
   expect(h.ui.prefillTrainingDraft).toHaveBeenCalledOnce()
   const draft = vi.mocked(h.ui.prefillTrainingDraft).mock.calls[0][1]
-  const terms = draftAvailable ? ['seatId analyst', 'another member', 'one-off', 'temporary paths', 'confirmation']
-    : ['seatId 为 analyst', '仅读取此席位本人', '禁止读取或混入其他成员', '待我确认后再保存']
-  for (const term of ['@[Field](role-team-review:temp-team)', 'role.md', 'on_demand', 'when', ...terms]) expect(draft).toContain(term)
+  expect(draft).toEqual(buildPromoteDebriefPrompt(draftAvailable ? 'en' : 'zh', 'Field', teamRun.runId, temp.seatId))
   if (draftAvailable) expect(screen.queryByText(en.ui.draftUnavailable)).toBeNull()
   else expect(screen.getByText(en.ui.draftUnavailable).getAttribute('role')).toBe('status')
   await screen.findByText('stream:new-debrief')
@@ -3956,8 +3957,57 @@ it.each([
   expect(screen.queryByText(en.ui.draftUnavailable)).toBeNull()
 })
 
-it('prepares the Chinese promotion draft with the same seat and publication boundaries', () => {
-  const draft = buildPromoteDebriefPrompt('zh', '小组', 'team-001', 'seat-001')
-  for (const term of ['@[小组](role-team-review:team-001)', 'seat-001', '仅读取此席位本人', '禁止读取或混入其他成员',
-    '具体业务案例', '一次性项目名', '临时路径', 'role.md', 'on_demand', 'when', '待我确认后再保存']) expect(draft).toContain(term)
+it.each(['en', 'zh'] as const)('prefills a localized team chip and a complete role debrief in %s', async language => {
+  const title = 'Ops [QA] 🧭', runId = 'team-001', seatId = 'seat-001'
+  const draft = buildPromoteDebriefPrompt(language, title, runId, seatId)
+  const t: Ui['t'] = key => (language === 'zh' ? zh : en).ui[key]
+  const { ui } = harness(vi.fn())
+  const binding = ui.retain(sessionTarget('rt-training-review')).binding
+  const text = draft.prefix + draft.suffix
+  const requestDraftInitialization = vi.fn(() => 'applied')
+  const insertReference = vi.fn((_ref: ReferenceInsert, _span: TokenSpan) => true)
+  const editor = { state: { getSnapshot: () => ({ draftRev: requestDraftInitialization.mock.calls.length }) }, insertReference }
+  const input = { requestDraftInitialization, for: vi.fn(() => editor) }
+  const ctx = { get: (name: string) => name === 'conversation' ? { input } : {} } as unknown as Context
+
+  prefillReviewDraft(ctx, binding, draft, t)
+  expect(requestDraftInitialization.mock.calls).toEqual([[binding, { prompt: text, whenDraftExists: 'replace' }]])
+  expect(text).not.toContain('role-team-review:')
+  expect(input.for).toHaveBeenCalledWith(binding.ctx)
+  const ref = reviewMention(title, runId)
+  const label = (language === 'zh' ? '团队' : 'Team') + ' · ' + title
+  const span = { start: draft.prefix.length, end: draft.prefix.length, draftRev: 1 }
+  expect(insertReference.mock.calls).toEqual([[{ source: 'role-team-review', label, ref, clipboardText: ref }, span]])
+  // The native editor keeps one existing trailing space when placing a chip.
+  expect(draft.suffix).toMatch(/^ [^ ]/)
+  const codec = reviewTeamSource(ui.call, t).codec!
+  const sentRef = await codec.serialize(insertReference.mock.calls[0][0].ref, new AbortController().signal)
+  expect(nextReviewMention(draft.prefix + sentRef + draft.suffix, 0)).toMatchObject({ label: title, runId, start: span.start })
+  const requirements = language === 'zh'
+    ? ['成员分工', '队长及相关成员', '只沉淀本角色', '不得记到自己名下', '具体业务案例', '一次性项目名', '临时路径',
+      '同一次调用', '一句话', '判断标准与协作方式', '保存后简短说明']
+    : ['division of work', 'leader’s or relevant teammates', 'only this role’s own', 'Never attribute another member',
+      'specific business cases', 'one-off project names', 'temporary paths', 'same call', 'one sentence', 'decision criteria',
+      'ways of collaborating', 'After saving, briefly report']
+  for (const term of [seatId, 'inspect_team_overview', 'read_team_transcript', 'generation', 'update_role', 'summary',
+    'body', 'remember_experience', 'title', 'when', 'load', 'on_demand', 'always', ...requirements]) expect(text).toContain(term)
+  expect(text).not.toMatch(/待我确认后再保存|wait for my confirmation/i)
+})
+
+it.each(['missing', 'rejected', 'throws', 'no codec'])('falls back to a sendable team mention when reference insertion is %s', why => {
+  const draft = buildPromoteDebriefPrompt('zh', 'Ops [QA]', 'run-01', 'seat-02')
+  const { ui } = harness(vi.fn())
+  const binding = ui.retain(sessionTarget('rt-training-review')).binding
+  const insertReference = why === 'missing' ? undefined : vi.fn(() => {
+    if (why === 'throws') throw Error('composer unavailable')
+    return false
+  })
+  const input = { requestDraftInitialization: vi.fn(() => 'applied'),
+    for: () => ({ state: { getSnapshot: () => ({ draftRev: 1 }) }, insertReference }) }
+  const ctx = { get: (name: string) => name === 'conversation' ? { input } : why === 'no codec' ? undefined : {} } as unknown as Context
+  prefillReviewDraft(ctx, binding, draft, key => zh.ui[key])
+  const prompt = draft.prefix + reviewMention('Ops [QA]', 'run-01') + draft.suffix
+  expect(input.requestDraftInitialization).toHaveBeenLastCalledWith(binding, { prompt, whenDraftExists: 'replace' })
+  expect(nextReviewMention(prompt, 0)).toMatchObject({ label: 'Ops [QA]', runId: 'run-01' })
+  if (why === 'no codec') expect(insertReference).not.toHaveBeenCalled()
 })
