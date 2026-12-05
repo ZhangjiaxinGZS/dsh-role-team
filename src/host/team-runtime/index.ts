@@ -952,9 +952,11 @@ export class TeamRuntime {
         if (exec.agent !== agent || exec.name !== 'list_agents' || result.isError) return next()
         const decision = await next()
         if (decision.kind !== 'accept' || decision.content !== undefined) return decision
-        const entries = decision.value ?? result.value
+        const value = decision.value ?? result.value
+        const envelope = value && typeof value === 'object' && !Array.isArray(value) ? value : undefined
+        const entries = envelope ? envelope.agents : value
         if (!Array.isArray(entries)) return decision
-        const activeAddresses = new Set(this.mentionRoster(seat.runId, seat.seatId).members.map((m) => m.address))
+        const names = new Map(this.mentionRoster(seat.runId, seat.seatId).members.map(m => [m.address, m.name]))
         const seats = this.getTeam(seat.runId).seats
         const seatIds = new Set(seats.map((s) => s.seatId))
         const activeSessions = new Set(
@@ -970,8 +972,12 @@ export class TeamRuntime {
             continue
           }
           const name = item.name
-          if (name === 'lead' || activeAddresses.has(name)) {
-            kept.push(item)
+          const displayName = names.get(name)
+          if (displayName !== undefined) {
+            const updateLabel = Object.hasOwn(item, 'label') && item.label !== displayName
+            kept.push(item.description !== displayName || updateLabel
+              ? { ...item, description: displayName, ...(updateLabel ? { label: displayName } : {}) }
+              : item)
             continue
           }
           const resolved = await this.native.ctx.subagents
@@ -981,10 +987,10 @@ export class TeamRuntime {
           if (this.native.isArchived(id) || (knownSeatSessions.has(id) && !activeSessions.has(id))) continue
           kept.push(item)
         }
-        if (kept.length === entries.length) return decision
+        if (kept.length === entries.length && kept.every((item, i) => item === entries[i])) return decision
         return {
           kind: 'accept',
-          value: kept,
+          value: envelope ? { ...envelope, agents: kept } : kept,
           ...(decision.additionalContexts ? { additionalContexts: decision.additionalContexts } : {}),
         }
       })

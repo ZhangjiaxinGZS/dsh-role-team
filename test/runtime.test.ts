@@ -1449,6 +1449,64 @@ it('numbers renamed seats per team and preserves native addresses and numbered r
   expect(runtimeMethods.teamMessageSender[1].parse(sender)?.name).toBe(longName + ' 2')
 })
 
+it('refreshes list_agents descriptions and rendered text in the DSH envelope after publication, rename, promotion and removal', async () => {
+  const { run } = await newTeam('Discover current seat names')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  const runId = run.runId
+  const member = await service.addMember({ runId, roleId })
+  const added = await addSeatTool(root.id, { source: 'temporary', name: 'Scout' })
+  const { seatId, address } = added.value as { seatId: string; address: string }
+
+  // rc.5 supplies the array schema and renderer. Exercise the envelope through the
+  // same DSH pipeline, including a stale discovery row after a seat is removed.
+  const native = ctx.tools.get('list_agents', root)!
+  const entries = [
+    { name: 'lead', status: 'running', description: 'root agent' },
+    { name: member.nativeAgentName, status: 'inactive', description: 'Reviewer' },
+    { name: address, status: 'inactive', description: 'Scout' },
+    { name: 'external', status: 'unavailable' },
+  ]
+  const wrapped: typeof native = {
+    ...native,
+    execute: async () => ({ running: 1, limit: 8, agents: entries }),
+    output: {
+      schema: { type: 'object', additionalProperties: false, required: ['running', 'limit', 'agents'],
+        properties: { running: { type: 'integer' }, limit: { type: 'integer' }, agents: native.output.schema } },
+      render: (args, value) => native.output.render(args,
+        value && typeof value === 'object' && !Array.isArray(value) ? value.agents : []),
+    },
+  }
+  const toolSet = { view: () => new Map([[wrapped.name, wrapped]]), dispose() {} }
+  async function check(temporaryName?: string) {
+    const result = await tool(root.id, 'list_agents', {}, toolSet)
+    const agents = [
+      { ...entries[0], description: 'Quality reviewer' },
+      { ...entries[1], description: 'Quality reviewer 2' },
+      ...(temporaryName ? [{ ...entries[2], description: temporaryName }] : []),
+      entries[3],
+    ]
+    expect(result.isError, JSON.stringify(result.content)).toBe(false)
+    expect(result.value).toEqual({ running: 1, limit: 8, agents })
+    expect(result.content).toEqual([{ type: 'text', text: [
+      'lead [running] — Quality reviewer',
+      member.nativeAgentName + ' [inactive] — Quality reviewer 2',
+      ...(temporaryName ? [address + ' [inactive] — ' + temporaryName] : []),
+      'external [unavailable]',
+    ].join('\n') }])
+  }
+
+  const doc = (await service.readDocument({ roleId }))!
+  expect(await service.saveDocument({ roleId, expectedHash: doc.hash,
+    text: serializeMarkdown({ id: roleId, name: 'Quality reviewer' }, 'Review') })).toMatchObject({ ok: true })
+  await check('Scout')
+  await service.renameSeat({ runId, seatId, displayName: 'Field analyst' })
+  await check('Field analyst')
+  await service.promoteSeat({ runId, seatId, name: 'Research analyst' })
+  await check('Research analyst')
+  await service.removeMember({ runId, seatId, generation: 1 })
+  await check()
+})
+
 it('resolves team message senders across seat generations and scopes aliases to the receiving team', async () => {
   const { run } = await newTeam('message roster')
   const programmer = 'fixture-programmer'
