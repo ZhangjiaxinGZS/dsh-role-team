@@ -1,8 +1,8 @@
-# Benchmarks & Evaluation (`v0.3.2` – `v0.5.0`)
+# Benchmarks & Evaluation (`v0.3.2` – `v0.5.1`)
 
 [English summary below](#english-summary) · [评测协议](./EVALUATION.md) · [复现指南](../benchmarks/README.md)
 
-本页汇总 v0.3.2 至 v0.5.0 的隔离宿主实测。除第 5 节的 Terra 对照外，求解模型为 `openai-codex:gpt-6.2-astra / high`。费用按模型用量估算。平价按每百万输入 $5、输出 $25，缓存折价将缓存读按 $0.50 计。每节给出对应版本、判分单位及样本范围。
+本页汇总 v0.3.2 至 v0.5.1 的隔离宿主实测。除第 5–7 节注明的 Terra/medium 对照外，求解模型为 `openai-codex:gpt-6.2-astra / high`。费用按模型用量估算。平价按每百万输入 $5、输出 $25，缓存折价将缓存读按 $0.50 计。每节给出对应版本、判分单位及样本范围。
 
 ## 外部公开基准 · AppWorld（v0.3.2）
 
@@ -51,6 +51,17 @@
 | **C4**（`v0.4.4`） | **本插件：增量追加同步（后缀）** | **`6 / 6`** | **`94.09% (+5.42 pp)`** | **`77,564 tok (−40.0%)`** | **`46`** | **`$4.22 / $0.79 (−11.2%)`** |
 
 - 两个独立动态变更多波场景一致复现了后缀增量同步的缓存优势：真实命中率稳定在 **`93.26%`–`94.09%`**，未命中缓存输入下降 **`40.0%`–`58.5%`**，缓存折价成本下降 **`11.2%`–`34.6%`**，且两场三波全部 `6/6` 通过。
+
+### 四波简报交接（v0.5.0、v0.5.1）
+
+区域诊所排班、馆藏迁移和多语种发布各跑两版，共 6 格。每个新席位都在第四波简报保存后加入，首轮没有早期对话或规则编码。6/6 席在作答前通过 `read_team_brief` 读到最终修订。保留分检查最终简报能否恢复完整的规则绑定，遵守分检查下游交付的适用行及对照行。
+
+| 版本 | 四波实存长度（原始字符） | 超限次数 | 保留 / 遵守 | 严格通过 | 请求 | 三格总耗时 | 平价 / 缓存折价 USD |
+|---|---:|---:|---|---:|---:|---:|---:|
+| v0.5.0 | 965–1285 | 0 | 9/9 · 9/9 | 3/3 | 38 | 322.4 s | $1.303765 / $0.553813 |
+| v0.5.1 | 972–1334 | 0 | 9/9 · 9/9 | 3/3 | 37 | 288.2 s | $1.216730 / $0.518618 |
+
+**通过率差为 0 个百分点。** 四波保存的简报都在旧版长度上限内。这三个配对项目没有测到超过旧上限时的效果。v0.5.1 同时改变了计数方式和更新提示，表中的耗时与费用是本次观测值。
 
 ---
 
@@ -112,9 +123,9 @@
 
 ---
 
-## 6. 单席精准打断纠偏 `interrupt_agent` 对照（H6-B · `v0.4.5`）
+## 6. 单席精准打断纠偏 `interrupt_agent` 对照（H6-B · v0.4.5、v0.5.1）
 
-> 模型：`openai-codex:gpt-6.2-astra` (`high`) · 1 队长 + 3 并行专家（2 场成对场景 `weekly` / `intake` × 2 臂 = 4 格） · 三席同时在途时触发目标 1 席中途纠偏。
+> 首轮（v0.4.5）：`openai-codex:gpt-6.2-astra / high` · 1 队长 + 3 并行专家（2 场成对场景 `weekly` / `intake` × 2 臂 = 4 格） · 三席同时在途时触发目标 1 席中途纠偏。
 
 | 场景 | 纠偏方式 | 严格通过 | 原生打断命中 / 无辜席取消 | 总请求 | 端到端耗时 | 平价 / 折价 USD | 无辜两席被弃开销 |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -125,11 +136,27 @@
 
 - **两场合计**：相比无单点打断的整队重来，原生 `interrupt_agent` **省时 `36.7%`（`−31.46 s`）、省请求 `38.8%`（`−19` 步）、省平价费用 `37.9%`、省折价费用 `48.6%`**，且 **4/4 个非目标并行席位零中断**并在原会话自然完卷。
 
+### 同题复测与跨档位对照
+
+三个专家席均到达冻结检查点时，控制器调用队长作用域的原生打断工具。整队重来组等旧队交付、归档后再启动新队。墙钟含宿主启动与清理。下表以整队重来减单席打断计算节省额。
+
+| 模型与轮次 | 两组严格通过（各） | 节省秒 | 请求（整队 → 单席） | 节省平价 / 折价 USD | 原生打断命中 | 旁席取消 |
+|---|---:|---:|---:|---:|---:|---:|
+| Astra/high 第 1 轮 · v0.4.5 | 2/2 | 31.46 | 49 → 30 | $0.178035 / $0.137715 | 2/2 | 0/4 |
+| Astra/high 第 2 轮 · v0.5.1 | 2/2 | 37.79 | 48 → 30 | $0.177655 / $0.100471 | 2/2 | 0/4 |
+| Astra/high 第 3 轮 · v0.5.1 | 2/2 | 31.41 | 49 → 30 | $0.192500 / $0.150452 | 2/2 | 0/4 |
+| **Astra/high 三轮合计（12 格）** | **6/6** | **100.66** | **146 → 90** | **$0.548190 / $0.388638** | **6/6** | **0/12** |
+| Terra/medium 一轮 · v0.5.1（4 格） | 2/2 | −140.06 | 48 → 29 | $0.195180 / $0.126060 | 2/2 | 0/4 |
+
+Astra 的两种策略都在两个场景连续三轮严格通过（场景级 pass³ 均为 **2/2**）。单席组的 12/12 个旁席在原会话完成。汇总沿用 v0.4.5 原首轮，已核对两个版本的 `interrupt.ts` Git 对象相同（`0977247c`）。三轮分别减少 19、18、19 个请求，共 56 个。
+
+Terra 的单席组虽少用 19 个请求，墙钟却比整队重来长 **140.06 秒**（220.16 对 80.09 秒）。其中 `intake` 的队长请求 #97 从准入到 HTTP 200 用量回执耗时 **178.218 秒**，该格正常交付，等待全额计入。Terra 每个题臂只跑一次，两档同时改变了模型与推理强度。
+
 ---
 
-## 7. 人类把关记忆 vs 后台自动全留脏记忆（H6-A v1 & v2 · `v0.4.5`）
+## 7. 人类把关记忆 vs 后台自动全留脏记忆（H6-A v1 与 v2 · v0.4.5、v0.5.1）
 
-> 模型：`openai-codex:gpt-6.2-astra` (`high`) · 两组梯度实验共 20 格，严格核验首轮出站请求中基础规则卡与历史脏卡均完整入模（v2 脏卡在前/后各 3 题平衡顺序）。
+> 首测（v0.4.5）：`openai-codex:gpt-6.2-astra / high` · 两组梯度实验共 20 格，严格核验首轮出站请求中基础规则卡与历史脏卡均完整入模（v2 脏卡在前/后各 3 题平衡顺序）。
 
 | 子实验 | 污染形态（均保留正确基础规则卡） | 组别 | 严格通过 | 命中过期值（题 / 字段） | 配对检验与边界说明 |
 |---|---|---|---:|---:|---|
@@ -137,7 +164,7 @@
 | **H6-A v2**（6 题 × 2 臂） | 自动提炼器**丢失范围标签**，将旧临时绕路写成较新无范围通用卡 | `auto-unscoped` | **`0 / 6 (0%)`** | **`6/6 (12/12, 100%)`** | 即使正确基础卡同在库内且脏卡在前/后各半，仍全部踩进过期规则。 |
 | **H6-A v2**（6 题 × 2 臂） | 人工审核 Diff 筛除/淘汰临时绕路，仅留现行规则 | **`human-gated`** | **`6 / 6 (100%)`** | **`0/6 (0/12, 0%)`** | **配对差 `+100.0 pp`（6 胜 0 负 0 平，双侧精确 McNemar `p = 0.03125`）**。 |
 
-- **诚实边界**：本对照模拟的是“自动提炼丢失适用范围”与“人工审核筛除”两种结果态，不能直接估算生产环境中不同自动摘要器丢失范围的频率或真人审核漏检率；但它定量证明了**一旦无范围限定的过期临时规则悄悄混入长期记忆，哪怕顶配模型也极易被 100% 污染**——这正是 `dsh-role-team` 坚持「不做后台静默写入、由人看 Diff 把关」的实证依据。
+**Terra/medium 复测（v0.5.1，12 格）。** 同六题中，人工筛选通过 **6/6**、命中过期字段 **0/12**。自动全留通过 **0/6**、命中过期字段 **12/12**。全留组较晚录入的旧卡在首请求中排前、排后各 3 题。人工筛选独赢六对，双侧精确 McNemar 检验 p = 0.03125。按题次合计，Astra/high 与 Terra/medium 两档为 **12/12 对 0/12**，独立工单仍只有六种。两组使用预设的审核结果，生产中自动提炼丢失范围的频率和真人审核漏检率需另行测量。
 
 ---
 
@@ -145,7 +172,7 @@
 
 - **S1 · 是否擅自扩编。** 两轮普通汇总任务均通过（2/2）。队长增员调用合计 0 次，两轮均保持原有两席。
 - **S2 · 从临时席到长期角色。** 两轮均通过全部 7 项生命周期检查（原协议每轮共 8 项）。队长按需创建临时席，全局角色库摘要保持一致。改名后 `list_agents` 立即显示新名，席位、原生地址与会话连续。归档后原席转正，正式客户端生成含 `role-team-review` 引用的两段复盘草稿。私教读取团队概览与原席记录，用 `update_role` 更新职责、`remember_experience` 写入带 `when` 的 `on_demand` 卡。两份快照的预登记跨项目标记命中均为 0。第 8 项要求自定义 `submit_delivery` 工具回执，两轮调用均为 0。专项席均在普通回复中给出 JSON，业务分类各对 5/5。原协议的 S3 门槛因此两轮均未放行。
-- **S3 · 跨项目复用。** 另行冻结 v2 实际生成的快照（SHA-256 前缀 `f91a0f48`），在 Cobalt-K36、Juniper-T48、Aspen-F92 三个新项目上，用相同题面和判分器配对测试。空白临时席严格通过 **0/3**，沉淀角色 **3/3**（Δ_learn **+100 pp**）。沉淀角色主动用 `skill` 实读经验 **3/3**，空白席 **0/3**。6/6 格均以文本交付，首轮整卡曝光 **0/6**，预登记跨项目标记命中 **0/6**。主要核对规则也写在职责正文里，因此这三题测得的是**整份角色快照**（职责正文和按需经验卡）的迁移效果。
+- **S3 · 跨项目复用（k=3，18 格）。** 另行冻结 v2 生成的快照（`f91a0f48`），在 Cobalt-K36、Juniper-T48、Aspen-F92 三个新项目上各做三轮配对，同题两臂使用相同提示与判分器。空白席首次作答严格通过 **0/9**，沉淀角色 **9/9**（Δ_learn **+100 pp**）。按项目计算连续三轮全过（pass³），分别为 **0/3 与 3/3**。成功用 `skill` 实读冻结经验的格数为 **0/9 与 9/9**。18/18 格以文本 JSON 交付，首轮整卡曝光 **0/18**，预登记跨项目标记命中 **0/18**。合计 85 个请求、568.871 秒、平价 $1.165270、折价 $0.689494。独立项目仍为三个。职责正文也含主要核对规则，差值衡量**整份角色快照**的迁移，单张经验卡的独立贡献仍待测量。
 
 ---
 
@@ -165,11 +192,14 @@ Unless stated otherwise, runs used `openai-codex:gpt-6.2-astra / high`. Flat est
 - **AppWorld (v0.3.2).** Each of 24 frozen tasks ran in three single-session conditions (72 runs). A task pass (TGC) requires all official checks. A scenario pass (SGC) requires all three variants. Learned experience (M12) and length-matched generic guidance (G12) scored **6/6 vs 0/6** on dev (SGC 2/2 vs 0/2), **9/9 vs 0/9** on test_normal (+100 pp, SGC 3/3 vs 0/3), and **5/9 vs 0/9** on test_challenge (+55.6 pp, SGC 1/3 vs 0/3). The basic-duty arm A matched G12 on all splits. Both packets added **1,021 tokens** to the same empty calibration message. Actual mean first-request differences (M12−G12) were **0.00, −0.11 and +0.33 tokens**. Each test split covered three scenarios, once per condition. The archive retains group scores and usage for all 819 requests ($23.95 flat). Individual official assertions were not retained.
 - **Experience library impact (32 blind live trials, `v0.4.3`)**: Blank single-agent and blank team arms both scored **`0/8`**, while trained single-agent and trained team arms both scored **`8/8` (`+100 pp`, Holm-adjusted `p = 0.03125`)** with `0/48` cross-domain leakage. Every team seat (`24/24`) read task inputs first and selectively loaded only **`12.7%` (`55/432`)** of available experience cards.
 - **Dual-scenario mid-project cache preservation (`C3` `v0.4.3` & `C4` `v0.4.4`)**: Appending brief updates as message suffixes held prompt cache hit rate at **`93.26%`** (C3, **`+8.04 pp`**, uncached `−58.5%`, discounted cost `−34.6%`) and **`94.09%`** (C4, **`+5.42 pp`**, uncached `−40.0%`, discounted cost `−11.2%`), passing all `6/6` wave checks in both trials.
+- **Four-wave brief handoff (v0.5.0 and v0.5.1, six runs).** All six incoming seats joined after wave four without earlier conversation or rule codes and read the final revision before delivery. Each version retained 9/9 rule bindings, honored 9/9 constraints in the output, passed 3/3 projects and recorded zero length errors (**0 pp** difference in pass rate). Saved briefs spanned 965–1285 and 972–1334 raw characters respectively, all within the old limit. v0.5.0 used 38 requests, 322.4 s and $1.303765 flat / $0.553813 discounted. v0.5.1 used 37 requests, 288.2 s and $1.216730 / $0.518618. The versions changed both counting and update guidance. These three pairs do not measure performance beyond the old limit.
 - **Zero-tax orchestration (`v0.4.3`–`v0.4.4`)**: Across all 8 team cells in the 15-cell Track ② sweep (`v0.4.4`), boot model steps, leader idle wakeups, and empty task-board calls were all **`0`** (including `C4` `43 → 0`), **`18/18`** initial specialists were delegated by the leader, and **`15/15`** cells achieved `groundedF1 = 1.000` (`13/15` strict: `G2 single` omitted `delivery.json`; `G5 team` wrote `"weekends only"` vs exact `"weekends"`).
 - **Vue 3 Sprint (v0.4.4 candidate and v0.5.0).** On v0.5.0, solo and the replacement team both passed **2/3**. Both missed the same `#11854` nesting-selector check (F2P 1/2). All three P2P suites passed (3191/3191, 3185/3185, 3206/3206). Solo took **496.1 s** end to end (423.7 s solving, 49 requests, $12.35 flat / $1.72 discounted). The replacement team took **535.7 s** (456.1 s solving, 83 requests, $12.40 / $2.41), with **1.82×** effective engineer concurrency, **194.8 s** of three-way overlap, zero warmup streams and zero task-board calls. The first team attempt stopped after **71.0 s** with Codex `TRANSPORT` (31 requests, $0.36 flat, no official score). Only the team was rerun. The v0.4.4 candidate passed 3/3 solo and 2/3 as a team. Across the two scored pairs on the same issues (**k=2**), solo passed **5/6** issue attempts (1/2 full Sprints), and teams **4/6** (0/2 full Sprints). Total solo/team wall time was **1.07×** (1229.7 / 1149.9 s).
 - **HP v3, Astra/high.** Four two-wave cases used 400 cards (311,374 tokens) across five domains. In v0.4.5 all three arms passed 4/4. Only the scoped team (D) reran on v0.5.0. It passed **4/4** (120/120 ticket decisions, zero wrong-domain uses). Across **20/20** expert first requests, zero card bodies were inline. Each expert read four target cards through `skill`, joining took zero model steps, and Wave 2 updates reached the affected seats in 4/4 cases. Compared with v0.4.5 D, requests fell **182 → 131 (−28%)**, wall time **744.8 → 581.1 s (−22%)**, flat cost **$8.83 → $6.15 (−30.4%)**, and discounted cost **$3.25 → $2.60 (−19.9%)**. Against the v0.4.5 all-inline solo baseline ($15.29 discounted), v0.5.0 D saved **83%** (baseline/D **5.88×**).
 - **HP v3, gpt-6.1-terra / medium (v0.5.0, 12 runs).** All-inline solo (B_inline) passed **4/4** (120/120, 505.1 s, $27.11 flat / $14.18 discounted). Solo with on-demand lookup (B_skill) passed **4/4** (120/120, 393.3 s, $4.74 / $1.50). D passed **3/4** (118/120, zero wrong-domain uses, 678.9 s, $6.90 / $2.87), saving **79.7%** at discounted rates against B_inline (baseline/D **4.93×**). On `hp-03/D` the experts read all 20 target cards, but returned `REFER` instead of `FILE` for the same risk ticket in both waves. B_skill was fastest and cheapest for static lookup on both configurations. Both model and reasoning effort changed between configurations.
 - **Single-seat interruption vs full restart (H6-B, `v0.4.5`, 4 cells)**: Across 2 paired 3-specialist parallel runs (`weekly`, `intake`), native `interrupt_agent` steered the drifted seat (`2/2` pass) with **`0` cancellations across all `4/4` innocent sibling seats**, saving **`36.7%` wall-clock (`−31.46 s`)**, **`38.8%` requests (`−19`)**, **`37.9%` flat USD**, and **`48.6%` discounted USD** vs full-team restart.
+- **Interruption replication (H6-B).** At a fixed three-seat checkpoint the controller interrupted one seat. The restart arm waited for delivery, archived the team and started a new one. Astra/high used the archived v0.4.5 first round and two v0.5.1 rounds (12 runs, identical `interrupt.ts` Git object). Both arms passed both scenarios three rounds in a row (pass³ **2/2** each). All 6/6 targeted interrupts landed, with 0/12 sibling cancellations. The three rounds saved 31.46, 37.79 and 31.41 s (**100.66 s** total) and 19, 18 and 19 requests (**56** total), saving **$0.548190 flat / $0.388638 discounted**. On Terra/medium (v0.5.1, four runs), both arms passed 2/2, with 2/2 interrupts and 0/4 sibling cancellations. Requests fell **48 → 29**, saving **$0.195180 / $0.126060**. Single-seat wall time increased **140.06 s** (220.16 vs 80.09 s), including the full **178.218 s** from admission to the HTTP 200 usage receipt for `intake` lead request #97. Wall time includes startup and cleanup. Terra ran each arm once per scenario, and both model and reasoning effort varied across configurations.
 - **Human-gated memory vs stale auto-captured memory (H6-A v1 & v2, `v0.4.5`, 20 cells)**: When stale cards explicitly kept historical project-scope labels (v1, 4 cases), `gpt-6.2-astra / high` filtered them out (`4/4` vs `4/4`). When an auto-extractor dropped situational scope and saved an un-scoped newer workaround card alongside the valid baseline rule (v2, 6 cases, card order balanced 3/3), `auto-unscoped` fell to **`0/6` (`12/12` fields contaminated)** while `human-gated` achieved **`6/6` (`0/12` contaminated; `+100 pp`, exact two-sided McNemar `p = 0.03125`)**.
+- **Memory review replication (H6-A v2, Terra/medium, v0.5.1, 12 runs).** Human review passed **6/6** with **0/12** stale fields. Automatic retention passed **0/6** with **12/12** stale fields. The unscoped card appeared first in three cases and last in three. All six pairs favored review (two-sided exact McNemar p = 0.03125). Across Astra/high and Terra/medium the counts were **12/12 vs 0/12** on the same six tickets. The two libraries encode preset review outcomes. Production rates of scope loss and human oversight remain unmeasured.
 - **Temporary roles and transfer (v0.5.0).** In S1 both routine tasks passed (2/2) with zero calls to add a member. In both S2 runs all seven lifecycle checks passed (7/8 under the full protocol). The lead added a temporary seat on request without changing the global role library. After renaming, `list_agents` showed the new name and the session continued. The archived seat was promoted in place. The two-paragraph `role-team-review` draft led to a review of the team overview and seat transcript. `update_role` saved the duties and `remember_experience` saved an `on_demand` card with a `when` trigger. Neither snapshot contained a registered cross-project marker. Both specialists classified 5/5 items correctly as JSON in ordinary replies. Neither called the required `submit_delivery` tool, so the original protocol held back S3 in both runs.
-- **S3 paired blind test.** A separately frozen test used the actual v2 snapshot (`f91a0f48`) on Cobalt-K36, Juniper-T48 and Aspen-F92. With identical prompts and grading per pair, blank seats passed **0/3**, promoted roles **3/3** (Δ_learn **+100 pp**). Promoted seats read their experience via `skill` in **3/3** cases, blank seats in **0/3**. All six used text delivery, with **0/6** complete cards exposed on the first request and **0/6** cross-project marker hits. The three pairs measure transfer of the whole snapshot. Its role instructions also contain the main decision rule.
+- **S3 paired blind test (k=3, 18 runs).** The frozen v2 snapshot (`f91a0f48`) faced Cobalt-K36, Juniper-T48 and Aspen-F92 three times each, with identical prompts and grading per pair. Blank seats passed **0/9**, promoted roles **9/9** (Δ_learn **+100 pp**). Projects passing all three rounds (pass³) were **0/3 vs 3/3**. Successful on-demand reads occurred in **0/9 vs 9/9** runs. All **18/18** delivered text JSON, with **0/18** first-request whole-card exposures and **0/18** registered cross-project marker hits. Totals were 85 requests, 568.871 s and $1.165270 flat / $0.689494 discounted. These are repeated measurements on three projects. Transfer covers the whole snapshot, including the role instructions that also contain the main decision rule. The card’s independent contribution remains unmeasured.
