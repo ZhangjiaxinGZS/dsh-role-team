@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="icon.svg" alt="dsh-role-team" width="48" height="48" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/icon.svg" alt="dsh-role-team" width="48" height="48" />
   <h1>dsh-role-team</h1>
   <p><strong>把 AI 当成真正的长期同事来带：平时聊天教规矩，项目里直接组队干活。</strong></p>
   <p>
@@ -9,7 +9,18 @@
     <a href="#和其他方案有什么区别">横向对比</a> ·
     <a href="#真有用还是烧钱玩具">实测数据</a> ·
     <a href="#1-分钟装上试试">立即安装</a> ·
-    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.0">v0.5.0</a>
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">社区讨论</a> ·
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.2">v0.5.2</a>
+  </p>
+  <p>
+    <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff&amp;label=npm" alt="npm 版本" /></a>
+    <img src="https://img.shields.io/badge/DSH-%3E%3D0.2.2--rc.5%20%3C0.3.0-4D6BFE?style=flat-square" alt="DeepSeek Harness 兼容版本" />
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub Stars" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square&amp;label=%E8%AE%B8%E5%8F%AF" alt="MIT 许可证" /></a>
+    <a href="https://dshfind.com/zh/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=zh" alt="dshfind 收录" /></a>
+    <!-- awesome-dsh-plugin PR 合并后取消注释：
+    <a href="https://awesome-dsh-plugin.com"><img src="https://awesome-dsh-plugin.com/badge.svg" alt="Awesome DSH Plugin" /></a>
+    -->
   </p>
 </div>
 
@@ -24,7 +35,7 @@
 **`dsh-role-team`** 是面向 **DeepSeek Harness** 的专家团队插件。它让你像带真人团队一样，平时 1 对 1 聊出各自靠谱的专家角色，做项目时直接拉进同一个多栏工作台分工协作——**不用手写配置文件，也不用折腾向量库，越用越懂你的工作方式。**
 
 <p align="center">
-  <img src="docs/assets/zh/workbench.png" alt="dsh-role-team 多栏团队工作台实拍：同屏查看队长与专家分工协作" width="100%" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/zh/workbench.png" alt="dsh-role-team 多栏团队工作台实拍：同屏查看队长与专家分工协作" width="100%" />
 </p>
 
 ---
@@ -42,7 +53,7 @@
 **怎么整理、归类、什么时候调用这些经验，全部由角色自己完成。** 每次更新都会弹出清晰的修改对比，你扫一眼点确认就行；改偏了随时一键退回最近 10 个版本。
 
 <p align="center">
-  <img src="docs/assets/zh/role-library.png" alt="dsh-role-team 角色库与 1 对 1 对话培养界面实拍" width="100%" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/zh/role-library.png" alt="dsh-role-team 角色库与 1 对 1 对话培养界面实拍" width="100%" />
 </p>
 
 ### 2. 做项目时，一键拉进工作台并行干活
@@ -102,11 +113,30 @@
 
 环境要求：**DeepSeek Harness `0.2.2-rc.5`（`0.2.x`）** + **Node.js `24.9+`**。
 
+### 宿主版本兼容矩阵
+
+| 状态 | DeepSeek Harness（`dsh`） | `dsh-role-team` | Node.js | 说明 |
+|---|---|---|---|---|
+| **推荐组合（已实测）** | **`0.2.2-rc.5`** | **`0.5.2`** | `>= 24.9.0` | 主力开发与评测基准版本 |
+| **声明兼容范围** | `>= 0.2.2-rc.5 < 0.3.0` | `0.5.2` | `>= 24.9.0` | 已写入 `engines.dsh` 与 `peerDependencies`，可通过 DSH 插件安装兼容性校验 |
+| **旧版宿主** | `< 0.2.2-rc.5` | — | — | 不支持，请先将 DSH 升级至 `0.2.2-rc.5` 及以上 |
+| **后续 `0.2.3-alpha.*` / `0.3.x`** | 持续跟进上游 | 待适配 | `>= 24.9.0` | 待上游接口稳定后统一发布兼容更新 |
+
 打开 DeepSeek Harness 的 **「插件」** 页面，输入 `dsh-role-team` 确认安装即可；或者用命令行：
 
 ```sh
+# Web 端
 dsh plugin --profile web add dsh-role-team
+# macOS Desktop 端
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add dsh-role-team
 ```
+
+> **桌面端与中国大陆镜像源提示：**
+> - **DSH Desktop（桌面端）**：侧栏打开 **插件 → 添加插件**，输入 `dsh-role-team` 并点击安装（**中国大陆用户可在安装源中选择「中国大陆镜像源」** `registry.npmmirror.com`，避免拉包超时）。桌面端与 Web 端各自使用独立的 profile。
+> - **命令行指定国内镜像源**（如果默认 npm 官方源较慢）：
+>   ```sh
+>   dsh plugin --profile web add dsh-role-team --registry=https://registry.npmmirror.com/
+>   ```
 
 <details>
 <summary>离线安装（GitHub Release 压缩包 + SHA-256 校验）</summary>
@@ -128,6 +158,8 @@ dsh plugin --profile web add "$PWD/dsh-role-team-0.5.2.tgz"
 2. 跟它们各聊两句交代底线，确认保存。
 3. 打开 **「团队工作台」**，选一个项目文件夹，把这两个角色拉进团队，发一个真实任务试试看。
 
+> 想直接抄作业上手？查看我们整理的 [**10 分钟对话养成实战教程 & 5 人产品研发 Starter 角色参考包**](examples/starter-roles/README.md)（统筹队长 / 产品体验架构师 / MVP 工程师 / 红队评审官 / UI 设计工程顾问，零配置、直接对话按需改写）。
+
 ---
 
 ## 进阶：把角色养顺手的 6 句实战口诀
@@ -148,13 +180,26 @@ dsh plugin --profile web add "$PWD/dsh-role-team-0.5.2.tgz"
 想了解底层机制的开发者：`dsh-role-team` 直接原生嵌入 DeepSeek Harness，不另起平行运行时、不引入向量库；所有角色档案和长期经验以纯明文 Markdown 存放在 `~/.dsh-role-team/roles/`（可直接 Git 托管），支持插件热升级自动重绑在活会话。
 
 <p align="center">
-  <img src="docs/assets/zh/architecture.png" alt="dsh-role-team 原生嵌入 DeepSeek Harness 系统架构图" width="100%" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/zh/architecture.png" alt="dsh-role-team 原生嵌入 DeepSeek Harness 系统架构图" width="100%" />
 </p>
 
 - **English Documentation**: [README.md](README.md)
+- **新手教程与角色范例**: [10 分钟对话养成教程 & 5 人研发 Starter 角色包](examples/starter-roles/README.md)
 - **完整实测数据与复现**: [实测报告与原始账本](docs/BENCHMARKS.md) · [评测协议](docs/EVALUATION.md) · [复现指南](benchmarks/README.md)
-- **设计与接口参考**: [设计说明](docs/DESIGN-v0.2.0.md) · [临时角色设计](docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md) · [Host 运行时与 RPC 接口](docs/HOST-API.md)
+- **设计与接口参考**: [临时角色设计](docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md) · [Host 运行时与 RPC 接口](docs/HOST-API.md)
+
+---
+
+## 反馈与发版节奏
+
+使用交流、工作流讨论和角色卡模板分享欢迎前往 [GitHub Discussions](https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions)；可复现的 Bug 与明确的功能建议请提交 [GitHub Issues](https://github.com/ZhangjiaxinGZS/dsh-role-team/issues)。
+
+- **小修合并发版，避免频繁弹窗打扰**：不影响正常使用的小问题与体验打磨会先合入 `main`，累积到定期 Patch / Minor 版本统一发布，不再为单条小改动高频发版；仅当出现安装失败、崩溃或数据风险等 P0 问题时才会立即发 Hotfix。
+- **新功能请先讨论再提 PR**：欢迎随时提交 Bug 修复 PR；如果计划新增功能或调整结构，建议先开 Issue / Discussion 对齐场景与边界，避免方向偏差白费工夫。
+- **报 Bug 建议附带信息**：请尽量写明 `dsh-role-team` 版本、DeepSeek Harness 版本、操作系统、使用端（`web` / `desktop`）以及复现步骤（附截图或日志更佳）。
 
 ## 许可证
 
 [MIT](LICENSE) © 2026 ZhangjiaxinGZS
+
+*基于 DeepSeek Harness 构建并兼容其生态；独立社区开源插件，未经 DeepSeek 官方背书或授权。*

@@ -1,5 +1,7 @@
 name: Release
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
     tags: ['v*']
@@ -11,6 +13,7 @@ on:
         type: string
 permissions:
   contents: write
+  id-token: write
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -23,6 +26,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
           cache: npm
       - name: Check release version
         if: github.ref_type == 'tag' || inputs.tag
@@ -40,3 +44,13 @@ jobs:
           archive=$(npm pack --ignore-scripts --silent)
           sha256sum "$archive" > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" "$archive" SHA256SUMS.txt --verify-tag --generate-notes --title "$RELEASE_TAG"
+      - name: Publish to npm with provenance
+        if: github.ref_type == 'tag' || inputs.tag
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            npm publish --ignore-scripts --provenance --access public
+          else
+            echo "NPM_TOKEN secret is not configured; skipping npm publish."
+          fi

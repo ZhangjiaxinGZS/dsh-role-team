@@ -1,0 +1,50 @@
+name: Feature Request
+description: Suggest an improvement, new capability, or starter role template for dsh-role-team
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea to make `dsh-role-team` more useful? Tell us about the workflow problem you want to solve.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Role Library & 1-on-1 Coaching
+        - Scenario-Triggered Memory & Skills (`role-exp-*`)
+        - Temporary Seats & Promotion Debrief
+        - Team Workspace & Multi-Column UI
+        - Team Brief / Task Board / Schedules
+        - Isolation / Permissions / Hot-Reload
+        - Benchmarks & Evaluation
+        - Documentation / Starter Role Templates / Locales
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow friction or limitation are you running into today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, UI, or API you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (optional)
+      description: Any workarounds or alternative designs you have considered.
+    validations:
+      required: false

@@ -1,0 +1,98 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in dsh-role-team
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill in the environment details below so we can reproduce the issue quickly.
+        For security vulnerabilities, please **do not** open a public issue—see `SECURITY.md` instead.
+
+  - type: input
+    id: dsh-version
+    attributes:
+      label: DeepSeek Harness (DSH) Version
+      description: Exact DSH host version (e.g., 0.2.2-rc.5)
+      placeholder: "0.2.2-rc.5"
+    validations:
+      required: true
+
+  - type: input
+    id: plugin-version
+    attributes:
+      label: dsh-role-team Version
+      description: Installed plugin version (check DSH Plugins page or `package.json`)
+      placeholder: "0.5.2"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Client Surface & Install Method
+      options:
+        - "Web profile (npm registry)"
+        - "Web profile (offline .tgz / local build)"
+        - "Desktop app (npm registry)"
+        - "Desktop app (offline .tgz / local build)"
+        - "Both Web & Desktop"
+    validations:
+      required: true
+
+  - type: input
+    id: os-node
+    attributes:
+      label: Operating System & Node.js Version
+      description: OS version and `node -v` output
+      placeholder: "macOS 15.x / Node v24.9.0"
+    validations:
+      required: true
+
+  - type: input
+    id: model-preset
+    attributes:
+      label: Model / Provider & Agent Preset (optional)
+      description: Relevant if the bug involves LLM behavior, tool calling, or PTC
+      placeholder: "e.g., deepseek-chat, standard / ptc / minimal"
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Concise description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal step-by-step instructions to trigger the bug.
+      placeholder: |
+        1. Open Role teams -> ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Trajectory / Console Output
+      description: Paste sanitized host logs, browser DevTools console errors, or DSH Trajectory tool outputs. Remove any API keys or private data.
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I have removed API keys, tokens, and private credentials from all logs and screenshots.
+          required: true
+        - label: I checked existing open issues to avoid duplicates.
+          required: false

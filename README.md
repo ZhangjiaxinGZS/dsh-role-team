@@ -1,15 +1,26 @@
 <div align="center">
-  <img src="icon.svg" alt="dsh-role-team" width="48" height="48" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/icon.svg" alt="dsh-role-team" width="48" height="48" />
   <h1>dsh-role-team</h1>
   <p><strong>Train AI specialists like real teammates: coach them in chat, then run projects together in DeepSeek Harness.</strong></p>
   <p>
     <strong>English</strong> ·
-    <a href="README.zh-CN.md">简体中文</a> ·
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/blob/main/README.zh-CN.md">简体中文</a> ·
     <a href="#how-it-feels-to-use">How It Works</a> ·
     <a href="#how-it-compares">Comparison</a> ·
     <a href="#does-it-actually-pay-off">Benchmarks</a> ·
     <a href="#install-in-1-minute">Install</a> ·
-    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.0">v0.5.0</a>
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">Discussions</a> ·
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.2">v0.5.2</a>
+  </p>
+  <p>
+    <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff" alt="npm version" /></a>
+    <img src="https://img.shields.io/badge/DSH-%3E%3D0.2.2--rc.5%20%3C0.3.0-4D6BFE?style=flat-square" alt="DeepSeek Harness compatibility" />
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub stars" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="MIT License" /></a>
+    <a href="https://dshfind.com/en/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=en" alt="Listed on dshfind" /></a>
+    <!-- Uncomment after awesome-dsh-plugin PR is merged:
+    <a href="https://awesome-dsh-plugin.com"><img src="https://awesome-dsh-plugin.com/badge.svg" alt="Awesome DSH Plugin" /></a>
+    -->
   </p>
 </div>
 
@@ -24,7 +35,7 @@ If you use AI for real multi-step projects, these three frustrations probably so
 **`dsh-role-team`** is a native team plugin for **DeepSeek Harness**. You coach reusable specialist roles 1-on-1 through plain conversation, then bring them into a live multi-column workbench to divide and parallelize real work—**no hand-written config files, no vector databases, and a team that genuinely improves with every project.**
 
 <p align="center">
-  <img src="docs/assets/en/workbench.png" alt="dsh-role-team multi-column team workbench in DeepSeek Harness" width="100%" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/workbench.png" alt="dsh-role-team multi-column team workbench in DeepSeek Harness" width="100%" />
 </p>
 
 ---
@@ -42,7 +53,7 @@ Create the roles you need (Architect, Backend Engineer, Code Reviewer) and talk 
 **Each role decides how to organize and recall its own lessons.** Every update shows a clear line-by-line diff for you to approve, with 1-click rollback across the last 10 versions.
 
 <p align="center">
-  <img src="docs/assets/en/role-library.png" alt="dsh-role-team role library and 1-on-1 coaching view in DeepSeek Harness" width="100%" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/role-library.png" alt="dsh-role-team role library and 1-on-1 coaching view in DeepSeek Harness" width="100%" />
 </p>
 
 ### 2. Spin up a team and work side by side
@@ -102,11 +113,30 @@ Start with one trained role for a bounded task or static lookup. Use a team for 
 
 Requirements: **DeepSeek Harness `0.2.2-rc.5` (`0.2.x`)** and **Node.js `24.9+`**.
 
+### Host Compatibility Matrix
+
+| Status | DeepSeek Harness (`dsh`) | `dsh-role-team` | Node.js | Notes |
+|---|---|---|---|---|
+| **Recommended (Verified)** | **`0.2.2-rc.5`** | **`0.5.2`** | `>= 24.9.0` | Primary build & benchmark target |
+| **Declared Range** | `>= 0.2.2-rc.5 < 0.3.0` | `0.5.2` | `>= 24.9.0` | Declared in `engines.dsh` & `peerDependencies`; accepted by DSH compatibility check |
+| **Older Hosts** | `< 0.2.2-rc.5` | — | — | Not supported; upgrade DSH to `0.2.2-rc.5+` first |
+| **Upcoming `0.2.3-alpha.*` / `0.3.x`** | Tracking upstream | TBD | `>= 24.9.0` | Compatibility will be updated after upstream API stabilizes |
+
 Open **Plugins** in DeepSeek Harness, enter `dsh-role-team`, and confirm—or run:
 
 ```sh
+# Web profile
 dsh plugin --profile web add dsh-role-team
+# macOS Desktop profile
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add dsh-role-team
 ```
+
+> **Desktop & Mainland China mirror tip:**
+> - **DSH Desktop**: Open **Plugins → Add plugin**, enter `dsh-role-team`, and confirm (**users in Mainland China can switch the registry source to the Mainland China mirror** `registry.npmmirror.com` for faster installs). Desktop and Web maintain separate profiles.
+> - **CLI with npmmirror** (optional, if `registry.npmjs.org` is slow):
+>   ```sh
+>   dsh plugin --profile web add dsh-role-team --registry=https://registry.npmmirror.com/
+>   ```
 
 <details>
 <summary>Offline installation (GitHub Release tarball + SHA-256 verification)</summary>
@@ -128,6 +158,8 @@ dsh plugin --profile web add "$PWD/dsh-role-team-0.5.2.tgz"
 2. Spend 30 seconds telling each one its boundaries and ground rules, then approve the saved profile.
 3. Open **Team workspace**, pick a project folder, add both roles, and send a real task.
 
+> Want a ready-to-adapt blueprint? Browse our [**5-Role Product R&D Starter Pack & 10-Minute Coaching Guide**](https://github.com/ZhangjiaxinGZS/dsh-role-team/tree/main/examples/starter-roles) (Team Lead, PM/UX Architect, MVP Engineer, Red-Team Reviewer, UI Design Engineer; Chinese walkthrough + Markdown templates).
+
 ---
 
 ## 6 Habits to Train Great Roles
@@ -148,13 +180,26 @@ Once you're up and running, these six habits make a huge difference:
 For developers curious about internals: `dsh-role-team` embeds natively inside DeepSeek Harness with no parallel runtime and no vector database. All roles and lessons live as Git-friendly Markdown in `~/.dsh-role-team/roles/`, and hot plugin upgrades reattach live sessions automatically.
 
 <p align="center">
-  <img src="docs/assets/en/architecture.png" alt="dsh-role-team native DeepSeek Harness architecture diagram" width="100%" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/architecture.png" alt="dsh-role-team native DeepSeek Harness architecture diagram" width="100%" />
 </p>
 
-- **简体中文文档**: [README.zh-CN.md](README.zh-CN.md)
+- **简体中文文档**: [README.zh-CN.md](https://github.com/ZhangjiaxinGZS/dsh-role-team/blob/main/README.zh-CN.md)
+- **Starter Role Pack & Tutorial**: [5-Role Product R&D Templates & 10-Minute Coaching Guide](https://github.com/ZhangjiaxinGZS/dsh-role-team/tree/main/examples/starter-roles)
 - **Benchmarks & Reproduction**: [Full Benchmark Report](docs/BENCHMARKS.md) · [Evaluation Protocol](docs/EVALUATION.md) · [Reproduction Guide](benchmarks/README.md)
-- **Architecture & API**: [Design Notes](docs/DESIGN-v0.2.0.md) · [Temporary Seats Design](docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md) · [Host Runtime & RPC API](docs/HOST-API.md)
+- **Architecture & API**: [Temporary Seats Design](docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md) · [Host Runtime & RPC API](docs/HOST-API.md)
+
+---
+
+## Feedback & Release Cadence
+
+Questions, workflow ideas, and role card sharing are welcome in [GitHub Discussions](https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions); reproducible bugs and concrete feature proposals go to [GitHub Issues](https://github.com/ZhangjiaxinGZS/dsh-role-team/issues).
+
+- **Batched releases, no frequent nag prompts**: Non-blocking fixes and small improvements accumulate on `main` and ship together in scheduled patch/minor releases rather than cutting a new release for every tiny fix. Only critical regressions (install failure, crashes, or data loss) trigger an immediate hotfix.
+- **Discuss before large PRs**: Bug-fix PRs are always welcome. For new features or architectural changes, please open an Issue or Discussion first to align on scope and avoid wasted effort.
+- **Helpful bug reports**: Please include your `dsh-role-team` version, DeepSeek Harness version, OS, installation profile (`web` / `desktop`), and reproduction steps (logs or screenshots help a lot).
 
 ## License
 
 [MIT](LICENSE) © 2026 ZhangjiaxinGZS
+
+*Built on / compatible with DeepSeek Harness; independent community plugin, not officially endorsed by DeepSeek.*

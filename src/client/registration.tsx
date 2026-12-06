@@ -172,17 +172,18 @@ function mount(ctx: Context) {
         label: () => t('title'),
       },
       ({ size }: PropsRuntime<'sidebar.panellist'>) => (
-        <svg
-          width={size}
-          height={size}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          aria-hidden="true"
-        >
-          <circle cx="9" cy="8" r="3" />
-          <path d="M3 20v-2a6 6 0 0112 0v2M16 5a3 3 0 010 6m1 3a5 5 0 014 5" />
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path
+            d="M4.3 20.7V3.3H14.3L19.5 8.5V11.3L15.6 15.2L19.7 20.7"
+            stroke="currentColor"
+            strokeWidth="1.65"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M7.4 6.6H13.5L16 9.1V9.3H14.6L12.9 11V21.5H10.1V11L8.4 9.3H7.4Z"
+            fill="currentColor"
+          />
         </svg>
       ),
     ),

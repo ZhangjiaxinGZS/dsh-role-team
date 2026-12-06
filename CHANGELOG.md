@@ -1,0 +1,189 @@
+# Changelog
+
+All notable changes to `dsh-role-team` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Documentation & Governance
+- Adopted the flat blue-green `R+T` plugin icon (`icon.svg` and 512×512 `icon.png`) and matching monochrome `R+T` sidebar navigation icon (`src/client/registration.tsx`).
+- Added the 5-role Product R&D Starter Role Pack and 10-minute conversational coaching walkthrough under `examples/starter-roles/`.
+- Added open-source governance files (`CHANGELOG.md`, `SECURITY.md`, `CONTRIBUTING.md`, GitHub issue/PR templates) and CI `pull_request` validation with optional npm provenance publishing.
+- Updated `README.md` and `README.zh-CN.md` with GitHub Raw image URLs, host compatibility matrix, Mainland China mirror tips, `dshfind` badges, feedback/release cadence, and brand compliance notice.
+- Expanded `package.json` metadata (`description`, 26 discovery `keywords`, `CHANGELOG.md` in `files`, and `>=0.2.2-rc.5 <0.3.0` peer dependency range).
+
+## [0.5.2] - 2026-12-06
+
+### Changed
+- **Tighter Team Brief budget & resizable drawer**: Tightened the shared Team Brief budget to 1,000 words and added a draggable pane divider for resizing the team drawer in the workbench.
+
+### Documentation
+- Added Terra H6-A/B, Astra H6-B (`k=3`), S3 (`k=3`), and `v0.5.1` four-wave brief handoff benchmark results to `docs/BENCHMARKS.md` and both READMEs.
+
+## [0.5.1] - 2026-12-06
+
+### Changed
+- **Word-based Team Brief budgeting**: Switched Team Brief length enforcement to word counting, distinguished slash-separated prose from file path references, skipped expensive word counting for oversized briefs, and kept shared goals visible in the brief panel.
+
+### Documentation
+- Reported AppWorld, temporary-role transfer, 400-card rule lookup, and Vue 3 sprint results, and restored memory review and coordination benchmarks across `README.md` and `README.zh-CN.md`.
+
+## [0.5.0] - 2026-12-05
+
+### Added
+- **Leader-requested temporary seats (`Temp`) & reviewed role promotion**: Added team-only blank temporary seats (inheriting the Lead's model without cluttering the role library) and in-place promotion (**Save as a library role**) pre-filled with a concise two-paragraph `@Team` review debrief draft.
+- **Structured promotion debriefs**: Added item-by-item profile review before updating a promoted role's profile.
+
+### Changed
+- **Scenario-triggered experiences**: Unified all role experiences to use scenario triggers (`when`) for selective on-demand recall.
+- **Live roster descriptions**: Refreshed `list_agents` descriptions dynamically from the live team roster.
+
+### Fixed
+- Preserved temporary seat selections across refreshes, recovered cleanly from unavailable promotion drafts, and pinned member menu actions to the exact seat that opened them.
+
+### Documentation
+- Documented `v0.5.0` temporary seats (`docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md`), promotion debriefs, and updated `docs/HOST-API.md`.
+
+## [0.4.7] - 2026-12-05
+
+### Fixed
+- **Cross-version hot-upgrade isolation**: Isolated legacy sessions cleanly during in-place plugin hot upgrades.
+- **Coaching edits & custom permissions**: Accepted explicit coaching edits cleanly and mirrored custom team permission settings across active team seats.
+
+## [0.4.6] - 2026-12-05
+
+### Added
+- **Stale Team Brief reminders**: Added leader-side reminders on human turns when the shared Team Brief falls behind recent team progress.
+
+### Documentation
+- Redesigned both READMEs with a beginner-first narrative, concise comparison table, human-gated memory rationale, and archived `v0.4.5` Codex closing benchmarks (311k HP v3 Formal, `interrupt_agent`, and human-gated memory).
+
+## [0.4.5] - 2026-12-04
+
+### Fixed
+- **Hot-reload & per-agent Cordis child fibers**: Scoped per-agent hooks, tools, prompt sections, and skill providers to disposable child fibers of `agent.ctx`. In-place plugin upgrades now cleanly detach old hooks, drain queued state writes before closing storage, and automatically reattach live team and coaching sessions without restarting DeepSeek Harness.
+
+### Documentation
+- Added genuine DeepSeek Harness `v0.4.5` English/Chinese UI screenshots, unified architecture diagrams, `docs/BENCHMARKS.md`, and `docs/HOST-API.md`.
+
+## [0.4.4] - 2026-12-04
+
+### Changed
+- **Universal delegation priority**: Strengthened the default delegation-first policy so team leaders prioritize delegating specialist and execution work to matching roster roles and explicitly recognize that teammates share the same workspace, host tools, and MCP servers.
+
+### Documentation
+- Added `v0.4.3`–`v0.4.4` benchmark reports and visual charts.
+
+## [0.4.3] - 2026-12-04
+
+### Added
+- **Silent member admission**: New team seats are admitted with `0` LLM calls (short-circuited on the initial boot step), eliminating greeting overhead and idle wakeups.
+- **Coach seats with roundtrip return**: Launch 1-on-1 coaching or debriefing directly from any active team seat menu and return to the original team view and layout afterward.
+- **Soft-remove idle members**: Remove idle leaf team members from seat menus, filter archived seats out of `list_agents`, and deliver removal notices without waking idle seats.
+- **Team renaming**: Rename teams directly from workspace settings and sidebar list menus.
+
+### Changed
+- **Input-first selective experience recall**: Guided seats to read task inputs first before selectively loading matching `role-exp-*` experience cards.
+- **Compaction & prompt polish**: Guarded against duplicate team brief and leader policy re-injection after partial compactions, hid internal host context cards (`team-brief`, `team-policy`, `team-roster`) from chat feeds, and converged final delivery and task-board polling prompts.
+
+## [0.4.2] - 2026-12-02
+
+### Added
+- **Targeted descendant interruption (`interrupt_agent`)**: Scoped `interrupt_agent` to active descendants in the caller's team by roster address and returned immediately upon acceptance, enabling leaders to redirect a single off-track or stuck seat without stopping the rest of the team.
+
+## [0.4.1] - 2026-12-01
+
+### Added
+- **Verified experience migration gate (`MigrationGate`)**: Gated workspace entry when existing roles contain legacy experience cards missing `on_demand` routing triggers, guiding an automated coaching pass and waiting for native coach quiescence before retrying.
+
+> **Upgrade note (`v0.4.0` / `v0.4.1`+)**: Users upgrading from `v0.3.x` with existing role memories will see the one-time Migration Gate on first entry so legacy cards receive structured scenario triggers (`when`) for seat-scoped skill loading.
+
+## [0.4.0] - 2026-12-01
+
+### Added
+- **Layered long-term memory via native skills**: Split role memories into bounded `inline` context (up to 16,000 characters) and `on_demand` cards exposed as seat-scoped `role-exp-*` native skills, preventing cross-seat leakage and avoiding full-library context bloat.
+- **Targeted coaching for untagged memories**: Offered coaching flows to classify `on_demand` memories missing trigger conditions while preserving coaching metadata.
+
+### Changed
+- Clarified team wakeup rules, final verification expectations, and coaching memory quality constraints.
+
+## [0.3.5] - 2026-11-30
+
+### Changed
+- Clarified general team collaboration contracts covering ownership boundaries, staged sample/milestone reviews, and verifiable delivery evidence.
+
+## [0.3.4] - 2026-11-30
+
+### Added
+- **Native plugin update jump**: Workbench update notifications now detect DSH registry/git plugin channels and jump directly to the DeepSeek Harness Plugins detail page for native one-click updates.
+
+## [0.3.3] - 2026-11-30
+
+### Added
+- **Read-only team review in role training**: Reference teams via `@` inside 1-on-1 coaching sessions for read-only post-run debriefing.
+- **Inline role & experience diffs**: Rendered line-by-line Markdown diffs for role version history and confirmed coaching updates directly in chat, including parentless PTC dispatches.
+- **Live brief delivery to running seats**: Saving or clearing the Shared Team Brief now pushes updates to running seats at their next step in addition to syncing idle seats on resume.
+
+### Fixed
+- Protected existing role duties against accidental overwrite during coaching (`replaceAll: true` required for major rewrites), guarded coaching writes against host instructions, preserved workspace image drafts, and folded team reports cleanly across the entire chat turn.
+
+## [0.3.2] - 2026-11-27
+
+### Fixed
+- Fixed session retention during client hydration and agent lookups during teardown.
+- Restored the last active role workspace on client startup and preserved scroll positions when toggling the native preview outlet.
+- Clarified scheduled task cards, improved portal sizing for team task previews, and folded routine closing notes into preceding member reports.
+
+## [0.3.1] - 2026-11-26
+
+### Added
+- **Optional release update checks**: Added periodic GitHub Releases update detection (every 6 hours, configurable via `checkUpdates: false`) with a non-intrusive workbench notification.
+
+## [0.3.0] - 2026-11-26
+
+### Added
+- **Per-role defaults**: Configure default model, reasoning effort, and permission preset directly on each role.
+- **Live seat name resolution**: Workbench seat labels automatically reflect role renames.
+- **Workspace directory copy**: View and copy the team workspace directory path from team settings.
+- **Benchmark v2 suite**: Added isolated drivers, calibrated offline/live evaluation scenarios, and decision scorecards.
+
+### Fixed
+- Published joined seats before notifying the leader, preserved role settings during background refresh, and kept closing answers visible after same-turn team reports.
+
+## [0.2.0] - 2026-11-26
+
+### Added
+- **Shared Team Brief with cache-first suffix sync**: Store team briefs in `~/.dsh-role-team/teams/<runId>/brief.md` with atomic file locks and CAS conflict detection, syncing updates as append-only message suffixes to preserve prompt prefix KV caching across turns, compactions, and seat resets.
+- **Leader collaboration policies**: Select between delegation-first (with upfront requirement clarification), balanced collaboration, or custom policy rules per team.
+- **Unified 3-tab team drawer**: Consolidated Team Brief, Task Board, and Schedules into a single workbench drawer with topology-aware report folding.
+
+## [0.1.0] - 2026-11-25
+
+### Added
+- Initial public release of `dsh-role-team` for DeepSeek Harness `0.2.2-rc.5`:
+  - Plain-text Markdown role and memory library (`~/.dsh-role-team/roles/`) with atomic cross-process locking, 10-revision snapshots, and rollback.
+  - 1-on-1 role coaching in isolated sandboxes with direct `update_role`, `remember_experience`, and `revise_experience` tools.
+  - Multi-column and single-column Team Workspace supporting nested subteams (up to depth 8), `@member` mentions, native shared task boards, team-scoped schedules, per-seat model selection, and durable seat replacement (`resetSeat`).
+  - Cross-session tool isolation and physical path fencing verified on both Web and macOS Electron Desktop profiles.
+
+[Unreleased]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.1...v0.5.2
+[0.5.1]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.4.7...v0.5.0
+[0.4.7]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.4.6...v0.4.7
+[0.4.6]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.4.5...v0.4.6
+[0.4.5]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.4.4...v0.4.5
+[0.4.4]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.4.3...v0.4.4
+[0.4.3]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.3.5...v0.4.0
+[0.3.5]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.3.4...v0.3.5
+[0.3.4]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.3.3...v0.3.4
+[0.3.3]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.3.2...v0.3.3
+[0.3.2]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.1.0
