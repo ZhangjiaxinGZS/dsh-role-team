@@ -111,14 +111,14 @@ dsh plugin --profile web add dsh-role-team
 <details>
 <summary>离线安装（GitHub Release 压缩包 + SHA-256 校验）</summary>
 
-前往 [v0.5.1 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.1) 下载 `dsh-role-team-0.5.1.tgz` 与 `SHA256SUMS.txt` 后执行：
+前往 [v0.5.2 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.2) 下载 `dsh-role-team-0.5.2.tgz` 与 `SHA256SUMS.txt` 后执行：
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-dsh plugin --profile web add "$PWD/dsh-role-team-0.5.1.tgz"
+dsh plugin --profile web add "$PWD/dsh-role-team-0.5.2.tgz"
 
 # macOS Desktop 端
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.5.1.tgz"
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.5.2.tgz"
 ```
 
 </details>
