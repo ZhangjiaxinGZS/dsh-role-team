@@ -1507,7 +1507,7 @@ function panelHost(initialPanel: string | null = null, teamForRoot?: (id: string
 
 it('decorates only leader rows with the localized team icon without retaining or querying sessions', async () => {
   const { apply } = await import('../src/client/registration.js')
-  const slot = 'sidebar.session.row.leading'
+  const slot = 'sidebar.session.row.trailing'
   const register = vi.fn()
   const ctx = {
     get: vi.fn(), effect: vi.fn(),
@@ -1525,8 +1525,8 @@ it('decorates only leader rows with the localized team icon without retaining or
   const t = (key: keyof typeof zh.ui) => zh.ui[key]
   const row = render(<Badge sessionId="rt-root-alpha" t={t} />)
   const icon = screen.getByRole('img', { name: '团队' }).querySelector('svg')
-  expect(icon?.getAttribute('width')).toBe('16')
-  expect(icon?.getAttribute('height')).toBe('16')
+  expect(icon?.getAttribute('width')).toBe('14')
+  expect(icon?.getAttribute('height')).toBe('14')
   for (const sessionId of ['ordinary', 'rt-child-alpha', 'rt-training-alpha']) {
     row.rerender(<Badge sessionId={sessionId} t={t} />)
     expect(row.container.childElementCount).toBe(0)

@@ -42,7 +42,7 @@ import { App, LibrarySettings } from './App.js'
 import { ChildControls, ChildPermission, SessionChat, SessionPreset, type MemberPickerBinding } from './workbench/SessionPane.js'
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
-    'sidebar.session.row.leading': { kind: 'list'; scope: 'root'; inline: true; owner: { readonly sessionId: SessionId } }
+    'sidebar.session.row.trailing': { kind: 'list'; scope: 'root'; inline: true; owner: { readonly sessionId: SessionId } }
     'roleTeam.leadPermission': SlotMap['conversation.input.permission']
     'roleTeam.modelLabel': SlotMap['conversation.input.model.label']
     'roleTeam.modelOptions': SlotMap['conversation.input.model.options']
@@ -164,12 +164,12 @@ function mount(ctx: Context) {
       </Client.Provider>
     )
   }
-  ctx.slots.inject('sidebar.session.row.leading', () =>
+  ctx.slots.inject('sidebar.session.row.trailing', () =>
     ctx.slots.register(
-      { name: 'sidebar.session.row.leading', id: 'role-team-session-badge', order: 5, locale: 'roleTeam' },
+      { name: 'sidebar.session.row.trailing', id: 'role-team-session-badge', order: 5, locale: 'roleTeam' },
       ({ sessionId, t }) => sessionId.startsWith('rt-root-') ? (
         <span className="rt-session-team-badge" role="img" aria-label={t('reviewTeamPrefix')}>
-          <IconUsersOutlineRegular size={16} />
+          <IconUsersOutlineRegular size={14} />
         </span>
       ) : null,
     ),
