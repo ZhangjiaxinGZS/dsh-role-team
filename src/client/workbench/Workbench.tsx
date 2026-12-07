@@ -22,7 +22,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useActivity, useReadReceipt } from './activity.js'
 import { ActivityLabel } from './ActivityLabel.js'
-import { Fragment, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { SessionCache } from './session-cache.js'
 import { MissingRoleError, type TeamLaunch, type TeamRestore } from '../coach-roundtrip.js'
 import { SeatNameModal } from './SeatNameModal.js'
@@ -853,10 +853,15 @@ export function SeatRemoveModal({
 
 function TeamNameForm({ run, refresh, close }: { run: Run; refresh(): void; close?: () => void }) {
   const { call, t } = useUi()
+  const inputId = useId()
   const [draft, setDraft] = useState<string>()
   const action = useAction()
   const value = draft ?? run.title, title = value.trim()
   const canSave = !!title && title.length <= 160 && title !== run.title && !action.busy
+  const input = <input id={inputId} value={value} required maxLength={160} disabled={action.busy}
+    data-modal-autofocus={close ? true : undefined} onFocus={close ? e => e.currentTarget.select() : undefined}
+    onChange={e => { setDraft(e.target.value); action.clear() }} />
+  const save = <button className="rt-primary" disabled={!canSave}>{t('save')}</button>
   const form = <form onSubmit={e => {
     e.preventDefault()
     if (canSave) void action.run(async () => {
@@ -866,14 +871,12 @@ function TeamNameForm({ run, refresh, close }: { run: Run; refresh(): void; clos
       close?.()
     })
   }}>
-    <label>{t('teamName')}
-      <input value={value} required maxLength={160} disabled={action.busy}
-        data-modal-autofocus={close ? true : undefined} onFocus={close ? e => e.currentTarget.select() : undefined}
-        onChange={e => { setDraft(e.target.value); action.clear() }} />
-    </label>
+    <div className="rt-team-field">
+      <label htmlFor={inputId}>{t('teamName')}</label>
+      {close ? input : <div className="rt-inline">{input}{save}</div>}
+    </div>
     <Notice>{action.error}</Notice>
-    <footer>{close && <button type="button" disabled={action.busy} onClick={close}>{t('cancel')}</button>}
-      <button className="rt-primary" disabled={!canSave}>{t('save')}</button></footer>
+    {close && <footer><button type="button" disabled={action.busy} onClick={close}>{t('cancel')}</button>{save}</footer>}
   </form>
   return close ? <Modal title={t('renameTeam')} locked={action.busy} close={close}>{form}</Modal> : form
 }
@@ -882,9 +885,9 @@ function WorkspacePathField({ path }: { path?: string }) {
   const { t } = useUi()
   if (!path) return null
   return (
-    <div className="rt-workspace-dir">
+    <div className="rt-team-field">
       <span className="rt-workspace-dir-label">{t('directory')}</span>
-      <div className="rt-workspace-dir-row">
+      <div className="rt-inline">
         <code className="rt-workspace-path" title={path}>{path}</code>
         <CopyButton text={path} label={t('copyPath')} />
       </div>
