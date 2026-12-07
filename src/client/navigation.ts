@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useSyncExternalStore } from 'react'
 
 type Navigation = {
   page: 'teams' | 'library'
@@ -36,12 +36,32 @@ export function rememberRoleWorkspace(active: boolean) {
   remember('workspace', String(active))
 }
 
+const navigationListeners = new Set<() => void>()
+function subscribeNavigation(listener: () => void) {
+  navigationListeners.add(listener)
+  return () => { navigationListeners.delete(listener) }
+}
+
 export function rememberNavigation<K extends keyof Navigation>(key: K, value: NonNullable<Navigation[K]>) {
   remember(key, value)
+  for (const listener of navigationListeners) listener()
+}
+
+const workspaceTeamListeners = new Set<(runId: string) => void>()
+
+export function openWorkspaceTeam(runId: string) {
+  remember('team', runId)
+  rememberNavigation('page', 'teams')
+  for (const listener of workspaceTeamListeners) listener(runId)
+}
+
+export function onWorkspaceTeamOpen(listener: (runId: string) => void) {
+  workspaceTeamListeners.add(listener)
+  return () => { workspaceTeamListeners.delete(listener) }
 }
 
 export function useNavigation<K extends keyof Navigation>(key: K) {
-  const [value, update] = useState<Navigation[K]>(() => {
+  const value = useSyncExternalStore(subscribeNavigation, (): Navigation[K] => {
     const saved = read(key)
     if (key === 'layout' && saved !== 'columns' && saved !== 'focus') return defaults[key]
     if (saved !== undefined && (key !== 'page' || saved === 'teams' || saved === 'library')) {
@@ -52,8 +72,7 @@ export function useNavigation<K extends keyof Navigation>(key: K) {
   return [
     value,
     (next: NonNullable<Navigation[K]>) => {
-      remember(key, next)
-      update(next)
+      rememberNavigation(key, next)
     },
   ] as const
 }

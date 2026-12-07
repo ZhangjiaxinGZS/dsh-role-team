@@ -188,7 +188,10 @@ function mount(ctx: Context) {
       ),
     ),
   )
-  shared.preview = registerPreviewWorkspace(ctx, Main)
+  shared.preview = registerPreviewWorkspace(ctx, Main, async id => {
+    const runs = await shared.call('listTeams', {})
+    return runs.find(run => run.rootSessionId === id && (run.status === 'active' || run.status === 'archived'))?.runId
+  })
   // Share the host's per-session view store and selection action. The host owns its header outlet.
   ctx.slots.inject('roleTeam.chat', () => {
     const slot = 'conversation.session.header'

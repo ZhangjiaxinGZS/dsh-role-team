@@ -6,13 +6,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { PropsLocale, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionTarget, WorkspacePreview } from './ui.js'
-import { rememberRoleWorkspace, wasInRoleWorkspace } from './navigation.js'
+import { openWorkspaceTeam, rememberRoleWorkspace, wasInRoleWorkspace } from './navigation.js'
 
 const rolePanel = 'role-team' as MainPanelId
 
 type WorkspaceProps = PropsRenderSlots<'roleTeam.chat'> & PropsLocale<'roleTeam'>
 
-export function registerPreviewWorkspace(ctx: Context, Main: ComponentType<WorkspaceProps>): WorkspacePreview {
+export function registerPreviewWorkspace(ctx: Context, Main: ComponentType<WorkspaceProps>,
+  teamForRoot?: (sessionId: string) => Promise<string | undefined>): WorkspacePreview {
   const content = document.createElement('div')
   content.className = 'rt-workspace-host'
   const listeners = new Set<() => void>()
@@ -108,8 +109,38 @@ export function registerPreviewWorkspace(ctx: Context, Main: ComponentType<Works
       }
     }
     trackPanel()
-    const unsubscribe = layout.panelInfo.subscribe(trackPanel)
+    // openSession retains the next mainView before releasing the old one and revealing the
+    // conversation. Observe the settled selection, including clicks while the panel is already null.
+    const list = ctx.get('sessions')?.list
+    const candidate = () => {
+      if (!list || removeCenter || panel() !== null) return
+      return Object.values(list.getSnapshot().byId).find(row =>
+        row.id.startsWith('rt-root-') && row.retainedBy.mainView)?.id
+    }
+    let last: string | undefined, disposed = false, queued = false
+    const check = () => {
+      if (!teamForRoot || !list || queued) return
+      queued = true
+      queueMicrotask(() => {
+        queued = false
+        if (disposed) return
+        const id = candidate()
+        if (id === last) return
+        last = id
+        if (!id) return
+        void teamForRoot(id).then(runId => {
+          if (disposed || !runId || candidate() !== id) return
+          openWorkspaceTeam(runId)
+          layout.selectPanel(rolePanel)
+        }).catch(error => ctx.logger.warn('Could not open workspace team: ' + String(error)))
+      })
+    }
+    const unsubscribe = layout.panelInfo.subscribe(() => { trackPanel?.(); check() })
+    const offSessions = list?.subscribe(check)
+    check()
     return () => {
+      disposed = true
+      offSessions?.()
       unsubscribe()
       trackPanel = undefined
       unregister()

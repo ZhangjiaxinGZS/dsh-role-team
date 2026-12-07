@@ -267,6 +267,15 @@ export class TeamRuntime {
   }
   observeSessions() {
     const { ctx } = this.native
+    ctx.on('workspace/session-archived', ({ sessionId }) => {
+      const run = this.index.runs.list().find(r => r.rootSessionId === sessionId && r.status === 'active')
+      if (!run) return
+      // The registry emits inside its own write queue. Admit follow-up work without waiting on it.
+      void this.ordered(run.runId, async () => {
+        if (this.index.runs.get(run.runId)?.status === 'active' && this.native.isArchived(sessionId))
+          await this.finishArchive(run.runId)
+      }).catch(error => ctx.logger.warn(`Could not sync archived team ${run.runId}: ${String(error)}`))
+    })
     ctx.on('session/event', (session, event) => {
       if (!session.id.startsWith('rt-')) return
       const source = event.type === 'user/message' ? event.data.source : undefined
@@ -425,12 +434,21 @@ export class TeamRuntime {
       await this.reserve(runId, null, snap, { seatId, sessionId: rootSessionId })
       await this.native.create(rootSessionId, cwd, input.agentPreset)
       await this.native.enable(rootSessionId)
-      await this.index.runs.update(runId, (run) => ({ ...run, status: 'active' }))
+      const run = await this.index.runs.update(runId, (run) => ({ ...run, status: 'active' }))
+      await this.native.syncLeaderTitle(run)
+      await this.native.attachLeader(run)
       return this.getTeam(runId)
     } catch (error) {
       await this.index.runs.update(runId, (run) => ({ ...run, status: 'failed' }))
       throw error
     }
+  }
+  renameTeam({ runId, title }: Input<'renameTeam'>) {
+    return this.ordered(runId, async () => {
+      const run = await this.index.runs.update(runId, row => ({ ...row, title }))
+      await this.native.syncLeaderTitle(run)
+      return run
+    })
   }
   private currentModel(seat: Seat) {
     const live = this.native.ctx.agents.get(seat.currentSessionId as SessionId)
@@ -657,6 +675,8 @@ export class TeamRuntime {
         await this.native.recoverOnStartup('archiving team ' + run.rootSessionId, () => this.archiveTeam(run.runId))
         continue
       }
+      await this.native.attachLeader(run)
+      await this.native.syncLeaderTitle(run, true)
       for (const pending of this.getTeam(run.runId).seats.filter(s => s.joining && s.status === 'active')) {
         await this.ordered(run.runId, async () => {
           const seat = this.index.seats.get(pending.seatId)
@@ -702,6 +722,12 @@ export class TeamRuntime {
         throw new Error('Only archived teams can be deleted')
       if (run.status === 'archived')
         await this.index.runs.update(runId, (r) => ({ ...r, status: 'deleting' }))
+      // Registry membership survives archival. Use the stored identity even if the directory is gone.
+      const root = run.rootSessionId as SessionId
+      for (const workspace of this.native.ctx.workspaceRegistry.list()) {
+        if (workspace.path === run.workspaceCwd || workspace.sessionIds.includes(root))
+          await workspace.detachSession(root)
+      }
       // Keep seat ownership until every generation has been removed. Recovery
       // can repeat these deletes after a failure at any table boundary.
       const seats = this.index.seats.list().filter((s) => s.runId === runId)
@@ -724,7 +750,7 @@ export class TeamRuntime {
   }
   archiveTeam(runId: string, expectedActiveSchedules?: number) {
     return this.ordered(runId, async () => {
-      const { run, seats } = this.getTeam(runId)
+      const { run } = this.getTeam(runId)
       if (expectedActiveSchedules !== undefined && await this.archiveImpact(runId) !== expectedActiveSchedules)
         throw new Error(run.locale === 'en' ? 'Scheduled tasks changed. Review the count and confirm again.' : '定时任务数量已变更，请重新核对后归档。')
       if (run.status === 'deleting') throw new Error('Team deletion is in progress')
@@ -733,11 +759,14 @@ export class TeamRuntime {
         (run.status === 'active' || (await this.native.exists(run.rootSessionId)))
       )
         await this.native.archive(run.rootSessionId)
-      for (const s of seats)
-        await this.index.seats.update(s.seatId, (value) => ({ ...value, status: 'archived' }))
-      // Wait for an admitted brief save only after native activity has stopped.
-      return this.ordered('brief/' + runId, () => this.index.runs.update(runId, (r) => ({ ...r, status: 'archived' })))
+      return this.finishArchive(runId)
     })
+  }
+  private async finishArchive(runId: string) {
+    for (const s of this.getTeam(runId).seats)
+      await this.index.seats.update(s.seatId, (value) => ({ ...value, status: 'archived' }))
+    // Wait for an admitted brief save only after native activity has stopped.
+    return this.ordered('brief/' + runId, () => this.index.runs.update(runId, (r) => ({ ...r, status: 'archived' })))
   }
   async versionDecision(input: Input<'versionDecision'>) {
     // Compatibility for older clients. Published changes apply automatically.

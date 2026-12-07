@@ -6,7 +6,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type SessionId, type SessionEvent, type SessionEventInput } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-agent-team'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
-import type { ModelChoice } from '../../shared/index.js'
+import type { IndexRecord, ModelChoice } from '../../shared/index.js'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type { Input } from '../../shared/runtime.js'
@@ -70,6 +70,31 @@ export class NativeTeam {
   async retryLegacySessions(ids: string[]) {
     for (const id of ids) {
       if (this.deferredPresets.has(id)) await this.prepareLegacySession(id)
+    }
+  }
+  async syncLeaderTitle(run: IndexRecord<'team_runs'>, onlyMissing = false) {
+    const id = run.rootSessionId as SessionId
+    const titles = this.ctx.get('sessionTitle')
+    if (!titles) return
+    try {
+      // Titles are log events, not header fields. Check cold logs without opening an Agent.
+      const live = this.ctx.agents.get(id)
+      if (onlyMissing && !live && await this.ctx.sessionQuery.readTitle(id)) return
+      const { session } = live ?? await this.root(id)
+      if (!onlyMissing || !titles.get(session))
+        titles.rename(session, (run.locale === 'en' ? 'Team · ' : '团队 · ') + run.title)
+    } catch (error) {
+      this.ctx.logger.warn(`Could not sync the workspace title for ${id}: ${String(error)}`)
+    }
+  }
+  async attachLeader(run: IndexRecord<'team_runs'>) {
+    const registry = this.ctx.workspaceRegistry
+    const id = run.rootSessionId as SessionId
+    try {
+      const workspace = await registry.resolveByPath(run.workspaceCwd) ?? await registry.create(run.workspaceCwd)
+      if (!workspace.sessionIds.includes(id)) await workspace.attachSession(id)
+    } catch (error) {
+      this.ctx.logger.warn(`Could not attach team ${run.runId} to ${run.workspaceCwd}: ${String(error)}`)
     }
   }
   async models() {

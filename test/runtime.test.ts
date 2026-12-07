@@ -16,6 +16,7 @@ import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
 import AgentPreset from '@deepseek-ai/dsh-agent-preset'
 import DefaultModel from '@deepseek-ai/dsh-agent-default-model'
 import Attachments from '@deepseek-ai/dsh-attachment-local'
+import SessionTitle from '@deepseek-ai/dsh-session-title'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import SessionReferences from '@deepseek-ai/dsh-session-reference'
 import Registry from '@deepseek-ai/dsh-typert-registry'
@@ -3621,6 +3622,71 @@ it('anchors shared tool/MCP capability in static system prompt without busting p
   await prompt(root.id, 'Post-upgrade turn 2')
   expect(policyNotices).toHaveLength(3)
   expect(JSON.stringify(policyNotices[2])).toContain('默认不替代专责成员亲自下场执行')
+})
+
+const titleConfig = { fallbackMaxWords: 8, fallbackMaxBytes: 80, maxTitleBytes: 256 }
+
+it('registers only the team leader, syncs its localized title and mirrors native archival', async () => {
+  await ctx.plugin(SessionTitle, titleConfig)
+  const registry = ctx.workspaceRegistry
+  const first = await newTeam('构建')
+  const workspace = (await registry.resolveByPath(cwd))!
+  const root = first.run.rootSessionId as SessionId
+  expect(workspace.sessionIds).toEqual([root])
+  expect((await ctx.sessionQuery.readTitle(root))?.title).toBe('团队 · 构建')
+  const second = await service.createTeam({ title: 'Release', locale: 'en', roleId, workspaceCwd: cwd })
+  await service.addMember({ runId: second.run.runId, roleId })
+  const secondRoot = second.run.rootSessionId as SessionId
+  expect(workspace.sessionIds).toEqual([secondRoot, root])
+  expect((await ctx.sessionQuery.readTitle(secondRoot))?.title).toBe('Team · Release')
+  await service.renameTeam({ runId: second.run.runId, title: 'Review' })
+  expect((await ctx.sessionQuery.readTitle(secondRoot))?.title).toBe('Team · Review')
+  await registry.archiveSession(secondRoot, { stopActivity: true })
+  await vi.waitFor(() => expect(service.index.runs.get(second.run.runId)?.status).toBe('archived'))
+  expect(workspace.sessionIds).toContain(secondRoot)
+  await service.deleteTeam({ runId: second.run.runId })
+  expect(workspace.sessionIds).toEqual([root])
+  expect((await registry.resolveByPath(cwd))?.id).toBe(workspace.id)
+  expect((await stat(cwd)).isDirectory()).toBe(true)
+})
+
+it('keeps a team active when the native title or workspace registration fails', async () => {
+  await ctx.plugin(SessionTitle, titleConfig)
+  vi.spyOn(ctx.sessionTitle, 'rename').mockImplementationOnce(() => { throw new Error('title unavailable') })
+  vi.spyOn(ctx.workspaceRegistry, 'create').mockRejectedValueOnce(new Error('permission denied'))
+  const { run } = await newTeam('Fallback')
+  expect(run.status).toBe('active')
+  expect(startupWarnings()).toContain('Could not sync the workspace title for ' + run.rootSessionId)
+  expect(startupWarnings()).toContain('Could not attach team ' + run.runId)
+})
+
+it('backfills active roots, preserves cold custom titles and tolerates a missing project', async () => {
+  const active = (await newTeam('Backfill')).run
+  const titled = (await newTeam('Custom')).run
+  const archived = (await newTeam('Old')).run
+  const absent = join(folder, 'absent')
+  await mkdir(absent)
+  const missing = (await service.createTeam({ title: 'Missing project', roleId, workspaceCwd: absent })).run
+  await ctx.plugin(SessionTitle, titleConfig)
+  await ctx.sessionController.rename({ sessionId: titled.rootSessionId as SessionId, title: 'My project' })
+  await service.archiveTeam({ runId: archived.runId })
+  await ctx.fiber.dispose()
+  await boot()
+  await pluginFiber.dispose()
+  const workspace = (await ctx.workspaceRegistry.resolveByPath(cwd))!
+  for (const run of [active, titled, archived]) await workspace.detachSession(run.rootSessionId as SessionId)
+  await (await ctx.workspaceRegistry.resolveByPath(absent))!.detachSession(missing.rootSessionId as SessionId)
+  await rm(absent, { recursive: true })
+  await ctx.plugin(SessionTitle, titleConfig)
+  const resolve = vi.spyOn(ctx.sessionController, 'resolveAgent')
+  await activateRoleTeam()
+  expect(workspace.sessionIds.slice().sort()).toEqual([active.rootSessionId, titled.rootSessionId].sort())
+  expect((await ctx.sessionQuery.readTitle(active.rootSessionId as SessionId))?.title).toBe('团队 · Backfill')
+  expect((await ctx.sessionQuery.readTitle(titled.rootSessionId as SessionId))?.title).toBe('My project')
+  expect(resolve).not.toHaveBeenCalledWith(titled.rootSessionId)
+  expect(resolve).not.toHaveBeenCalledWith(archived.rootSessionId)
+  expect(service.index.runs.get(missing.runId)?.status).toBe('active')
+  expect(startupWarnings()).toContain('Could not attach team ' + missing.runId)
 })
 
 async function activateRoleTeam() {

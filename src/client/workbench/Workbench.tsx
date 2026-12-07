@@ -3,7 +3,7 @@ import type { LeaderPolicy } from '../../shared/index.js'
 import { useTeamTasks, TeamPreview } from './TaskBoard.js'
 import { TeamDrawer, type DrawerHandle } from './TeamDrawer.js'
 import { PaneDivider, paneStyle, usePaneWidths } from '../PaneDivider.js'
-import { useNavigation } from '../navigation.js'
+import { onWorkspaceTeamOpen, useNavigation } from '../navigation.js'
 import {
   IconChevronRightOutlineRegular,
   IconEditOutlineRegular,
@@ -66,7 +66,17 @@ export function Workbench({
   const action = useAction()
   const list = runs.data ?? [],
     active = list.filter((r) => r.status === 'active')
+  const archive = useRef<HTMLDetailsElement>(null)
+  useEffect(() => onWorkspaceTeamOpen(runId => {
+    setCollapsed(false)
+    if (archive.current && runs.data?.some(r => r.runId === runId && r.status === 'archived'))
+      archive.current.open = true
+  }), [runs.data])
   const id = selected === '' ? undefined : list.find((r) => r.runId === selected)?.runId ?? active[0]?.runId
+  const selectedRow = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    selectedRow.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [id, collapsed])
   useEffect(() => {
     if (!restore || !runs.data) return
     if (!runs.data.some((r) => r.runId === restore.runId)) {
@@ -93,7 +103,7 @@ export function Workbench({
         renameTeam: () => setRenaming(r),
         [method]: () => { action.clear(); setConfirm({ run: r, method }) },
       }}>
-        <HoverCard openDelayMs={350} anchor={<button className="rt-team-select" title={r.title}
+        <HoverCard openDelayMs={350} anchor={<button ref={id === r.runId ? selectedRow : undefined} className="rt-team-select" title={r.title}
           aria-current={id === r.runId ? 'page' : undefined} onClick={() => { setRestoreNotice(''); setSelected(r.runId) }}>
           <ActivityLabel title={r.title} ids={r.memberSessionIds ?? []} leader={r.rootSessionId} />
         </button>} content={<TeamPreview run={r} />} />
@@ -118,7 +128,7 @@ export function Workbench({
           </header>
           {active.map(teamRow)}
           {list.some((r) => r.status === 'archived') && (
-            <details>
+            <details ref={archive} open={list.some(r => r.runId === selected && r.status === 'archived') || undefined}>
               <summary>
                 <IconChevronRightOutlineRegular size={14} />
                 {t('archive')}

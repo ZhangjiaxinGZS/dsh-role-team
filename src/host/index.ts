@@ -191,7 +191,8 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   }
 
   @Remote async renameTeam(request: Input<'renameTeam'>) {
-    return this.index.runs.update(request.runId, (row) => ({ ...row, title: request.title }))
+    if (this.mounted) return this.mounted.renameTeam(request)
+    return this.index.runs.update(request.runId, row => ({ ...row, title: request.title }))
   }
 
   @Remote async teamSchedules({ runId }: Input<'teamSchedules'>) {

@@ -1456,7 +1456,7 @@ it('releases the conversation outlet on native navigation and never closes anoth
   expect(remove).toHaveBeenCalledTimes(2)
 })
 
-function panelHost(initialPanel: string | null = null) {
+function panelHost(initialPanel: string | null = null, teamForRoot?: (id: string) => Promise<string | undefined>) {
   let panel = initialPanel
   let signal = new AbortController()
   const listeners = new Set<() => void>()
@@ -1469,7 +1469,13 @@ function panelHost(initialPanel: string | null = null) {
     panel = next
     for (const listener of listeners) listener()
   })
+  let foreground = ''
+  const sessionListeners = new Set<() => void>()
   const services = {
+    sessions: { list: {
+      getSnapshot: () => ({ byId: foreground ? { [foreground]: { id: foreground, retainedBy: { mainView: 1 } } } : {} }),
+      subscribe(fn: () => void) { sessionListeners.add(fn); return () => sessionListeners.delete(fn) },
+    } },
     layout: {
       panelInfo: {
         getSnapshot: () => ({ activePanelId: panel }),
@@ -1479,7 +1485,11 @@ function panelHost(initialPanel: string | null = null) {
       beginNavigation() { signal.abort(); signal = new AbortController(); return signal.signal },
     },
     sidebarRight: {},
-    uiWorkspace: { openSession() { selectPanel(null) } },
+    uiWorkspace: { openSession(id: string) {
+      foreground = id
+      for (const listener of sessionListeners) listener()
+      selectPanel(null)
+    } },
   }
   const preview = registerPreviewWorkspace({
     get: (key: keyof typeof services) => services[key],
@@ -1491,9 +1501,43 @@ function panelHost(initialPanel: string | null = null) {
       },
     },
     effect: (install: () => () => void) => disposers.push(install()),
-  } as unknown as Context, () => null)
-  return { preview, selectPanel, dispose() { disposers.reverse().forEach(dispose => dispose()) } }
+  } as unknown as Context, () => null, teamForRoot)
+  return { preview, selectPanel, openSession: services.uiWorkspace.openSession, dispose() { disposers.reverse().forEach(dispose => dispose()) } }
 }
+
+it('opens an active or archived workspace root in the workbench and leaves preview-owned navigation alone', async () => {
+  installTestStorage()
+  localStorage.setItem('dsh.roleTeam.navigation.workspace', 'false')
+  rememberNavigation('page', 'library')
+  const runs = ['active', 'archived'].map(status => ({
+    status, title: 'Team ' + status, runId: status, rootSessionId: 'rt-root-' + status, leaderSeatId: 'lead',
+  }))
+  const host = panelHost(null, async id => runs.find(r => r.rootSessionId === id)?.runId)
+  const h = harness(vi.fn(async (method: string, input: { runId: string }) => {
+    if (method === 'listTeams') return runs
+    if (method === 'getTeam') return { run: runs.find(r => r.runId === input.runId), seats: [seat('lead', null)] }
+    return []
+  }))
+  h.mount(<App />)
+  try {
+    await act(async () => host.openSession('ordinary'))
+    expect(host.selectPanel).not.toHaveBeenCalledWith('role-team')
+    await act(async () => host.openSession(runs[0].rootSessionId))
+    expect(host.selectPanel).toHaveBeenLastCalledWith('role-team')
+    const row = (name: string) => screen.findByRole('button', { name })
+    expect((await row(runs[0].title)).getAttribute('aria-current')).toBe('page')
+    fireEvent.click(screen.getByLabelText(en.ui.collapseTeams))
+    await act(async () => host.preview.activate(sessionTarget(runs[0].rootSessionId)))
+    expect(host.selectPanel).toHaveBeenLastCalledWith(null)
+    await act(async () => host.openSession(runs[1].rootSessionId))
+    expect(host.selectPanel).toHaveBeenLastCalledWith('role-team')
+    const archived = await row(runs[1].title)
+    expect(archived.getAttribute('aria-current')).toBe('page')
+    expect(archived.closest('details')?.open).toBe(true)
+    await act(async () => host.openSession('ordinary'))
+    expect(host.selectPanel).toHaveBeenLastCalledWith(null)
+  } finally { host.dispose() }
+})
 
 it('restores the role workspace once, including a conversation outlet owned by its preview', () => {
   installTestStorage()
