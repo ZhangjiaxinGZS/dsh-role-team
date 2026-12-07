@@ -25,6 +25,9 @@ const run = z.strictObject({ runId: id })
 const seat = z.strictObject({ seatId: id })
 const training = z.strictObject({ trainingId: id })
 const team = z.strictObject({ run: indexRecords.team_runs, seats: z.array(indexRecords.team_seats) })
+const validLeaderPolicy = leaderPolicy.refine(
+  p => p.mode !== 'custom' || !!p.customText?.trim(), 'Custom policy text is required',
+)
 const updateInfo = z.strictObject({
   enabled: z.boolean(), currentVersion: z.string(), latestVersion: z.string().nullable(),
   hasUpdate: z.boolean(), releaseUrl: z.url(),
@@ -51,6 +54,8 @@ export const runtimeMethods = {
       workspaceCwd,
       agentPreset: id.optional(),
       locale: conversationLocale.optional(),
+      leaderPolicy: validLeaderPolicy.optional(),
+      model: modelChoice.optional(),
     }),
     team,
   ],
@@ -62,9 +67,7 @@ export const runtimeMethods = {
   createTeamSchedule: [scheduleDraft.extend({ runId: id }), scheduleRow],
   changeTeamSchedule: [scheduleChange.extend({ runId: id }), z.boolean()],
   teamScheduleHistory: [run.extend({ id, before: id.optional() }), scheduleHistory],
-  updateLeaderPolicy: [run.extend({ policy: leaderPolicy.refine(
-    p => p.mode !== 'custom' || !!p.customText?.trim(), 'Custom policy text is required',
-  ) }), indexRecords.team_runs],
+  updateLeaderPolicy: [run.extend({ policy: validLeaderPolicy }), indexRecords.team_runs],
   getTeamBrief: [run, teamBrief.nullable()],
   saveTeamBrief: [run.extend({ text: z.string().max(BRIEF_RAW_LIMIT, `Team brief exceeds ${BRIEF_RAW_LIMIT} raw characters. Keep long logs in a workspace file and link to it.`), expectedHash: hash.nullable() }), briefSaveResult],
   getTeam: [run, team.extend({ capabilities: z.strictObject({ schedules: z.boolean() }).optional(), formalSessionIds: z.array(id).optional() })],

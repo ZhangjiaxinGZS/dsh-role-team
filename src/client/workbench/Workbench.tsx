@@ -60,7 +60,28 @@ export function Workbench({
   const [collapsed, setCollapsed] = useState(false),
     [confirm, setConfirm] = useState<{ run: Run; method: 'archiveTeam' | 'deleteTeam' }>(),
     [renaming, setRenaming] = useState<Run>(),
+    [copying, setCopying] = useState<{ run: Run; team?: Team; loading: boolean; error: string }>(),
     [restoreNotice, setRestoreNotice] = useState('')
+  const copySeq = useRef(0)
+  useEffect(() => () => { copySeq.current += 1 }, [])
+  const startCopy = (run: Run) => {
+    const seq = ++copySeq.current
+    setCopying({ run, loading: true, error: '' })
+    void call('getTeam', { runId: run.runId }).then(
+      (team) => {
+        if (copySeq.current !== seq) return
+        setCopying({ run, team, loading: false, error: '' })
+      },
+      () => {
+        if (copySeq.current !== seq) return
+        setCopying({ run, loading: false, error: t('copyTeamLoadFailed') })
+      },
+    )
+  }
+  const closeCopy = () => {
+    copySeq.current += 1
+    setCopying(undefined)
+  }
   const archiveId = confirm?.method === 'archiveTeam' ? confirm.run.runId : ''
   const impact = useLoad(archiveId, () => archiveId ? call('teamArchiveImpact', { runId: archiveId }) : Promise.resolve(0), archiveId ? 2500 : 0)
   const action = useAction()
@@ -101,6 +122,7 @@ export function Workbench({
     return (
       <MoreMenu key={r.runId} name={r.title} actions={{
         renameTeam: () => setRenaming(r),
+        copyTeamLineup: () => startCopy(r),
         [method]: () => { action.clear(); setConfirm({ run: r, method }) },
       }}>
         <HoverCard openDelayMs={350} anchor={<button ref={id === r.runId ? selectedRow : undefined} className="rt-team-select" title={r.title}
@@ -204,6 +226,35 @@ export function Workbench({
             setSetup(false)
           }}
         />
+      )}
+      {copying && (
+        copying.team ? (
+          <TeamSetup
+            key={copying.team.run.runId}
+            roles={roles}
+            source={copying.team}
+            close={closeCopy}
+            onDone={(r) => {
+              setSelected(r.runId)
+              runs.refresh()
+              closeCopy()
+            }}
+          />
+        ) : (
+          <Modal title={t('copyTeamTitle')} close={closeCopy}>
+            {copying.loading ? <p>{t('loading')}</p> : <Notice>{copying.error}</Notice>}
+            <footer>
+              <button type="button" onClick={closeCopy}>
+                {t('close')}
+              </button>
+              {!copying.loading && (
+                <button type="button" className="rt-primary" onClick={() => startCopy(copying.run)}>
+                  {t('retry')}
+                </button>
+              )}
+            </footer>
+          </Modal>
+        )
       )}
     </section>
   )

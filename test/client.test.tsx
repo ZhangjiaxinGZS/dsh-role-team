@@ -34,6 +34,7 @@ import { buildCoachPrompt, buildPromoteDebriefPrompt } from '../src/client/coach
 import { rememberNavigation, rememberRoleView } from '../src/client/navigation.js'
 import { DocumentEditor, Documents, EditorBuffers } from '../src/client/roles/DocumentEditor.js'
 import { TeamSetup } from '../src/client/team-setup/TeamSetup.js'
+import { formatCopyTeamTitle } from '../src/client/team-setup/copy-lineup.js'
 import * as briefLength from '../src/shared/brief-length.js'
 import { roleMeta } from '../src/shared/index.js'
 import { parseMarkdown, serializeMarkdown } from '../src/shared/markdown.js'
@@ -63,6 +64,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
     </button>
   ),
   IconEditOutlineRegular: () => null,
+  IconCopyOutlineRegular: () => null,
   IconTrashOutlineRegular: () => null,
   IconArchiveOutlineRegular: () => null,
   IconPlusOutlineRegular: () => null,
@@ -134,7 +136,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   }: {
     anchor: ReactNode
     open: boolean
-    items?: { id: string; type?: string; label?: ReactNode; disabled?: boolean; submenu?: { id: string; label?: ReactNode; disabled?: boolean }[] }[]
+    items?: { id: string; type?: string; label?: ReactNode; disabled?: boolean; danger?: boolean; submenu?: { id: string; label?: ReactNode; disabled?: boolean; danger?: boolean }[] }[]
     children?: ReactNode
     onSelect?: (id: string) => void
   }) => (
@@ -146,7 +148,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
             .filter((i) => i.type !== 'separator' && i.type !== 'label')
             .flatMap((i) => (i.submenu ? i.submenu : [i]))
             .map((i) => (
-              <button key={i.id} role="menuitem" disabled={i.disabled} onClick={() => onSelect?.(i.id)}>
+              <button key={i.id} role="menuitem" disabled={i.disabled} data-danger={i.danger || undefined} onClick={() => onSelect?.(i.id)}>
                 {i.label}
               </button>
             ))}
@@ -577,9 +579,13 @@ it('retries partial team setup without creating a second root and preserves nest
   )
   fireEvent.change(screen.getByLabelText(en.ui.name), { target: { value: 'Alpha' } })
   fireEvent.change(screen.getByPlaceholderText('/workspace/project'), { target: { value: '/project' } })
-  fireEvent.click(screen.getByLabelText('deputy'))
-  fireEvent.click(screen.getByLabelText('staff'))
-  fireEvent.change(screen.getByLabelText('staff · ' + en.ui.parent), { target: { value: 'deputy' } })
+  fireEvent.change(screen.getByLabelText(en.ui.addMember), { target: { value: 'deputy' } })
+  fireEvent.click(screen.getByRole('button', { name: en.ui.add }))
+  fireEvent.change(screen.getByLabelText(en.ui.addMember), { target: { value: 'staff' } })
+  fireEvent.click(screen.getByRole('button', { name: en.ui.add }))
+  const staffParent = screen.getByLabelText('staff · ' + en.ui.parent) as HTMLSelectElement
+  const deputyOption = Array.from(staffParent.options).find((o) => o.textContent?.includes('deputy'))!
+  fireEvent.change(staffParent, { target: { value: deputyOption.value } })
   fireEvent.click(screen.getByText(en.ui.create))
   await screen.findByText('offline')
   fireEvent.click(screen.getByText(en.ui.retry))
@@ -2314,7 +2320,7 @@ it.each(['active', 'archived'] as const)('renames an unselected %s row from eith
     if (via === 'context') fireEvent.contextMenu(screen.getByRole('button', { name }), { clientX: 45, clientY: 80 })
     else fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · ' + name }))
     expect(screen.getAllByRole('menuitem').map(el => el.textContent)).toEqual([
-      en.ui.renameTeam, status === 'active' ? en.ui.archiveTeam : en.ui.deleteTeam,
+      en.ui.renameTeam, en.ui.copyTeamLineup, status === 'active' ? en.ui.archiveTeam : en.ui.deleteTeam,
     ])
     fireEvent.click(screen.getByRole('menuitem', { name: en.ui.renameTeam }))
     const dialog = within(screen.getByRole('dialog', { name: en.ui.renameTeam }))
@@ -4154,4 +4160,510 @@ it.each(['missing', 'rejected', 'throws', 'no codec'])('falls back to a sendable
   expect(input.requestDraftInitialization).toHaveBeenLastCalledWith(binding, { prompt, whenDraftExists: 'replace' })
   expect(nextReviewMention(prompt, 0)).toMatchObject({ label: 'Ops [QA]', runId: 'run-01' })
   if (why === 'no codec') expect(insertReference).not.toHaveBeenCalled()
+})
+
+it('shows copy lineup in active and archived team menus in order without switching the selected team', async () => {
+  const runs = [
+    { runId: 'active-a', title: 'Alpha', status: 'active', rootSessionId: 's-a', leaderSeatId: 'l-a', workspaceCwd: '/a', createdAt: '2026-01-01T00:00:00Z' },
+    { runId: 'active-b', title: 'Beta', status: 'active', rootSessionId: 's-b', leaderSeatId: 'l-b', workspaceCwd: '/b', createdAt: '2026-01-02T00:00:00Z' },
+    { runId: 'archived-c', title: 'Gamma', status: 'archived', rootSessionId: 's-c', leaderSeatId: 'l-c', workspaceCwd: '/c', createdAt: '2026-01-03T00:00:00Z' },
+  ]
+  const teams: Record<string, { run: (typeof runs)[number]; seats: Seat[] }> = {
+    'active-a': { run: runs[0], seats: [{ ...seat('l-a', null), runId: 'active-a', roleId: 'chief', displayName: 'Chief', currentSessionId: 's-a' }] },
+    'active-b': { run: runs[1], seats: [{ ...seat('l-b', null), runId: 'active-b', roleId: 'chief', displayName: 'Chief', currentSessionId: 's-b' }] },
+    'archived-c': {
+      run: runs[2],
+      seats: [
+        { ...seat('l-c', null), runId: 'archived-c', roleId: 'chief', displayName: 'Chief', currentSessionId: 's-c', status: 'archived' },
+        { ...seat('m-c', 'l-c'), runId: 'archived-c', roleId: 'dev', displayName: 'Dev', currentSessionId: 's-mc', status: 'archived' },
+        { ...seat('rem-c', 'l-c'), runId: 'archived-c', roleId: 'qa', displayName: 'Removed QA', currentSessionId: 's-rc', status: 'archived', removedAt: '2026-01-04T00:00:00Z' },
+      ],
+    },
+  }
+  const call = vi.fn(async (method: string, input: { runId?: string }) => {
+    if (method === 'listTeams') return runs
+    if (method === 'getTeam') return teams[input.runId!]
+    if (method === 'getTeamBrief') return null
+    if (method === 'teamSchedules') return []
+    return []
+  })
+  const roles = [
+    { id: 'chief', name: 'Chief', revision: 1 },
+    { id: 'dev', name: 'Dev', revision: 1 },
+    { id: 'qa', name: 'QA', revision: 1 },
+  ]
+  harness(call).mount(<Workbench roles={roles} />)
+  await screen.findByText('stream:s-a')
+  expect(screen.getByRole('button', { name: 'Alpha' }).getAttribute('aria-current')).toBe('page')
+
+  // Active row menu order: Rename -> Copy lineup -> Archive team
+  fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · Beta' }))
+  const activeItems = within(screen.getByRole('menu')).getAllByRole('menuitem')
+  expect(activeItems.map((el) => el.textContent)).toEqual([
+    en.ui.renameTeam,
+    en.ui.copyTeamLineup,
+    en.ui.archiveTeam,
+  ])
+  fireEvent.click(activeItems[1])
+  await waitFor(() =>
+    expect((within(screen.getByRole('dialog', { name: en.ui.copyTeamTitle })).getByLabelText(en.ui.name) as HTMLInputElement).value).toBe('Beta copy'),
+  )
+  const betaDialog = screen.getByRole('dialog', { name: en.ui.copyTeamTitle })
+  // Opening copy modal for unselected Beta must NOT switch away from Alpha.
+  expect(screen.getByRole('button', { name: 'Alpha' }).getAttribute('aria-current')).toBe('page')
+  expect(screen.getByText('stream:s-a')).toBeTruthy()
+  fireEvent.click(within(betaDialog).getByText(en.ui.close))
+  expect(screen.queryByRole('dialog', { name: en.ui.copyTeamTitle })).toBeNull()
+  expect(screen.getByRole('button', { name: 'Alpha' }).getAttribute('aria-current')).toBe('page')
+
+  // Archived row right-click menu order: Rename -> Copy lineup -> Delete permanently (danger)
+  const gammaBtn = screen.getByRole('button', { name: 'Gamma' })
+  fireEvent.contextMenu(gammaBtn.closest('.rt-list-row')!)
+  const archivedItems = within(screen.getByRole('menu')).getAllByRole('menuitem')
+  expect(archivedItems.map((el) => el.textContent)).toEqual([
+    en.ui.renameTeam,
+    en.ui.copyTeamLineup,
+    en.ui.deleteTeam,
+  ])
+  expect(archivedItems[1].getAttribute('data-danger')).toBeNull()
+  expect(archivedItems[2].getAttribute('data-danger')).toBe('true')
+  fireEvent.click(archivedItems[1])
+  // Archived team retains pre-archive formal member Dev while filtering out soft-removed Removed QA.
+  await waitFor(() =>
+    expect(within(screen.getByRole('dialog', { name: en.ui.copyTeamTitle })).getByLabelText('Dev · ' + en.ui.parent)).toBeTruthy(),
+  )
+  const gammaDialog = screen.getByRole('dialog', { name: en.ui.copyTeamTitle })
+  expect(within(gammaDialog).queryByLabelText('QA · ' + en.ui.parent)).toBeNull()
+  expect(screen.getByRole('button', { name: 'Alpha' }).getAttribute('aria-current')).toBe('page')
+})
+
+it('shows copy loading state, handles load failure with retry, and ignores stale responses after close', async () => {
+  const runs = [
+    { runId: 'r1', title: 'Primary', status: 'active', rootSessionId: 's1', leaderSeatId: 'l1', workspaceCwd: '/p', createdAt: '2026-01-01T00:00:00Z' },
+    { runId: 'r2', title: 'Source', status: 'active', rootSessionId: 's2', leaderSeatId: 'l2', workspaceCwd: '/src', createdAt: '2026-01-02T00:00:00Z' },
+  ]
+  let copyCalls = 0
+  let deferred1 = Promise.withResolvers<unknown>()
+  let deferred2 = Promise.withResolvers<unknown>()
+  let deferred3 = Promise.withResolvers<unknown>()
+  const sourceTeam = {
+    run: runs[1],
+    seats: [{ ...seat('l2', null), runId: 'r2', roleId: 'chief', displayName: 'Chief', currentSessionId: 's2' }],
+  }
+  const call = vi.fn(async (method: string, input: { runId?: string }) => {
+    if (method === 'listTeams') return runs
+    if (method === 'getTeam' && input.runId === 'r1') {
+      return { run: runs[0], seats: [{ ...seat('l1', null), runId: 'r1', roleId: 'chief', displayName: 'Chief', currentSessionId: 's1' }] }
+    }
+    if (method === 'getTeam' && input.runId === 'r2') {
+      copyCalls += 1
+      if (copyCalls === 1) return deferred1.promise
+      if (copyCalls === 2) return deferred2.promise
+      return deferred3.promise
+    }
+    if (method === 'getTeamBrief') return null
+    if (method === 'teamSchedules') return []
+    return []
+  })
+  harness(call).mount(<Workbench roles={[{ id: 'chief', name: 'Chief', revision: 1 }]} />)
+  await screen.findByText('stream:s1')
+
+  // 1) Open copy modal -> immediate loading state -> close before resolve -> late response ignored.
+  fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · Source' }))
+  fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: en.ui.copyTeamLineup }))
+  const loadingDialog = screen.getByRole('dialog', { name: en.ui.copyTeamTitle })
+  expect(within(loadingDialog).getByText(en.ui.loading)).toBeTruthy()
+  fireEvent.click(within(loadingDialog).getByText(en.ui.close))
+  expect(screen.queryByRole('dialog', { name: en.ui.copyTeamTitle })).toBeNull()
+  await act(async () => {
+    deferred1.resolve(sourceTeam)
+    await Promise.resolve()
+  })
+  expect(screen.queryByRole('dialog', { name: en.ui.copyTeamTitle })).toBeNull()
+
+  // 2) Reopen -> fail -> error notice + Retry -> succeed and open prefilled form.
+  fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · Source' }))
+  fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: en.ui.copyTeamLineup }))
+  await act(async () => {
+    deferred2.reject(new Error('boom'))
+    await Promise.resolve()
+  })
+  const errDialog = await screen.findByRole('dialog', { name: en.ui.copyTeamTitle })
+  expect(within(errDialog).getByRole('alert').textContent).toBe(en.ui.copyTeamLoadFailed)
+  fireEvent.click(within(errDialog).getByRole('button', { name: en.ui.retry }))
+  await act(async () => {
+    deferred3.resolve(sourceTeam)
+    await Promise.resolve()
+  })
+  await waitFor(() =>
+    expect((within(screen.getByRole('dialog', { name: en.ui.copyTeamTitle })).getByLabelText(en.ui.name) as HTMLInputElement).value).toBe('Source copy'),
+  )
+})
+
+it('prefills copy title with truncation and autofocus selection, filters invalid seats, and handles preset fallback', async () => {
+  const longTitle = 'A'.repeat(170)
+  expect(formatCopyTeamTitle(longTitle, en.ui.copyTeamDefaultName).length).toBeLessThanOrEqual(160)
+  expect(formatCopyTeamTitle(longTitle, zh.ui.copyTeamDefaultName).length).toBeLessThanOrEqual(160)
+
+  const source: { run: any; seats: Seat[] } = {
+    run: {
+      runId: 'src',
+      title: 'Launch Squad',
+      status: 'active',
+      rootSessionId: 's-lead',
+      leaderSeatId: 'lead',
+      workspaceCwd: '/work/launch',
+      agentPreset: 'broken-mode',
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+    seats: [
+      { ...seat('lead', null), runId: 'src', roleId: 'pm', displayName: 'PM' },
+      { ...seat('active-dev', 'lead'), runId: 'src', roleId: 'dev', displayName: 'Dev' },
+      { ...seat('removed-seat', 'lead'), runId: 'src', roleId: 'qa', displayName: 'Removed', status: 'archived', removedAt: '2026-01-02T00:00:00Z' },
+      { ...seat('removing-seat', 'lead'), runId: 'src', roleId: 'qa', displayName: 'Removing', removing: { startedAt: '2026-01-02T00:00:00Z' } },
+      { ...seat('joining-seat', 'lead'), runId: 'src', roleId: 'qa', displayName: 'Joining', joining: true },
+      { ...seat('archived-in-active', 'lead'), runId: 'src', roleId: 'qa', displayName: 'Stale', status: 'archived' },
+    ],
+  }
+  const call = vi.fn().mockResolvedValue({ run: { runId: 'new-1', leaderSeatId: 'new-lead' }, seats: [] })
+  const h = harness(call)
+  h.ui.presets = {
+    list: vi.fn().mockResolvedValue([
+      { id: 'default-mode', label: 'Default Mode', isDefault: true },
+      { id: 'broken-mode', label: 'Broken Mode', isDefault: false, broken: 'missing' },
+    ]),
+    select: vi.fn(),
+  }
+  h.mount(
+    <TeamSetup
+      roles={[
+        { id: 'pm', name: 'PM', revision: 1 },
+        { id: 'dev', name: 'Dev', revision: 1 },
+        { id: 'qa', name: 'QA', revision: 1 },
+      ]}
+      source={source}
+      close={() => {}}
+      onDone={() => {}}
+    />,
+  )
+  const nameInput = screen.getByLabelText(en.ui.name) as HTMLInputElement
+  expect(nameInput.value).toBe('Launch Squad copy')
+  expect(document.activeElement).toBe(nameInput)
+  expect(nameInput.selectionStart).toBe(0)
+  expect(nameInput.selectionEnd).toBe('Launch Squad copy'.length)
+  expect((screen.getByPlaceholderText('/workspace/project') as HTMLInputElement).value).toBe('/work/launch')
+
+  // Only active-dev survives the 5-category filter; broken agentPreset silently falls back to default.
+  expect(screen.getByLabelText('Dev · ' + en.ui.parent)).toBeTruthy()
+  expect(screen.queryByLabelText('QA · ' + en.ui.parent)).toBeNull()
+  await waitFor(() =>
+    expect((screen.getByLabelText(en.ui.agentMode) as HTMLSelectElement).value).toBe('default-mode'),
+  )
+  fireEvent.click(screen.getByRole('button', { name: en.ui.create }))
+  await waitFor(() => expect(call).toHaveBeenCalledWith('createTeam', expect.any(Object)))
+  expect(call.mock.calls[0][1]).toEqual({
+    title: 'Launch Squad copy',
+    workspaceCwd: '/work/launch',
+    roleId: 'pm',
+  })
+  expect(call.mock.calls[1]).toEqual(['addMember', { runId: 'new-1', roleId: 'dev', parentSeatId: 'new-lead' }])
+})
+
+it('supports duplicate roles, 3-level trees, row removal reparenting, and rowKey-based partial retry', async () => {
+  const source: { run: any; seats: Seat[] } = {
+    run: {
+      runId: 'src',
+      title: 'Tree Team',
+      status: 'active',
+      rootSessionId: 's-lead',
+      leaderSeatId: 'lead',
+      workspaceCwd: '/work/tree',
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+    seats: [
+      { ...seat('lead', null), runId: 'src', roleId: 'lead-role', displayName: 'Lead' },
+      { ...seat('dev-a', 'lead'), runId: 'src', roleId: 'dev', displayName: 'Dev A' },
+      { ...seat('dev-b', 'dev-a'), runId: 'src', roleId: 'dev', displayName: 'Dev B' },
+      { ...seat('qa-leaf', 'dev-b'), runId: 'src', roleId: 'qa', displayName: 'QA' },
+      { ...seat('lead-clone', 'lead'), runId: 'src', roleId: 'lead-role', displayName: 'Lead Twin' },
+    ],
+  }
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce({ run: { runId: 'new-tree', leaderSeatId: 'new-lead' }, seats: [] })
+    .mockResolvedValueOnce({ seatId: 'new-dev-a' })
+    .mockResolvedValueOnce({ seatId: 'new-dev-b' })
+    .mockRejectedValueOnce(new Error('transient'))
+    .mockResolvedValueOnce({ seatId: 'new-qa' })
+    .mockResolvedValueOnce({ seatId: 'new-lead-clone' })
+  const done = vi.fn()
+  harness(call).mount(
+    <TeamSetup
+      roles={[
+        { id: 'lead-role', name: 'Lead', revision: 1 },
+        { id: 'dev', name: 'Dev', revision: 1 },
+        { id: 'qa', name: 'QA', revision: 1 },
+      ]}
+      source={source}
+      close={() => {}}
+      onDone={done}
+    />,
+  )
+  // Duplicate role labels are disambiguated with #1 / #2.
+  expect(screen.getByText('Dev #1', { selector: '.rt-member-name' })).toBeTruthy()
+  expect(screen.getByText('Dev #2', { selector: '.rt-member-name' })).toBeTruthy()
+  expect(screen.getByText('Lead', { selector: '.rt-member-name' })).toBeTruthy()
+
+  // First attempt fails on qa-leaf (after dev-a and dev-b succeeded).
+  fireEvent.click(screen.getByRole('button', { name: en.ui.create }))
+  await screen.findByText('transient')
+  expect(screen.getByText(en.ui.partial)).toBeTruthy()
+
+  // Retry must NOT re-add Dev #1 or Dev #2, and must attach QA under Dev #2's new seatId!
+  fireEvent.click(screen.getByRole('button', { name: en.ui.retry }))
+  await waitFor(() => expect(done).toHaveBeenCalledOnce())
+  expect(call.mock.calls.map((c) => c[0])).toEqual([
+    'createTeam',
+    'addMember',
+    'addMember',
+    'addMember',
+    'addMember',
+    'addMember',
+  ])
+  expect(call.mock.calls[1][1]).toEqual({ runId: 'new-tree', roleId: 'dev', parentSeatId: 'new-lead' })
+  expect(call.mock.calls[2][1]).toEqual({ runId: 'new-tree', roleId: 'dev', parentSeatId: 'new-dev-a' })
+  expect(call.mock.calls[4][1]).toEqual({ runId: 'new-tree', roleId: 'qa', parentSeatId: 'new-dev-b' })
+  expect(call.mock.calls[5][1]).toEqual({ runId: 'new-tree', roleId: 'lead-role', parentSeatId: 'new-lead' })
+
+  // Removing an intermediate parent row automatically reattaches its child to the removed row's parent.
+  cleanup()
+  const call2 = vi.fn().mockResolvedValue({ run: { runId: 'r-rem', leaderSeatId: 'lead-2' }, seats: [] })
+  harness(call2).mount(
+    <TeamSetup
+      roles={[
+        { id: 'lead-role', name: 'Lead', revision: 1 },
+        { id: 'dev', name: 'Dev', revision: 1 },
+        { id: 'qa', name: 'QA', revision: 1 },
+      ]}
+      source={source}
+      close={() => {}}
+      onDone={() => {}}
+    />,
+  )
+  fireEvent.click(screen.getByRole('button', { name: en.ui.copyTeamRemoveRow + ' · Dev #2' }))
+  const qaParent = screen.getByLabelText('QA · ' + en.ui.parent) as HTMLSelectElement
+  expect(qaParent.value).toBe('copy-dev-a')
+})
+
+it('skips deleted, unpublished and temporary members in one notice and reattaches their reports', async () => {
+  const source: { run: any; seats: Seat[] } = {
+    run: {
+      runId: 'src-skip',
+      title: 'Skip Squad',
+      status: 'active',
+      rootSessionId: 's-lead',
+      leaderSeatId: 'lead',
+      workspaceCwd: '/work/skip',
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+    seats: [
+      { ...seat('lead', null), runId: 'src-skip', roleId: 'pm', displayName: 'PM' },
+      { ...seat('eng', 'lead'), runId: 'src-skip', roleId: 'dev', displayName: 'Dev' },
+      { ...seat('deleted-mid', 'eng'), runId: 'src-skip', roleId: 'gone', displayName: 'Retired Mid' },
+      { ...seat('qa-under-mid', 'deleted-mid'), runId: 'src-skip', roleId: 'qa', displayName: 'QA' },
+      { ...seat('draft-seat', 'lead'), runId: 'src-skip', roleId: 'draft-role', displayName: 'Draft Role' },
+      { ...seat('temp-seat', 'lead'), runId: 'src-skip', roleId: null, adoptedRoleRev: 0, adoptedMemoryRev: 0, displayName: 'Temp Helper' } as unknown as Seat,
+    ],
+  }
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce({ run: { runId: 'new-skip', leaderSeatId: 'new-lead' }, seats: [] })
+    .mockResolvedValueOnce({ seatId: 'new-eng' })
+    .mockResolvedValueOnce({ seatId: 'new-qa' })
+  harness(call).mount(
+    <TeamSetup
+      roles={[
+        { id: 'pm', name: 'PM', revision: 1 },
+        { id: 'dev', name: 'Dev', revision: 1 },
+        { id: 'qa', name: 'QA', revision: 1 },
+        { id: 'draft-role', name: 'Draft Role', revision: null },
+      ]}
+      source={source}
+      close={() => {}}
+      onDone={() => {}}
+    />,
+  )
+  const expectedNotice =
+    en.ui.copyTeamSkippedMembers
+      .replace('{n}', '3')
+      .replace('{names}', 'Retired Mid, Draft Role, Temp Helper') +
+    ' ' +
+    en.ui.copyTeamReparented
+  expect(screen.getByRole('status').textContent).toBe(expectedNotice)
+  // QA under Retired Mid was reattached to Dev (nearest valid ancestor).
+  expect((screen.getByLabelText('QA · ' + en.ui.parent) as HTMLSelectElement).value).toBe('copy-eng')
+  fireEvent.click(screen.getByRole('button', { name: en.ui.create }))
+  await waitFor(() => expect(call).toHaveBeenCalledTimes(3))
+  expect(call.mock.calls[2][1]).toEqual({ runId: 'new-skip', roleId: 'qa', parentSeatId: 'new-eng' })
+})
+
+it('falls back to eligible lead when original lead is missing, and disables create when no roles exist', async () => {
+  const source: { run: any; seats: Seat[] } = {
+    run: {
+      runId: 'src-lead',
+      title: 'Lead Gone',
+      status: 'active',
+      rootSessionId: 's-lead',
+      leaderSeatId: 'lead',
+      workspaceCwd: '/work/lead-gone',
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+    seats: [
+      { ...seat('lead', null), runId: 'src-lead', roleId: 'retired-lead', displayName: 'Old Chief' },
+      { ...seat('m1', 'lead'), runId: 'src-lead', roleId: 'dev', displayName: 'Dev' },
+    ],
+  }
+  const call = vi.fn()
+  harness(call).mount(
+    <TeamSetup
+      roles={[
+        { id: 'pm', name: 'PM', revision: 1 },
+        { id: 'dev', name: 'Dev', revision: 1 },
+      ]}
+      source={source}
+      close={() => {}}
+      onDone={() => {}}
+    />,
+  )
+  expect(screen.getByRole('status').textContent).toBe(
+    en.ui.copyTeamLeaderMissing.replace('{name}', 'Old Chief'),
+  )
+  expect((screen.getByLabelText(en.ui.leader) as HTMLSelectElement).value).toBe('pm')
+  expect((screen.getByLabelText('Dev · ' + en.ui.parent) as HTMLSelectElement).value).toBe('')
+
+  // Zero eligible roles -> libraryFirst notice and create button disabled.
+  cleanup()
+  harness(call).mount(
+    <TeamSetup
+      roles={[{ id: 'draft', name: 'Draft', revision: null }]}
+      source={source}
+      close={() => {}}
+      onDone={() => {}}
+    />,
+  )
+  expect(screen.getByText(en.ui.libraryFirst)).toBeTruthy()
+  expect((screen.getByRole('button', { name: en.ui.create }) as HTMLButtonElement).disabled).toBe(true)
+})
+
+it('inherits leaderPolicy and available seat models, degrades unavailable models, and switches to the new team', async () => {
+  const runs = [
+    {
+      runId: 'r-curr',
+      title: 'Current',
+      status: 'active',
+      rootSessionId: 's-curr',
+      leaderSeatId: 'l-curr',
+      workspaceCwd: '/curr',
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+    {
+      runId: 'r-src',
+      title: 'Policy Team',
+      status: 'active',
+      rootSessionId: 's-src',
+      leaderSeatId: 'l-src',
+      workspaceCwd: '/src-policy',
+      agentPreset: 'code-mode',
+      leaderPolicy: { mode: 'custom' as const, customText: 'Always review PRs first.' },
+      createdAt: '2026-01-02T00:00:00Z',
+    },
+  ]
+  const srcTeam = {
+    run: runs[1],
+    seats: [
+      { ...seat('l-src', null), runId: 'r-src', roleId: 'pm', displayName: 'PM', selection: { provider: 'openai', model: 'gpt-5', reasoningEffort: 'high' } },
+      { ...seat('dev-ok', 'l-src'), runId: 'r-src', roleId: 'dev', displayName: 'Dev OK', selection: { provider: 'openai', model: 'gpt-5' } },
+      { ...seat('qa-dead', 'l-src'), runId: 'r-src', roleId: 'qa', displayName: 'QA Retired Model', selection: { provider: 'retired', model: 'old-model' } },
+    ],
+  }
+  const createdRun = {
+    runId: 'r-new',
+    title: 'Policy Team copy',
+    status: 'active',
+    rootSessionId: 's-new',
+    leaderSeatId: 'l-new',
+    workspaceCwd: '/src-policy',
+    agentPreset: 'code-mode',
+    leaderPolicy: { mode: 'custom' as const, customText: 'Always review PRs first.' },
+    createdAt: '2026-01-03T00:00:00Z',
+  }
+  let created = false
+  const call = vi.fn(async (method: string, input: any) => {
+    if (method === 'listTeams') return created ? [...runs, createdRun] : runs
+    if (method === 'getTeam') {
+      if (input.runId === 'r-curr') return { run: runs[0], seats: [{ ...seat('l-curr', null), runId: 'r-curr', roleId: 'pm', currentSessionId: 's-curr' }] }
+      if (input.runId === 'r-src') return srcTeam
+      if (input.runId === 'r-new') return { run: createdRun, seats: [{ ...seat('l-new', null), runId: 'r-new', roleId: 'pm', currentSessionId: 's-new' }] }
+    }
+    if (method === 'seatModels') {
+      return [{ provider: 'openai', model: 'gpt-5', name: 'GPT-5', efforts: [{ id: 'high', name: 'High' }] }]
+    }
+    if (method === 'createTeam') {
+      created = true
+      return { run: createdRun, seats: [{ ...seat('l-new', null), runId: 'r-new', roleId: 'pm', currentSessionId: 's-new' }] }
+    }
+    if (method === 'addMember') return { seatId: 'added-' + input.roleId }
+    if (method === 'getTeamBrief') return null
+    if (method === 'teamSchedules') return []
+    return []
+  })
+  const h = harness(call)
+  h.ui.presets = {
+    list: vi.fn().mockResolvedValue([
+      { id: 'default-mode', label: 'Default', isDefault: true },
+      { id: 'code-mode', label: 'Code Mode', isDefault: false },
+    ]),
+    select: vi.fn(),
+  }
+  h.mount(
+    <Workbench
+      roles={[
+        { id: 'pm', name: 'PM', revision: 1 },
+        { id: 'dev', name: 'Dev', revision: 1 },
+        { id: 'qa', name: 'QA', revision: 1 },
+      ]}
+    />,
+  )
+  await screen.findByText('stream:s-curr')
+
+  fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · Policy Team' }))
+  fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: en.ui.copyTeamLineup }))
+  await waitFor(() =>
+    expect((within(screen.getByRole('dialog', { name: en.ui.copyTeamTitle })).getByLabelText(en.ui.agentMode) as HTMLSelectElement).value).toBe('code-mode'),
+  )
+  const dialog = screen.getByRole('dialog', { name: en.ui.copyTeamTitle })
+  expect(within(dialog).getByRole('status').textContent).toBe(
+    en.ui.copyTeamPolicyCarry.replace('{policy}', en.ui.policyCustom),
+  )
+
+  fireEvent.click(within(dialog).getByRole('button', { name: en.ui.create }))
+  await screen.findByText('stream:s-new')
+  expect(screen.getByRole('button', { name: 'Policy Team copy' }).getAttribute('aria-current')).toBe('page')
+
+  const createCall = call.mock.calls.find((c) => c[0] === 'createTeam')!
+  expect(createCall[1]).toEqual({
+    title: 'Policy Team copy',
+    workspaceCwd: '/src-policy',
+    roleId: 'pm',
+    agentPreset: 'code-mode',
+    leaderPolicy: { mode: 'custom', customText: 'Always review PRs first.' },
+    model: { provider: 'openai', model: 'gpt-5', reasoningEffort: 'high' },
+  })
+  const addCalls = call.mock.calls.filter((c) => c[0] === 'addMember')
+  expect(addCalls).toEqual([
+    ['addMember', { runId: 'r-new', roleId: 'dev', parentSeatId: 'l-new', model: { provider: 'openai', model: 'gpt-5' } }],
+    ['addMember', { runId: 'r-new', roleId: 'qa', parentSeatId: 'l-new' }],
+  ])
+  // Must NOT copy briefs or schedules.
+  expect(call.mock.calls.some((c) => c[0] === 'saveTeamBrief' || c[0] === 'createTeamSchedule')).toBe(false)
 })

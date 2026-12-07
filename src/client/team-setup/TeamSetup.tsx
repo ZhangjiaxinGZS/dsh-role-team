@@ -1,4 +1,10 @@
-import { useState } from 'react'
+/**
+ * [INPUT]: 依赖 ../ui.js 的 Modal/PathInput/Notice/useAction/useLoad/useUi，依赖 ./copy-lineup.js 的阵容投影与草稿辅助函数
+ * [OUTPUT]: 对外提供 TeamSetup 弹窗组件与 RoleChoice 类型，支持新建团队、添加成员与复制团队阵容
+ * [POS]: client/team-setup 的建队/加人/复制阵容核心表单组件，被 Workbench.tsx 消费
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+ */
+import { useEffect, useRef, useState } from 'react'
 import {
   Modal,
   PathInput,
@@ -8,69 +14,144 @@ import {
   useUi,
   type Team,
   type Run,
-  type Seat,
 } from '../ui.js'
-export type RoleChoice = { id: string; name: string; revision: number | null }
+import {
+  buildCopyLineupDraft,
+  formatCopyTeamTitle,
+  removeDraftRow,
+  resolveAvailableModel,
+  rowDisplayLabel,
+  type MemberDraftRow,
+  type RoleChoice,
+  type SeatModelOption,
+} from './copy-lineup.js'
+
+export type { RoleChoice } from './copy-lineup.js'
+
 export function TeamSetup({
   roles,
   team,
+  source,
   onDone,
   close,
 }: {
   roles: RoleChoice[]
   team?: Team
+  source?: Team
   onDone: (run: Run) => void
   close: () => void
 }) {
   const { call, presets, t } = useUi(),
     a = useAction(),
-    eligible = roles.filter((r) => r.revision !== null)
-  const [name, setName] = useState(''),
-    [cwd, setCwd] = useState(team?.run.workspaceCwd ?? ''),
-    [leader, setLeader] = useState(eligible[0]?.id ?? '')
-  const [preset, setPreset] = useState('')
+    eligible = roles.filter((r) => r.revision !== null),
+    roleName = (id: string) => eligible.find((r) => r.id === id)?.name ?? id
+  const [initialDraft] = useState(() => (source ? buildCopyLineupDraft(source, roles) : null))
+  const [name, setName] = useState(() =>
+      source ? formatCopyTeamTitle(source.run.title, t('copyTeamDefaultName')) : '',
+    ),
+    [cwd, setCwd] = useState(team?.run.workspaceCwd ?? source?.run.workspaceCwd ?? ''),
+    [leader, setLeader] = useState(() => initialDraft?.leaderRoleId ?? eligible[0]?.id ?? '')
+  const [preset, setPreset] = useState(''),
+    [presetTouched, setPresetTouched] = useState(false)
   const catalog = useLoad('presets', async () => (team ? [] : ((await presets?.list()) ?? [])))
-  const [selected, choose] = useState<string[]>([]),
-    [parents, setParents] = useState<Record<string, string>>({}),
+  const [rows, setRows] = useState<MemberDraftRow[]>(() => initialDraft?.rows ?? []),
+    [addRoleId, setAddRoleId] = useState(() => {
+      const lead = initialDraft?.leaderRoleId ?? eligible[0]?.id ?? ''
+      return eligible.find((r) => r.id !== lead)?.id ?? eligible[0]?.id ?? ''
+    }),
     [parent, setParent] = useState(team?.run.leaderSeatId ?? '')
   const [partial, setPartial] = useState<Team>(),
     [createdSeats, setCreatedSeats] = useState<Record<string, string>>({})
-  const members = selected.filter((id) => id !== leader)
-  const changeLeader = (id: string) => {
-    setLeader(id)
-    setParents({})
+  const rowSeq = useRef(0)
+  const nameRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (!source) return
+    const input = nameRef.current
+    if (!input) return
+    input.focus()
+    input.select()
+  }, [source])
+
+  const sourcePresetValid =
+    !!source?.run.agentPreset &&
+    !!catalog.data?.some((p) => p.id === source.run.agentPreset && !p.broken)
+  const resolvedPreset = presetTouched ? preset : sourcePresetValid ? source!.run.agentPreset! : ''
+  const selectedAddRole = eligible.some((r) => r.id === addRoleId) ? addRoleId : (eligible[0]?.id ?? '')
+  const isZh = /[\u4e00-\u9fff]/.test(t('copyTeamLineup'))
+  const addMemberRow = (roleId: string) => {
+    if (!roleId) return
+    const key = `row-${++rowSeq.current}-${roleId}`
+    setRows((prev) => [...prev, { key, roleId, parentKey: '' }])
   }
+
   const create = async () => {
     if (team) {
       await call('addMember', { runId: team.run.runId, roleId: leader, parentSeatId: parent })
       onDone(team.run)
       return
     }
+    const leaderModel =
+      initialDraft && leader === initialDraft.sourceLeaderRoleId ? initialDraft.leaderModel : undefined
+    const pendingRows = rows.filter((r) => !createdSeats[r.key])
+    const needsModelCheck = (!partial && !!leaderModel) || pendingRows.some((r) => !!r.model)
+    const availableModels: readonly SeatModelOption[] | null = needsModelCheck
+      ? await call('seatModels', {})
+          .then((list) => (Array.isArray(list) ? list : null))
+          .catch(() => null)
+      : null
+    const resolvedLeaderModel = resolveAvailableModel(leaderModel, availableModels)
     const current =
       partial ??
       (await call('createTeam', {
         title: name.trim(),
         workspaceCwd: cwd.trim(),
         roleId: leader,
-        ...(preset && { agentPreset: preset }),
+        ...(resolvedPreset && { agentPreset: resolvedPreset }),
+        ...(initialDraft?.leaderPolicy && { leaderPolicy: initialDraft.leaderPolicy }),
+        ...(resolvedLeaderModel && { model: resolvedLeaderModel }),
       }))
     setPartial(current)
-    const ids = { ...createdSeats, [leader]: current.run.leaderSeatId }
-    for (const roleId of members) {
-      if (ids[roleId]) continue
-      const row = await call('addMember', {
+    const ids = { ...createdSeats }
+    for (const row of rows) {
+      if (ids[row.key]) continue
+      const parentSeatId = (row.parentKey && ids[row.parentKey]) || current.run.leaderSeatId
+      const model = resolveAvailableModel(row.model, availableModels)
+      const added = await call('addMember', {
         runId: current.run.runId,
-        roleId,
-        parentSeatId: ids[parents[roleId]] ?? current.run.leaderSeatId,
+        roleId: row.roleId,
+        parentSeatId,
+        ...(model && { model }),
       })
-      ids[roleId] = row.seatId
+      ids[row.key] = added.seatId
       setCreatedSeats({ ...ids })
     }
     onDone(current.run)
   }
+
+  const skippedNotice = (() => {
+    if (!initialDraft) return ''
+    const { skippedNames, reparented } = initialDraft
+    if (!skippedNames.length && !reparented) return ''
+    const sep = isZh ? '、' : ', '
+    const skipped = skippedNames.length
+      ? t('copyTeamSkippedMembers')
+          .replace('{n}', String(skippedNames.length))
+          .replace('{names}', () => skippedNames.join(sep))
+      : ''
+    if (skipped && reparented) return skipped + (isZh ? '' : ' ') + t('copyTeamReparented')
+    return skipped || t('copyTeamReparented')
+  })()
+
+  const policyNotice = initialDraft?.leaderPolicy
+    ? t('copyTeamPolicyCarry').replace('{policy}', () =>
+        t(initialDraft.leaderPolicy!.mode === 'custom' ? 'policyCustom' : 'policyBalanced'),
+      )
+    : ''
+
   return (
     <Modal
-      title={t(team ? 'addMember' : 'newTeam')}
+      title={t(team ? 'addMember' : source ? 'copyTeamTitle' : 'newTeam')}
       locked={a.busy}
       close={() => (partial ? onDone(partial.run) : close())}
     >
@@ -80,12 +161,28 @@ export function TeamSetup({
           void a.run(create)
         }}
       >
+        {initialDraft?.missingLeaderName !== null && initialDraft?.missingLeaderName !== undefined && eligible.length > 0 && (
+          <p className="rt-copy-notice" role="status">
+            {t('copyTeamLeaderMissing').replace('{name}', () => initialDraft.missingLeaderName!)}
+          </p>
+        )}
+        {skippedNotice && (
+          <p className="rt-copy-notice" role="status">
+            {skippedNotice}
+          </p>
+        )}
+        {policyNotice && (
+          <p className="rt-copy-notice" role="status">
+            {policyNotice}
+          </p>
+        )}
         <fieldset disabled={a.busy || !!partial}>
           {!team && (
             <>
               <label>
                 {t('name')}
                 <input
+                  ref={nameRef}
                   required
                   data-modal-autofocus
                   maxLength={160}
@@ -99,7 +196,7 @@ export function TeamSetup({
           {!eligible.length && <p>{t('libraryFirst')}</p>}
           <label>
             {t(team ? 'role' : 'leader')}
-            <select required value={leader} onChange={(e) => changeLeader(e.target.value)}>
+            <select required value={leader} onChange={(e) => setLeader(e.target.value)}>
               {eligible.map((r) => (
                 <option key={r.id} value={r.id}>
                   {r.name}
@@ -112,8 +209,11 @@ export function TeamSetup({
               {t('agentMode')}
               <select
                 aria-label={t('agentMode')}
-                value={preset || catalog.data.find((p) => p.isDefault)?.id || ''}
-                onChange={(e) => setPreset(e.target.value)}
+                value={resolvedPreset || catalog.data.find((p) => p.isDefault)?.id || ''}
+                onChange={(e) => {
+                  setPreset(e.target.value)
+                  setPresetTouched(true)
+                }}
               >
                 {catalog.data.map((p) => (
                   <option key={p.id} value={p.id} disabled={!!p.broken}>
@@ -138,46 +238,60 @@ export function TeamSetup({
               </select>
             </label>
           ) : (
-            eligible.length > 1 && (
+            eligible.length > 0 && (
               <div className="rt-member-list">
                 <strong>{t('addAnother')}</strong>
-                {eligible
-                  .filter((r) => r.id !== leader)
-                  .map((r) => (
-                    <div key={r.id} className="rt-row">
-                      <label className="rt-check">
-                        <input
-                          type="checkbox"
-                          checked={members.includes(r.id)}
-                          onChange={(e) =>
-                            choose(
-                              e.target.checked
-                                ? [...selected, r.id]
-                                : selected.filter((x) => x !== r.id),
-                            )
-                          }
-                        />
-                        {r.name}
-                      </label>
-                      {members.includes(r.id) && (
-                        <select
-                          aria-label={r.name + ' · ' + t('parent')}
-                          value={
-                            members.slice(0, members.indexOf(r.id)).includes(parents[r.id])
-                              ? parents[r.id]
-                              : leader
-                          }
-                          onChange={(e) => setParents({ ...parents, [r.id]: e.target.value })}
-                        >
-                          {[leader, ...members.slice(0, members.indexOf(r.id))].map((id) => (
-                            <option key={id} value={id}>
-                              {t('parent')} · {eligible.find((r) => r.id === id)?.name}
-                            </option>
-                          ))}
-                        </select>
-                      )}
+                {rows.map((row, index) => {
+                  const label = rowDisplayLabel(rows, index, roleName)
+                  const prevRows = rows.slice(0, index)
+                  const validParentKey = prevRows.some((p) => p.key === row.parentKey) ? row.parentKey : ''
+                  return (
+                    <div key={row.key} className="rt-row rt-member-row">
+                      <span className="rt-member-name">{label}</span>
+                      <select
+                        aria-label={label + ' · ' + t('parent')}
+                        value={validParentKey}
+                        onChange={(e) =>
+                          setRows((prev) =>
+                            prev.map((r) => (r.key === row.key ? { ...r, parentKey: e.target.value } : r)),
+                          )
+                        }
+                      >
+                        <option value="">
+                          {t('parent')} · {roleName(leader)}
+                        </option>
+                        {prevRows.map((p, pIdx) => (
+                          <option key={p.key} value={p.key}>
+                            {t('parent')} · {rowDisplayLabel(rows, pIdx, roleName)}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        aria-label={t('copyTeamRemoveRow') + ' · ' + label}
+                        onClick={() => setRows((prev) => removeDraftRow(prev, row.key))}
+                      >
+                        {t('copyTeamRemoveRow')}
+                      </button>
                     </div>
-                  ))}
+                  )
+                })}
+                <div className="rt-row rt-member-add">
+                  <select
+                    aria-label={t('addMember')}
+                    value={selectedAddRole}
+                    onChange={(e) => setAddRoleId(e.target.value)}
+                  >
+                    {eligible.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button type="button" onClick={() => addMemberRow(selectedAddRole)}>
+                    {t('add')}
+                  </button>
+                </div>
               </div>
             )
           )}

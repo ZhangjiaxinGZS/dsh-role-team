@@ -4231,3 +4231,47 @@ it('loads a promoted role on the next queued turn of the same live agent', async
   expect(identities[0]).toBeDefined()
   expect(identities[0]).toBe(identities[1])
 })
+
+it('creates a team with inherited leaderPolicy and optional leader model selection', async () => {
+  await expect(
+    service.createTeam({
+      title: 'Empty custom policy',
+      roleId,
+      workspaceCwd: cwd,
+      leaderPolicy: { mode: 'custom', customText: '   ' },
+    }),
+  ).rejects.toThrow(/Custom policy text is required/)
+
+  await expect(
+    service.createTeam({
+      title: 'Missing model',
+      roleId,
+      workspaceCwd: cwd,
+      model: { provider: 'missing-provider', model: 'missing-model' },
+    }),
+  ).rejects.toThrow()
+
+  const balanced = await service.createTeam({
+    title: 'Balanced copy',
+    roleId,
+    workspaceCwd: cwd,
+    leaderPolicy: { mode: 'balanced' },
+  })
+  expect(balanced.run.leaderPolicy).toEqual({ mode: 'balanced' })
+  expect((await service.getTeam({ runId: balanced.run.runId })).run.leaderPolicy).toEqual({ mode: 'balanced' })
+
+  const available = await service.seatModels({})
+  const pick = available[0]
+  const custom = await service.createTeam({
+    title: 'Custom copy',
+    roleId,
+    workspaceCwd: cwd,
+    leaderPolicy: { mode: 'custom', customText: 'Delegate code review first.' },
+    ...(pick ? { model: { provider: pick.provider, model: pick.model } } : {}),
+  })
+  expect(custom.run.leaderPolicy).toEqual({ mode: 'custom', customText: 'Delegate code review first.' })
+  if (pick) {
+    const leaderSeat = custom.seats.find((s) => s.seatId === custom.run.leaderSeatId)
+    expect(leaderSeat?.selection).toEqual({ provider: pick.provider, model: pick.model })
+  }
+})
