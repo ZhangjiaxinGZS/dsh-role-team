@@ -3660,30 +3660,39 @@ it('keeps a team active when the native title or workspace registration fails', 
   expect(startupWarnings()).toContain('Could not attach team ' + run.runId)
 })
 
-it('backfills active roots, preserves cold custom titles and tolerates a missing project', async () => {
+it('backfills untitled and legacy-titled active roots, skips prefixed cold roots and tolerates a missing project', async () => {
   const active = (await newTeam('Backfill')).run
-  const titled = (await newTeam('Custom')).run
+  const legacy = (await newTeam('客服')).run
   const archived = (await newTeam('Old')).run
   const absent = join(folder, 'absent')
   await mkdir(absent)
   const missing = (await service.createTeam({ title: 'Missing project', roleId, workspaceCwd: absent })).run
   await ctx.plugin(SessionTitle, titleConfig)
-  await ctx.sessionController.rename({ sessionId: titled.rootSessionId as SessionId, title: 'My project' })
+  await prompt(legacy.rootSessionId, 'BoothFlick V5')
+  expect(await ctx.sessionQuery.readTitle(legacy.rootSessionId as SessionId)).toMatchObject({
+    title: 'BoothFlick V5', source: { kind: 'fallback' },
+  })
+  const zh = (await newTeam('研发')).run
+  const en = (await service.createTeam({ title: 'Support', roleId, workspaceCwd: cwd, locale: 'en' })).run
   await service.archiveTeam({ runId: archived.runId })
   await ctx.fiber.dispose()
   await boot()
   await pluginFiber.dispose()
   const workspace = (await ctx.workspaceRegistry.resolveByPath(cwd))!
-  for (const run of [active, titled, archived]) await workspace.detachSession(run.rootSessionId as SessionId)
+  for (const run of [active, legacy, zh, en, archived]) await workspace.detachSession(run.rootSessionId as SessionId)
   await (await ctx.workspaceRegistry.resolveByPath(absent))!.detachSession(missing.rootSessionId as SessionId)
   await rm(absent, { recursive: true })
   await ctx.plugin(SessionTitle, titleConfig)
   const resolve = vi.spyOn(ctx.sessionController, 'resolveAgent')
   await activateRoleTeam()
-  expect(workspace.sessionIds.slice().sort()).toEqual([active.rootSessionId, titled.rootSessionId].sort())
+  expect(workspace.sessionIds.slice().sort()).toEqual([active, legacy, zh, en].map(run => run.rootSessionId).sort())
   expect((await ctx.sessionQuery.readTitle(active.rootSessionId as SessionId))?.title).toBe('团队 · Backfill')
-  expect((await ctx.sessionQuery.readTitle(titled.rootSessionId as SessionId))?.title).toBe('My project')
-  expect(resolve).not.toHaveBeenCalledWith(titled.rootSessionId)
+  expect((await ctx.sessionQuery.readTitle(legacy.rootSessionId as SessionId))?.title).toBe('团队 · 客服')
+  for (const [run, title] of [[zh, '团队 · 研发'], [en, 'Team · Support']] as const) {
+    expect((await ctx.sessionQuery.readTitle(run.rootSessionId as SessionId))?.title).toBe(title)
+    expect(resolve).not.toHaveBeenCalledWith(run.rootSessionId)
+    expect(ctx.agents.get(run.rootSessionId as SessionId)).toBeUndefined()
+  }
   expect(resolve).not.toHaveBeenCalledWith(archived.rootSessionId)
   expect(service.index.runs.get(missing.runId)?.status).toBe('active')
   expect(startupWarnings()).toContain('Could not attach team ' + missing.runId)

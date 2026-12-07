@@ -43,7 +43,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   HoverCard: ({ anchor }: { anchor: ReactNode }) => <span>{anchor}</span>,
   extractMarkdownPlainText: (markdown: string) => markdown.split('\n')[0].replaceAll('**', ''),
   MarkdownText: ({ text }: { text: string }) => <div data-testid="native-markdown">{text}</div>,
-  IconUsersOutlineRegular: () => <svg />,
+  IconUsersOutlineRegular: ({ size }: { size: number }) => <svg width={size} height={size} />,
   IconSettingsOutlineRegular: () => null,
   IconEllipsisOutlineRegular: () => null,
   Button: ({
@@ -1504,6 +1504,36 @@ function panelHost(initialPanel: string | null = null, teamForRoot?: (id: string
   } as unknown as Context, () => null, teamForRoot)
   return { preview, selectPanel, openSession: services.uiWorkspace.openSession, dispose() { disposers.reverse().forEach(dispose => dispose()) } }
 }
+
+it('decorates only leader rows with the localized team icon without retaining or querying sessions', async () => {
+  const { apply } = await import('../src/client/registration.js')
+  const slot = 'sidebar.session.row.leading'
+  const register = vi.fn()
+  const ctx = {
+    get: vi.fn(), effect: vi.fn(),
+    inject: (deps: string[], mount: (ctx: Context) => void) => {
+      if (deps.includes('remote.roleTeam')) mount(ctx as unknown as Context)
+    },
+    slots: { inject: (name: string, mount: () => void) => { if (name === slot) mount() }, register },
+    sessions: { retain: vi.fn() }, remote: { $mount: vi.fn(), roleTeam: { listTeams: vi.fn() } },
+    locale: { bind: () => (key: keyof typeof en.ui) => en.ui[key] },
+  }
+  await apply(ctx as unknown as Context)
+  expect(register).toHaveBeenCalledOnce()
+  const [options, Badge] = register.mock.calls[0]
+  expect(options).toMatchObject({ name: slot, id: 'role-team-session-badge', order: 5, locale: 'roleTeam' })
+  const t = (key: keyof typeof zh.ui) => zh.ui[key]
+  const row = render(<Badge sessionId="rt-root-alpha" t={t} />)
+  const icon = screen.getByRole('img', { name: '团队' }).querySelector('svg')
+  expect(icon?.getAttribute('width')).toBe('16')
+  expect(icon?.getAttribute('height')).toBe('16')
+  for (const sessionId of ['ordinary', 'rt-child-alpha', 'rt-training-alpha']) {
+    row.rerender(<Badge sessionId={sessionId} t={t} />)
+    expect(row.container.childElementCount).toBe(0)
+  }
+  expect(ctx.sessions.retain).not.toHaveBeenCalled()
+  expect(ctx.remote.roleTeam.listTeams).not.toHaveBeenCalled()
+})
 
 it('opens an active or archived workspace root in the workbench and leaves preview-owned navigation alone', async () => {
   installTestStorage()

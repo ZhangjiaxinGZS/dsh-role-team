@@ -72,16 +72,17 @@ export class NativeTeam {
       if (this.deferredPresets.has(id)) await this.prepareLegacySession(id)
     }
   }
-  async syncLeaderTitle(run: IndexRecord<'team_runs'>, onlyMissing = false) {
+  async syncLeaderTitle(run: IndexRecord<'team_runs'>, backfill = false) {
     const id = run.rootSessionId as SessionId
     const titles = this.ctx.get('sessionTitle')
     if (!titles) return
     try {
       // Titles are log events, not header fields. Check cold logs without opening an Agent.
       const live = this.ctx.agents.get(id)
-      if (onlyMissing && !live && await this.ctx.sessionQuery.readTitle(id)) return
+      const teamPrefix = /^(?:团队|Team) · /
+      if (backfill && !live && teamPrefix.test((await this.ctx.sessionQuery.readTitle(id))?.title ?? '')) return
       const { session } = live ?? await this.root(id)
-      if (!onlyMissing || !titles.get(session))
+      if (!backfill || !teamPrefix.test(titles.get(session)?.title ?? ''))
         titles.rename(session, (run.locale === 'en' ? 'Team · ' : '团队 · ') + run.title)
     } catch (error) {
       this.ctx.logger.warn(`Could not sync the workspace title for ${id}: ${String(error)}`)
