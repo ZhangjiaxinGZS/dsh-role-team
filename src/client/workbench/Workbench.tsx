@@ -758,6 +758,7 @@ function MemberColumn({
           target={sessionTarget(s.currentSessionId, parent?.currentSessionId)}
           defaultPreview={single || s.seatId === team.run.leaderSeatId}
           leaderSessionId={team.run.rootSessionId}
+          workspaceCwd={team.run.workspaceCwd}
           onSelection={refresh}
           readOnly={readOnly}
           seat={s}

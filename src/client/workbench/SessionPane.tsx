@@ -27,6 +27,7 @@ import { SubagentPanel } from './SubagentPanel.js'
 import { useActivity } from './activity.js'
 
 import { SessionCache } from './session-cache.js'
+import { extractDroppedFiles, handleChildFileDrop, isImageOnlyDrop } from './child-file-drop.js'
 
 export type Pane = {
   draftOwner?: string
@@ -36,6 +37,7 @@ export type Pane = {
   chatHint?: string
   seat?: Seat
   leaderSessionId?: string
+  workspaceCwd?: string
   readOnly?: boolean
   onSelection?: () => void
   defaultPreview?: boolean
@@ -110,6 +112,7 @@ function BoundPane({
   draftOwner,
   seat,
   leaderSessionId,
+  workspaceCwd,
   readOnly = false,
   onSelection,
   toolbarActions,
@@ -124,6 +127,9 @@ function BoundPane({
   const id = targetId(target)
   const parent = typeof target === 'string' ? null : target.parentSessionId,
     mode = typeof target === 'string' ? undefined : target.mode
+  const canInterceptDrop = !readOnly && parent !== null && id.startsWith('rt-child-')
+  const [dropNotice, setDropNotice] = useState('')
+  useEffect(() => { setDropNotice('') }, [id])
   useEffect(() => {
     if (reference && defaultPreview) return preview?.setDefault(sessionTarget(id, parent, mode))
   }, [preview, reference, defaultPreview, id, parent, mode])
@@ -201,8 +207,31 @@ function BoundPane({
         onKeyDownCapture={(event) => {
           if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) preparePreview(event)
         }}
+        onDragOverCapture={(event) => {
+          if (!canInterceptDrop) return
+          const types = event.dataTransfer?.types
+          if (types && Array.from(types).includes('Files')) event.preventDefault()
+        }}
+        onDropCapture={(event) => {
+          if (!canInterceptDrop) return
+          const { files, directories } = extractDroppedFiles(event.dataTransfer)
+          if (!files.length || isImageOnlyDrop(files, directories)) return
+          event.preventDefault()
+          event.stopPropagation()
+          setDropNotice('')
+          void handleChildFileDrop({
+            binding: reference.binding,
+            files,
+            directories,
+            workspaceCwd,
+            t,
+          }).then((result) => {
+            if (result.notice && !result.notified) setDropNotice(result.notice)
+          })
+        }}
         aria-label={readOnly ? t('readOnly') : undefined}
       >
+        <Notice>{dropNotice}</Notice>
         <PaneContext.Provider
           value={{
             reference,

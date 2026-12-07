@@ -4231,3 +4231,68 @@ it('loads a promoted role on the next queued turn of the same live agent', async
   expect(identities[0]).toBeDefined()
   expect(identities[0]).toBe(identities[1])
 })
+
+it('serves workspace file references for active child seats via their team root and enforces membership and archive boundaries', async () => {
+  const seen: { agentId: string; cwd?: string; query: string }[] = []
+  ctx.provide('fileReferences', {
+    async list(agent: { id: string; session: { header: { cwd?: string } } }, query: string) {
+      seen.push({ agentId: agent.id, cwd: agent.session.header.cwd, query })
+      return [
+        { path: 'README.md', kind: 'file' as const },
+        { path: 'docs', kind: 'directory' as const },
+      ]
+    },
+  } as never)
+
+  const teamA = await newTeam('File Ref A')
+  const teamB = await newTeam('File Ref B')
+  const childA = await service.addMember({ runId: teamA.run.runId, roleId })
+  const childB = await service.addMember({ runId: teamB.run.runId, roleId })
+  const rootA = ctx.agents.get(teamA.run.rootSessionId as SessionId)!
+  const rootB = ctx.agents.get(teamB.run.rootSessionId as SessionId)!
+  await ctx.subagents.waitForTreeWork(rootA)
+  await ctx.subagents.waitForTreeWork(rootB)
+
+  // Active child seat resolves files through its own team root agent.
+  const listA = await service.teamFileReferences({ sessionId: childA.currentSessionId, query: 'docs/' })
+  expect(listA).toEqual([
+    { path: 'README.md', kind: 'file' },
+    { path: 'docs', kind: 'directory' },
+  ])
+  expect(seen.at(-1)).toEqual({
+    agentId: teamA.run.rootSessionId,
+    cwd: teamA.run.workspaceCwd,
+    query: 'docs/',
+  })
+
+  // Cross-team isolation: childB resolves strictly via teamB's root agent.
+  await service.teamFileReferences({ sessionId: childB.currentSessionId, query: 'src' })
+  expect(seen.at(-1)).toEqual({
+    agentId: teamB.run.rootSessionId,
+    cwd: teamB.run.workspaceCwd,
+    query: 'src',
+  })
+
+  // Leader, training, and unknown sessions return empty without invoking fileReferences.
+  const callsBefore = seen.length
+  const training = await service.openTraining({ roleId })
+  expect(await service.teamFileReferences({ sessionId: teamA.run.rootSessionId, query: '' })).toEqual([])
+  expect(await service.teamFileReferences({ sessionId: training.sessionId, query: '' })).toEqual([])
+  expect(await service.teamFileReferences({ sessionId: 'rt-child-nonexistent', query: '' })).toEqual([])
+  expect(seen).toHaveLength(callsBefore)
+
+  // Resetting a seat invalidates its old generation sessionId while allowing the new generation.
+  const oldSessionId = childA.currentSessionId
+  const reset = await service.resetSeat({ seatId: childA.seatId, generation: 1, handoff: '' })
+  await ctx.subagents.waitForTreeWork(rootA)
+  expect(await service.teamFileReferences({ sessionId: oldSessionId, query: '' })).toEqual([])
+  expect(await service.teamFileReferences({ sessionId: reset.currentSessionId, query: 'README' })).toHaveLength(2)
+
+  // Removed seat and archived team both return empty.
+  await service.removeMember({ runId: teamA.run.runId, seatId: childA.seatId, generation: reset.currentGeneration })
+  await ctx.subagents.waitForTreeWork(rootA)
+  expect(await service.teamFileReferences({ sessionId: reset.currentSessionId, query: '' })).toEqual([])
+
+  await service.archiveTeam({ runId: teamB.run.runId })
+  expect(await service.teamFileReferences({ sessionId: childB.currentSessionId, query: '' })).toEqual([])
+})
