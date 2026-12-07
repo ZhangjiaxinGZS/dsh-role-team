@@ -23,7 +23,7 @@ body:
     attributes:
       label: dsh-role-team Version
       description: Installed plugin version (check DSH Plugins page or `package.json`)
-      placeholder: "0.5.2"
+      placeholder: "0.5.3"
     validations:
       required: true
 

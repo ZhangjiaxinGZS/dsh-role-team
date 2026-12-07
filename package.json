@@ -1,6 +1,6 @@
 {
   "name": "dsh-role-team",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Plain-text Markdown role library, layered scenario-triggered memory, temporary seats, and multi-agent team workbench built on DeepSeek Harness.",
   "type": "module",
   "engines": {

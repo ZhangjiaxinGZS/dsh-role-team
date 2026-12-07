@@ -10,7 +10,7 @@
     <a href="#does-it-actually-pay-off">Benchmarks</a> ·
     <a href="#install-in-1-minute">Install</a> ·
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">Discussions</a> ·
-    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.2">v0.5.2</a>
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.3">v0.5.3</a>
   </p>
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff" alt="npm version" /></a>
@@ -117,8 +117,8 @@ Requirements: **DeepSeek Harness `0.2.2-rc.5` (`0.2.x`)** and **Node.js `24.9+`*
 
 | Status | DeepSeek Harness (`dsh`) | `dsh-role-team` | Node.js | Notes |
 |---|---|---|---|---|
-| **Recommended (Verified)** | **`0.2.2-rc.5`** | **`0.5.2`** | `>= 24.9.0` | Primary build & benchmark target |
-| **Declared Range** | `>= 0.2.2-rc.5 < 0.3.0` | `0.5.2` | `>= 24.9.0` | Declared in `engines.dsh` & `peerDependencies`; accepted by DSH compatibility check |
+| **Recommended (Verified)** | **`0.2.2-rc.5`** | **`0.5.3`** | `>= 24.9.0` | Primary build & benchmark target |
+| **Declared Range** | `>= 0.2.2-rc.5 < 0.3.0` | `0.5.3` | `>= 24.9.0` | Declared in `engines.dsh` & `peerDependencies`; accepted by DSH compatibility check |
 | **Older Hosts** | `< 0.2.2-rc.5` | — | — | Not supported; upgrade DSH to `0.2.2-rc.5+` first |
 | **Upcoming `0.2.3-alpha.*` / `0.3.x`** | Tracking upstream | TBD | `>= 24.9.0` | Compatibility will be updated after upstream API stabilizes |
 
@@ -141,14 +141,14 @@ dsh plugin --profile web add dsh-role-team
 <details>
 <summary>Offline installation (GitHub Release tarball + SHA-256 verification)</summary>
 
-Download `dsh-role-team-0.5.2.tgz` and `SHA256SUMS.txt` from the [v0.5.2 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.2):
+Download `dsh-role-team-0.5.3.tgz` and `SHA256SUMS.txt` from the [v0.5.3 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.3):
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-dsh plugin --profile web add "$PWD/dsh-role-team-0.5.2.tgz"
+dsh plugin --profile web add "$PWD/dsh-role-team-0.5.3.tgz"
 
 # macOS Desktop
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.5.2.tgz"
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.5.3.tgz"
 ```
 
 </details>

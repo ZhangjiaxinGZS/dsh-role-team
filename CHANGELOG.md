@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-07
+
+### Added
+- Active team leaders appear under their project in the sidebar. At startup, existing active teams are attached to their workspace and missing `Team · ` or `团队 · ` title prefixes are restored.
+- Team sessions display a trailing badge alongside the scheduling icon. Select a team session to open its workbench.
+
+### Fixed
+- Workbench settings give the team name and workspace directory a full-width row each. Long paths wrap on narrow screens, with Save and Copy beside their fields.
+
 ### Documentation & Governance
 - Adopted the flat blue-green `R+T` plugin icon (`icon.svg` and 512×512 `icon.png`) and matching monochrome `R+T` sidebar navigation icon (`src/client/registration.tsx`).
 - Added the 5-role Product R&D Starter Role Pack and 10-minute conversational coaching walkthrough under `examples/starter-roles/`.
@@ -167,7 +176,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Multi-column and single-column Team Workspace supporting nested subteams (up to depth 8), `@member` mentions, native shared task boards, team-scoped schedules, per-seat model selection, and durable seat replacement (`resetSeat`).
   - Cross-session tool isolation and physical path fencing verified on both Web and macOS Electron Desktop profiles.
 
-[Unreleased]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.4.7...v0.5.0
