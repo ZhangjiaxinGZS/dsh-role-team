@@ -4232,3 +4232,197 @@ it('navigates phone lists, seat and task sheets, and role details without changi
   expect(screen.getByRole('main').hasAttribute('data-mobile')).toBe(false)
   expect(document.querySelector('.rt-header-actions')).toBeTruthy()
 })
+
+it('coexists @file with @member on child seats, supports directory drill, and skips leader/training sessions', async () => {
+  const { memberSource } = await import('../src/client/workbench/TeamMentions.js')
+  const { teamFileMentionSource, teamFileRule, teamFileSource } = await import('../src/client/workbench/TeamFileMentions.js')
+  const call = vi.fn(async (method: string) => {
+    if (method === 'teamMentionRoster') {
+      return { runId: 'team-1', members: [{ seatId: 'lead', address: 'lead', name: 'Lead', leader: true, duty: 'Plan' }] }
+    }
+    if (method === 'teamFileReferences') {
+      return [
+        { path: 'docs/my spec.md', kind: 'file' },
+        { path: 'src/client', kind: 'directory' },
+      ]
+    }
+    return []
+  })
+  const t = (key: keyof typeof en.ui) => en.ui[key]
+  const members = memberSource(call as Ui['call'], t)
+  const files = teamFileMentionSource(call as Ui['call'], t)
+  expect(members.order).toBeLessThan(files.order ?? 0)
+
+  const req = { signal: new AbortController().signal, query: '', position: 'inline' as const, drilled: false }
+  const child = { sessionId: 'rt-child-1' as import('@deepseek-ai/dsh-session').SessionId }
+  const leader = { sessionId: 'rt-root-1' as import('@deepseek-ai/dsh-session').SessionId }
+  const training = { sessionId: 'rt-training-1' as import('@deepseek-ai/dsh-session').SessionId }
+
+  // Leader, training, and ordinary sessions return empty without calling teamFileReferences.
+  expect(await files.candidates(leader, req)).toEqual([])
+  expect(await files.candidates(training, req)).toEqual([])
+  expect(call).not.toHaveBeenCalledWith('teamFileReferences', expect.anything())
+
+  // Child seat returns both @member and @file candidates.
+  const memberRows = await members.candidates(child, req)
+  const fileRows = await files.candidates(child, req)
+  expect(memberRows).toHaveLength(2)
+  expect(fileRows).toHaveLength(2)
+  expect(fileRows[0]).toMatchObject({ label: 'my spec.md', description: 'docs', icon: 'file', drill: false, section: en.ui.fileMentionGroup })
+  expect(fileRows[1]).toMatchObject({ label: 'client/', description: 'src', icon: 'folder', drill: true })
+
+  // Picking a file with spaces formats a quoted @file mention chip; codec serializes cleanly.
+  const pickFile = await files.onPick({
+    candidate: fileRows[0], session: child, position: 'inline', via: 'enter', action: 'pick', span: { start: 0, end: 1, draftRev: 1 },
+  })
+  expect(pickFile).toEqual({
+    insert: {
+      source: teamFileSource,
+      ref: '@"docs/my spec.md"',
+      label: 'my spec.md',
+      appearance: 'file',
+      clipboardText: '@"docs/my spec.md"',
+    },
+  })
+  const serialized = await files.codec!.serialize('@"docs/my spec.md"', req.signal)
+  expect(serialized).toBe('@"docs/my spec.md"')
+
+  // Drilling into a directory returns continue: true, renders breadcrumbs, and memberSource yields when drilled.
+  const drill = await files.onPick({
+    candidate: fileRows[1], session: child, position: 'inline', via: 'menu', action: 'drill', span: { start: 0, end: 1, draftRev: 1 },
+  })
+  expect(drill).toEqual({ text: '@src/client/', continue: true })
+  expect(await members.candidates(child, { ...req, query: 'src/client/', drilled: true })).toEqual([])
+  const crumbs = files.header?.(child, { query: 'src/client/', drilled: true })
+  expect(crumbs?.map((c) => c.label)).toEqual([en.ui.fileMentionGroup, 'src', 'client'])
+  expect(await files.onPick({
+    candidate: { name: en.ui.fileMentionGroup, value: '' }, session: child, position: 'inline', via: 'menu', action: 'pick', span: { start: 0, end: 12, draftRev: 2 },
+  })).toEqual({ text: '@', continue: true })
+
+  // UserTextRule matches file & directory mentions without catching emails or team mentions.
+  expect(teamFileRule.match('check @"docs/my spec.md" and @src/client/', 0, { read: () => undefined }))
+    .toMatchObject({ data: { path: 'docs/my spec.md', label: 'my spec.md', kind: 'file' } })
+  expect(teamFileRule.match('email test@example.com or @[Lead](role-team:a/b)', 0, { read: () => undefined })).toBeUndefined()
+})
+
+it('handles member pane file drops across pure images, Desktop workspace refs, and Web text/binary guards', async () => {
+  const { CHILD_DROP_MAX_TEXT_BYTES } = await import('../src/client/workbench/child-file-drop.js')
+  const h = harness(vi.fn())
+  const innerDrops: DragEvent[] = []
+  const insertReference = vi.fn((_ref: unknown, _span: unknown) => true)
+  const requestDraftInitialization = vi.fn((_binding: unknown, _opts: { prompt: string; whenDraftExists: string }) => 'applied' as const)
+  const notify = vi.fn((_level: string, _text: string) => {})
+  const focus = vi.fn()
+  let draftRev = 1
+  const editor = {
+    state: { getSnapshot: () => ({ draft: '', draftRev, phase: 'plain' as const, occurrences: [], attachmentIds: [], queue: [] }) },
+    caretSpan: () => ({ start: 0, end: 0 }),
+    insertReference: vi.fn((ref, span) => {
+      insertReference(ref, span)
+      draftRev++
+      return true
+    }),
+    setDraft: vi.fn(),
+    notify,
+    focus,
+  }
+  const input = { for: () => editor, requestDraftInitialization }
+  const origRetain = h.ui.retain
+  h.ui.retain = (target) => {
+    const ref = origRetain(target)
+    ;(ref.binding as unknown as { ctx: unknown }).ctx = { get: (name: string) => (name === 'conversation' ? { input } : undefined) }
+    return ref
+  }
+  h.ui.chat = () => (
+    <div data-testid="inner-chat" onDrop={(e) => { innerDrops.push(e.nativeEvent) }}>
+      inner-chat
+    </div>
+  )
+
+  function dropEvent(files: File[], dirSet = new Set<File>()) {
+    const items = files.map((file) => ({
+      kind: 'file',
+      type: file.type,
+      getAsFile: () => file,
+      webkitGetAsEntry: () => ({ isDirectory: dirSet.has(file) }),
+    }))
+    return { dataTransfer: { files, items, types: ['Files'] } }
+  }
+
+  // Mount active child member pane.
+  const childView = h.mount(
+    <SessionPane
+      target={sessionTarget('rt-child-dev', 'rt-root-alpha')}
+      workspaceCwd="/workspace/alpha"
+      leaderSessionId="rt-root-alpha"
+    />,
+  )
+  const inner = await screen.findByTestId('inner-chat')
+
+  // 1. Pure image drop passes straight through to host InputBar untouched.
+  const png = new File([new Uint8Array([137, 80, 78, 71])], 'shot.png', { type: 'image/png' })
+  fireEvent.drop(inner, dropEvent([png]))
+  expect(innerDrops).toHaveLength(1)
+  expect(insertReference).not.toHaveBeenCalled()
+  expect(notify).not.toHaveBeenCalled()
+
+  // 2. Desktop mode: in-workspace .md & directory insert @file chips; out-of-workspace file is blocked cleanly.
+  const md = new File(['# Spec\n'], 'spec.md', { type: 'text/markdown' })
+  const dir = new File([], 'src', { type: '' })
+  const outside = new File(['secret'], 'secret.md', { type: 'text/markdown' })
+  const pathMap = new Map<File, string>([
+    [md, '/workspace/alpha/docs/spec.md'],
+    [dir, '/workspace/alpha/src'],
+    [outside, '/Users/other/secret.md'],
+    [png, '/Users/other/shot.png'],
+  ])
+  vi.stubGlobal('__DSH_HOST_PATHS__', { pathFor: (file: File) => pathMap.get(file) ?? '' })
+
+  fireEvent.drop(inner, dropEvent([md, dir], new Set([dir])))
+  await waitFor(() => expect(insertReference).toHaveBeenCalledTimes(2))
+  expect(innerDrops).toHaveLength(1) // Intercepted before reaching host InputBar!
+  expect(insertReference.mock.calls[0][0]).toMatchObject({ source: 'role-team-file', ref: '@docs/spec.md', appearance: 'file' })
+  expect(insertReference.mock.calls[1][0]).toMatchObject({ source: 'role-team-file', ref: '@src/', appearance: 'folder' })
+  expect(focus).toHaveBeenCalled()
+
+  // Out-of-workspace file + mixed out-of-workspace image are safely skipped with clear notice.
+  insertReference.mockClear()
+  notify.mockClear()
+  fireEvent.drop(inner, dropEvent([outside, png]))
+  await waitFor(() => expect(notify).toHaveBeenCalledOnce())
+  expect(insertReference).not.toHaveBeenCalled()
+  expect(notify.mock.calls[0][1]).toContain('secret.md')
+  expect(notify.mock.calls[0][1]).toContain('shot.png')
+
+  // 3. Web mode (no __DSH_HOST_PATHS__): .md with nested backticks appends safely fenced block.
+  vi.unstubAllGlobals()
+  requestDraftInitialization.mockClear()
+  notify.mockClear()
+  const webMd = new File(['# Notes\n```ts\nconst x = 1\n```'], 'notes.md', { type: 'text/markdown' })
+  fireEvent.drop(inner, dropEvent([webMd]))
+  await waitFor(() => expect(requestDraftInitialization).toHaveBeenCalledOnce())
+  const appended = (requestDraftInitialization.mock.calls[0] as unknown as [unknown, { prompt: string; whenDraftExists: string }])[1]
+  expect(appended.whenDraftExists).toBe('append')
+  expect(appended.prompt).toContain('[File: notes.md]\n````md\n# Notes')
+  expect(notify).not.toHaveBeenCalled()
+
+  // Web mode binary (NUL byte / pdf) and oversized (>64KB) files are rejected with helpful copy, not image-only error.
+  requestDraftInitialization.mockClear()
+  const pdf = new File([new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x00])], 'report.pdf', { type: 'application/pdf' })
+  const huge = new File(['a'.repeat(CHILD_DROP_MAX_TEXT_BYTES + 1)], 'huge.md', { type: 'text/markdown' })
+  fireEvent.drop(inner, dropEvent([pdf, huge]))
+  await waitFor(() => expect(notify).toHaveBeenCalledOnce())
+  expect(requestDraftInitialization).not.toHaveBeenCalled()
+  expect(notify.mock.calls[0][1]).toContain('report.pdf, huge.md')
+  expect(notify.mock.calls[0][1]).toContain('64KB')
+  childView.unmount()
+
+  // 4. Leader (rt-root-*) pane never intercepts non-image drops.
+  const leaderView = h.mount(
+    <SessionPane target={sessionTarget('rt-root-alpha')} workspaceCwd="/workspace/alpha" />,
+  )
+  const leaderInner = await screen.findByTestId('inner-chat')
+  fireEvent.drop(leaderInner, dropEvent([webMd]))
+  expect(innerDrops).toHaveLength(2)
+  leaderView.unmount()
+})

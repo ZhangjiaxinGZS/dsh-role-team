@@ -79,6 +79,10 @@ export const runtimeMethods = {
       members: z.array(z.strictObject({ seatId: id, name: z.string(), address: z.string(), duty: z.string(), leader: z.boolean() })),
     }).nullable(),
   ],
+  teamFileReferences: [
+    z.strictObject({ sessionId: id, query: z.string().max(1024) }),
+    z.array(z.strictObject({ path: z.string().min(1), kind: z.enum(['file', 'directory']) })),
+  ],
   teamMessageSender: [
     z.strictObject({ sessionId: id, senderId: id.optional(), senderName: id.optional() }),
     z.strictObject({ name: indexRecords.team_seats.shape.displayName.nullable(), fromParent: z.boolean().optional() }).nullable(),

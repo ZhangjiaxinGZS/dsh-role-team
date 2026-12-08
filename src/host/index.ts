@@ -1,4 +1,7 @@
 import { Service, type Context, type Volatile } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-file-reference'
+import type RemoteAccess from '@deepseek-ai/dsh-api-remote-access'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import schema from '@deepseek-ai/schemastery'
 import { ReleaseCheck } from './release-check.js'
@@ -143,6 +146,35 @@ export default class RoleTeamService extends TypertRemoteService implements Role
     const seat = this.index.seats.list().find(s => s.currentSessionId === sessionId && s.status === 'active' && !s.removing)
     if (!seat || this.index.runs.get(seat.runId)?.status !== 'active') return null
     return this.runtime.mentionRoster(seat.runId)
+  }
+
+  @Remote async teamFileReferences({ sessionId, query }: Input<'teamFileReferences'>) {
+    if (!sessionId.startsWith('rt-child-')) return []
+    const seat = this.index.seats.list().find(
+      (s) => s.currentSessionId === sessionId && s.parentSeatId !== null && s.status === 'active' && !s.removing,
+    )
+    if (!seat) return []
+    const run = this.index.runs.get(seat.runId)
+    if (!run || run.status !== 'active') return []
+    const principal = principalOf(this.ctx.invocation)
+    if (principal) {
+      const access = this.ctx.get('remoteAccess') as unknown as RemoteAccess | undefined
+      if (
+        access?.decide({
+          principal,
+          action: 'session/page',
+          resources: [
+            { kind: 'session', id: seat.currentSessionId as SessionId },
+            { kind: 'session', id: run.rootSessionId as SessionId },
+          ],
+        }).kind !== 'allow'
+      )
+        return []
+    }
+    const fileReferences = this.ctx.get('fileReferences')
+    if (!fileReferences) return []
+    const root = await this.runtime.native.root(run.rootSessionId)
+    return fileReferences.list(root, query, new AbortController().signal)
   }
 
   @Remote async teamMessageSender({ sessionId, senderId, senderName }: Input<'teamMessageSender'>) {

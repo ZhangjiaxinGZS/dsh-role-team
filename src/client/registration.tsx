@@ -34,6 +34,7 @@ import { Client, unwrap, type Labels, type Ui } from './ui.js'
 import { observeCompletions } from './workbench/activity.js'
 import { prefillReviewDraft, registerReviewMentions } from './roles/ReviewMentions.js'
 import { registerTeamMentions } from './workbench/TeamMentions.js'
+import { registerTeamFileMentions } from './workbench/TeamFileMentions.js'
 import { registerTeamTrigger } from './workbench/TeamTrigger.js'
 import { registerTeamReportTail } from './workbench/TeamReportTail.js'
 import { registerPreviewWorkspace } from './preview.js'
@@ -144,6 +145,7 @@ function mount(ctx: Context) {
   }
   ctx.inject(['inputTriggers', 'uiConversation'], scope => {
     registerTeamMentions(scope, shared.call, t)
+    registerTeamFileMentions(scope, shared.call, t)
     registerReviewMentions(scope, shared.call, t)
   })
   ctx.inject(['uiSession'], scope => scope.effect(() => observeCompletions(scope.uiSession.sessionStatus)))
