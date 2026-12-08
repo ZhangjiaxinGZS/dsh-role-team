@@ -41,16 +41,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          archive=$(npm pack --ignore-scripts --silent)
-          sha256sum "$archive" > SHA256SUMS.txt
-          gh release create "$RELEASE_TAG" "$archive" SHA256SUMS.txt --verify-tag --generate-notes --title "$RELEASE_TAG"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $RELEASE_TAG already exists; downloading verified release archive."
+            archive="dsh-role-team-$(node -p "require('./package.json').version").tgz"
+            gh release download "$RELEASE_TAG" -p "$archive" -p SHA256SUMS.txt --clobber
+            sha256sum -c SHA256SUMS.txt
+          else
+            archive=$(npm pack --ignore-scripts --silent)
+            sha256sum "$archive" > SHA256SUMS.txt
+            gh release create "$RELEASE_TAG" "$archive" SHA256SUMS.txt --verify-tag --generate-notes --title "$RELEASE_TAG"
+          fi
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
       - name: Publish to npm with provenance
         if: github.ref_type == 'tag' || inputs.tag
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -n "$NODE_AUTH_TOKEN" ]; then
-            npm publish --ignore-scripts --provenance --access public
+            npm publish "$ARCHIVE" --ignore-scripts --provenance --access public
           else
             echo "NPM_TOKEN secret is not configured; skipping npm publish."
           fi
