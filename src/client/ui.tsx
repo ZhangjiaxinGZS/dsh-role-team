@@ -3,6 +3,7 @@ import {
   Modal as NativeModal,
   IconEllipsisOutlineRegular,
   IconEditOutlineRegular,
+  IconCopyOutlineRegular,
   IconTrashOutlineRegular,
   IconArchiveOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -193,9 +194,10 @@ export function Modal({
     </NativeModal>
   )
 }
-type MenuAction = 'deleteRole' | 'renameTeam' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
+type MenuAction = 'deleteRole' | 'renameTeam' | 'copyTeamLineup' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
 const actionIcons = {
   renameTeam: IconEditOutlineRegular,
+  copyTeamLineup: IconCopyOutlineRegular,
   deleteRole: IconTrashOutlineRegular,
   deleteTeam: IconTrashOutlineRegular,
   archiveTeam: IconArchiveOutlineRegular,

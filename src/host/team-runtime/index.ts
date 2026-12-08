@@ -414,16 +414,22 @@ export class TeamRuntime {
     return seat
   }
   async createTeam(input: Input<'createTeam'>) {
-    const cwd = await workspacePath(input.workspaceCwd, this.roles.root)
-    const snap = await this.latest(input.roleId)
+    const parsed = runtimeMethods.createTeam[0].parse(input)
+    const cwd = await workspacePath(parsed.workspaceCwd, this.roles.root)
+    const snap = await this.latest(parsed.roleId)
+    if (parsed.model)
+      await this.native.ctx.llm.resolveCallConfig(
+        parsed.model as Parameters<typeof this.native.ctx.llm.resolveCallConfig>[0],
+      )
     const runId = randomUUID(),
       seatId = randomUUID(),
       rootSessionId = 'rt-root-' + randomUUID()
     await this.index.runs.put({
       runId,
-      title: input.title,
-      locale: input.locale,
-      agentPreset: input.agentPreset,
+      title: parsed.title,
+      locale: parsed.locale,
+      agentPreset: parsed.agentPreset,
+      ...(parsed.leaderPolicy && { leaderPolicy: parsed.leaderPolicy }),
       workspaceCwd: cwd,
       rootSessionId,
       leaderSeatId: seatId,
@@ -431,8 +437,12 @@ export class TeamRuntime {
       createdAt: new Date().toISOString(),
     })
     try {
-      await this.reserve(runId, null, snap, { seatId, sessionId: rootSessionId })
-      await this.native.create(rootSessionId, cwd, input.agentPreset)
+      await this.reserve(runId, null, snap, {
+        seatId,
+        sessionId: rootSessionId,
+        ...(parsed.model && { selection: parsed.model }),
+      })
+      await this.native.create(rootSessionId, cwd, parsed.agentPreset)
       await this.native.enable(rootSessionId)
       const run = await this.index.runs.update(runId, (run) => ({ ...run, status: 'active' }))
       await this.native.syncLeaderTitle(run)
