@@ -35,6 +35,9 @@ export class RoleStore {
   published(roleId: string) {
     return this.current.get(roleId)
   }
+  publishedSummaries() {
+    return Array.from(this.current.values(), ({ role: { meta } }) => ({ name: meta.name, summary: meta.summary }))
+  }
   private watcher?: FSWatcher
   private interval?: NodeJS.Timeout
   private debounce?: NodeJS.Timeout

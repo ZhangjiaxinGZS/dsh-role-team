@@ -31,6 +31,69 @@
       "default": "./dist/remote.js"
     }
   },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "角色团队",
+      "en": "Role Team"
+    },
+    "icon": "team",
+    "contributes": {
+      "composer.strip": [
+        {
+          "id": "pulse",
+          "icon": "team",
+          "text": {
+            "zh": "团队状态",
+            "en": "Team status"
+          },
+          "panel": "workbench"
+        }
+      ],
+      "composer.actions": [
+        {
+          "id": "open-workbench",
+          "label": {
+            "zh": "团队工作台",
+            "en": "Team"
+          },
+          "icon": "team",
+          "effect": {
+            "type": "open",
+            "page": "panel:workbench"
+          }
+        }
+      ],
+      "panels": [
+        {
+          "id": "workbench",
+          "title": {
+            "zh": "团队工作台",
+            "en": "Team Workbench"
+          },
+          "icon": "team",
+          "placement": [
+            "session.tab",
+            "chat.panel"
+          ],
+          "presentation": "sheet"
+        },
+        {
+          "id": "overview",
+          "title": {
+            "zh": "角色团队",
+            "en": "Role Team"
+          },
+          "icon": "team",
+          "placement": [
+            "features",
+            "plugin"
+          ],
+          "presentation": "page"
+        }
+      ]
+    }
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

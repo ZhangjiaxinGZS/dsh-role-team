@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { EventEmitter } from 'node:events'
 import { rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import lockfile from 'proper-lockfile'
@@ -50,6 +51,8 @@ export function briefNotice(brief: TeamBrief | null, english: boolean) {
 }
 
 export class TeamBriefs {
+  readonly changes = new EventEmitter<{ changed: [runId: string] }>()
+
   constructor(private readonly team: TeamRuntime) {}
 
   private async dir(runId: string, create = false) {
@@ -103,6 +106,7 @@ export class TeamBriefs {
 
   private notifyRunning(runId: string, brief: TeamBrief | null) {
     const { ctx } = this.team.native
+    this.changes.emit('changed', runId)
     const agents = ctx.get('agents')
     if (!agents) return
     const { run, seats } = this.team.getTeam(runId)

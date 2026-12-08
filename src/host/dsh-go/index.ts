@@ -1,0 +1,215 @@
+import { randomUUID } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import { z } from 'zod'
+import { BRIEF_UNIT_LIMIT, countBriefUnits } from '../../shared/brief-length.js'
+import { hash } from '../../shared/index.js'
+import type { TeamRuntime } from '../team-runtime/index.js'
+import { available, empty, list, memberPage, scopedTeam, type Team } from './state.js'
+import { directoryKey, directoryTeams, directoryView, webButton } from './directory.js'
+import { feeds } from './feeds.js'
+import { bind, clip, info, words, type Action, type Caps, type Model, type Scope } from './protocol.js'
+
+const target = z.object({ seatId: z.string(), generation: z.number().int().positive() })
+const save = z.object({ runId: z.string().min(1).optional(), expectedHash: hash.nullable(), shownVersion: z.union([hash, z.literal('empty')]), values: z.record(z.string(), z.string()) })
+const stack = (children: Model[], v = 1) => ({ v, type: 'stack', children })
+const section = (label: string, key: string) => [info(label), list(key)]
+const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+
+export function attachDshGo(host: Context, runtime: TeamRuntime) {
+  return host.inject(['dshGo'], scope => registerDshGo(scope, runtime))
+}
+
+function registerDshGo(ctx: Context, runtime: TeamRuntime) {
+  const data = feeds(ctx, runtime)
+  const roster = (scope: Scope) => scopedTeam(runtime, scope)
+  const current = (scope: Scope, seatId: string, generation: number) => {
+    const team = roster(scope)
+    return team?.run.status === 'active' ? team.seats.find(s =>
+      available(s) && s.seatId === seatId && s.currentGeneration === generation) : undefined
+  }
+  type PanelId = 'workbench' | 'overview'
+  function actionTeam(panel: PanelId, scope: Scope, runId?: string) {
+    const local = panel === 'workbench' ? roster(scope) : undefined
+    if (!runId) return local
+    if (local) return
+    return directoryTeams(runtime).find(team => team.run.runId === runId)
+  }
+  const turnOf = (id: string) => {
+    const agent = ctx.agents.get(id as SessionId)
+    return agent && ctx.agents.turnBoundaryOf(agent.session).openTurnStartSeq
+  }
+
+  // confirm sends only {confirmed}; each GET gets its own selection key (feeds are shared across devices).
+  const selections = new Map<string, { panel: PanelId; scopeId?: string; runId?: string; sessionId: string; seatId: string; generation: number; op: string; turn?: number | null; expires: number }>()
+  ctx.effect(() => () => selections.clear())
+  ctx.dshGo.strip('pulse', data('pulse'))
+  function seatControls(team: Team, locale: string) {
+    const t = words(locale)
+    const pageCount = Math.max(1, Math.ceil(team.seats.filter(s => !s.removedAt).length / 50))
+    const children: Model[] = Array.from({ length: Math.min(12, pageCount) }, (_, page) => list(memberPage(page)))
+    children.push(info(bind('memberNote')))
+    if (team.run.status !== 'active') return children
+    const key = randomUUID()
+    const options = team.seats.filter(available).flatMap(s => {
+      const name = clip(s.displayName, 25)
+      return (s.parentSeatId ? ['interrupt', 'reset'] : ['interrupt']).map(op => ({
+        label: (op === 'reset' ? t('重置', 'Reset') : t('打断', 'Stop')) + ' · ' + name,
+        value: [op, s.currentGeneration, s.seatId].join(':'),
+      }))
+    })
+    children.push(info(t('点成员可 @ 提及。要打断当前回合或重置成员，请先选择操作，再确认。重置会新建会话。',
+      'Tap a member to mention them. Select an operation, then confirm. Reset starts a new session.')))
+    let bytes = size(children)
+    for (let i = 0; i < options.length; i += 8) {
+      const group = { type: 'options', id: 'pick:' + key, options: options.slice(i, i + 8) }
+      bytes += size(group) + 1
+      if (children.length >= 26 || bytes > 26 * 1024) {
+        children.push(info(t('更多席位操作请在网页版进行。', 'More seat controls are available on the web.')))
+        break
+      }
+      children.push(group)
+    }
+    children.push({ type: 'confirm', id: 'confirm:' + key, confirmLabel: t('执行所选操作', 'Apply'), cancelLabel: t('取消', 'Cancel') })
+    return children
+  }
+
+  const seatHandler = (panel: PanelId): Action => async (scope, event) => {
+    const t = words(event.locale), key = /^(pick|confirm):([a-f0-9-]{36})$/.exec(event.action ?? '')
+    const stale = { toast: t('请重新选择当前席位与操作。', 'Select the seat and operation again.') }
+    if (!key) return stale
+    const [, action, token] = key
+    if (action === 'pick') {
+      selections.delete(token)
+      const parsed = z.object({ value: z.string() }).safeParse(event.value)
+      const choice = parsed.success && /^(interrupt|reset):(\d+):(.+)$/.exec(parsed.data.value)
+      const explicit = target.extend({ runId: z.string(), sessionId: z.string(), op: z.enum(['reset', 'interrupt']) }).safeParse(event.value)
+      const args = explicit.success ? explicit.data : choice ? {
+        op: choice[1], generation: Number(choice[2]), seatId: choice[3], runId: undefined, sessionId: undefined,
+      } : undefined
+      if (!args) return stale
+      const { op, generation, seatId, runId } = args
+      const team = actionTeam(panel, scope, runId)
+      const seat = team?.run.status === 'active' && team.seats.find(s => available(s) && s.seatId === seatId &&
+        s.currentGeneration === generation && (!explicit.success || s.currentSessionId === args.sessionId))
+      if (!seat || (op === 'reset' && !seat.parentSeatId)) return stale
+      const turn = turnOf(seat.currentSessionId)
+      if (op === 'interrupt' && turn == null) return { toast: t('该席位当前没有活动回合。', 'No active turn for this seat.') }
+      for (const [id, pick] of selections) if (pick.expires < Date.now()) selections.delete(id)
+      if (selections.size >= 128) selections.delete(selections.keys().next().value!)
+      selections.set(token, { panel, scopeId: scope.sessionId, runId, sessionId: seat.currentSessionId, seatId, generation, op, turn, expires: Date.now() + 60_000 })
+      return { toast: clip((op === 'reset' ? t('确认重置', 'Confirm reset') : t('确认打断', 'Confirm stop')) + ' · ' + seat.displayName, 40) }
+    }
+    const pick = selections.get(token)
+    if (!pick || pick.panel !== panel || pick.scopeId !== scope.sessionId) return stale
+    selections.delete(token)
+    if (!z.object({ confirmed: z.literal(true) }).safeParse(event.value).success) return []
+    const selectedSeat = () => {
+      const team = actionTeam(panel, scope, pick.runId)
+      return team?.run.status === 'active' && team.seats.find(s => available(s) && s.seatId === pick.seatId &&
+        s.currentGeneration === pick.generation && s.currentSessionId === pick.sessionId)
+    }
+    const seat = selectedSeat()
+    if (!seat || Date.now() > pick.expires) return stale
+    if (pick.op === 'interrupt') {
+      if (pick.turn == null || turnOf(seat.currentSessionId) !== pick.turn) return stale
+      const id = seat.currentSessionId as SessionId
+      if (seat.parentSeatId) ctx.subagents.interruptByUser(id)
+      else ctx.sessionController.cancel({ sessionId: id })
+      return { toast: t('已请求打断。', 'Interrupt requested.') }
+    }
+    // Reset may outlive the 3-second invoke deadline. Start only after the bridge admits the deferred result.
+    return {
+      pending: true, result: async (signal: AbortSignal) => {
+        signal.throwIfAborted()
+        if (!seat.parentSeatId || !selectedSeat()) return stale
+        try {
+          await runtime.resetSeat({ seatId: seat.seatId, generation: pick.generation, handoff: '' })
+          return { toast: t('席位已重置。', 'Seat reset.') }
+        } catch { return { toast: t('无法重置，请检查席位与下属状态。', 'Check the seat and its descendants.') } }
+      }
+    }
+  }
+  ctx.dshGo.on('workbench', seatHandler('workbench'))
+  ctx.dshGo.on('overview', seatHandler('overview'))
+
+  async function briefFields(team: Team, { locale, components }: Caps) {
+    const t = words(locale)
+    const children: Model[] = [info(bind('text')), info(bind('briefNote'))]
+    if (team.run.status !== 'active' || !components?.includes('form') || !components.includes('textField')) return children
+    const base = await runtime.briefs.read(team.run.runId).catch(() => undefined)
+    if (base === undefined) return children
+    const text = base?.text ?? '', expectedHash = base?.hash ?? null
+    if (Array.from(text).length > 2000 || countBriefUnits(text) > BRIEF_UNIT_LIMIT ||
+      size({ expectedHash, shownVersion: expectedHash ?? 'empty', values: { 'data.form.text': text } }) > 4096)
+      return [...children, info(t('此简报超出手机编辑上限，请使用网页版。', 'This brief exceeds mobile editing limits. Edit it on the web.'))]
+    children.push(info(t('限 1000 字/词、2000 个字符及 4 KiB 提交大小。如有冲突，复制草稿后重新打开简报。',
+      'Up to 1,000 words/CJK units, 2,000 characters and 4 KiB per submission. On conflict, copy your draft and reopen.')),
+      {
+        type: 'form', submit: { id: 'save', args: { expectedHash, shownVersion: bind('version') } }, submitLabel: t('保存', 'Save'),
+        children: [{ type: 'textField', label: t('编辑简报', 'Edit brief'), bind: 'data.form.text', maxLength: 2000, multiline: true, maxLines: 8 }]
+      })
+    return children
+  }
+  const overviewFields = (locale: string) => {
+    const t = words(locale)
+    return [...section(t('活跃团队', 'Active teams'), 'teams'), ...section(t('角色库', 'Roles'), 'roles'), info(bind('overviewNote'))]
+  }
+
+  const saveBrief = (panel: PanelId): Action => async (scope, { value, locale }) => {
+    const t = words(locale), input = save.safeParse(value)
+    const team = input.success && actionTeam(panel, scope, input.data.runId)
+    if (!team || team.run.status !== 'active' || !input.success) throw new Error(t('当前团队或简报版本无效。', 'Invalid team or brief version.'))
+    // A GET may obtain a newly built view before its shared stream has received that revision.
+    if (input.data.shownVersion !== (input.data.expectedHash ?? 'empty'))
+      throw new Error(t('简报已变更，请复制草稿后刷新。', 'Brief changed. Copy your draft and reopen.'))
+    const field = input.data.runId ? 'data.' + directoryKey(input.data.runId) + '.text' : 'data.form.text'
+    const text = input.data.values[field]
+    if (typeof text !== 'string' || Object.keys(input.data.values).length !== 1) throw new Error(t('简报字段无效。', 'Invalid brief field.'))
+    if (Array.from(text).length > 2000 || countBriefUnits(text) > BRIEF_UNIT_LIMIT || size(value) > 4096)
+      throw new Error(t('超出手机简报上限。', 'Brief exceeds mobile limits.'))
+    const result = await runtime.briefs.save(team.run.runId, text, input.data.expectedHash, 'user')
+    // Flutter marks a successful form submission clean, including a toast-only response.
+    // A failed invoke keeps the local draft dirty across subsequent remote data updates.
+    if (!result.ok) throw new Error(t('简报已变更，请复制草稿后刷新。', 'Brief changed. Copy your draft and reopen.'))
+    return [{ toast: t('简报已保存。', 'Brief saved.') }, { refresh: panel }]
+  }
+  const openWeb = () => ({ type: 'open', page: 'web' })
+
+  ctx.dshGo.panel('workbench', {
+    data: data('workbench'),
+    async view(scope, caps) {
+      const { locale, components } = caps, t = words(locale), team = roster(scope)
+      if (!team) return directoryView(runtime, caps)
+      const controls = seatControls(team, locale)
+      const tabs = components?.includes('tabs')
+      const status = tabs && components?.includes('badge') ? { type: 'badge', text: bind('status') } : info(bind('status'))
+      const header = { type: 'row', children: [info(bind('title')), status, info(bind('directory'))] }
+      if (!tabs) return stack([webButton(locale), header, { type: 'stack', children: controls },
+        info(t('简报', 'Brief')), info(bind('text')), info(bind('briefNote')), info(t('任务', 'Tasks')), info(bind('taskSummary'))])
+      return {
+        v: 2, type: 'tabs', items: [
+          { label: t('席位', 'Seats'), children: [header, webButton(locale), ...controls] },
+          { label: t('简报', 'Brief'), children: await briefFields(team, caps) },
+          { label: t('任务', 'Tasks'), children: [info(bind('taskNote')), ...section(t('进行中', 'In progress'), 'in_progress'),
+            ...section(t('待办', 'Pending'), 'pending'), ...section(t('已完成', 'Completed'), 'completed')] },
+          { label: t('总览', 'Overview'), children: overviewFields(locale) },
+        ],
+      }
+    },
+    actions: {
+      mention(scope, { value, locale }) {
+        const args = target.safeParse(value)
+        const seat = args.success && current(scope, args.data.seatId, args.data.generation)
+        return seat ? { insert: '@' + seat.displayName + ' ' } : { toast: empty(locale) }
+      },
+      'open-web': openWeb,
+      save: saveBrief('workbench'),
+    },
+  })
+
+  ctx.dshGo.panel('overview', {
+    data: data('overview'), view: (_scope, caps) => directoryView(runtime, caps),
+    actions: { 'open-web': openWeb, save: saveBrief('overview') },
+  })
+}

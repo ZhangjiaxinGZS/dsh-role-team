@@ -2,6 +2,7 @@ import { Service, type Context, type Volatile } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import schema from '@deepseek-ai/schemastery'
 import { ReleaseCheck } from './release-check.js'
+import { attachDshGo } from './dsh-go/index.js'
 import { TeamRuntime } from './team-runtime/index.js'
 import { NativeTeam } from './team-runtime/native.js'
 import { reviewTeams } from './training/team-review.js'
@@ -110,6 +111,7 @@ export default class RoleTeamService extends TypertRemoteService implements Role
         await runtime.recover()
         await this.roles.rescan()
         await runtime.reattachLive()
+        attachDshGo(host, runtime)
       },
     )
   }
