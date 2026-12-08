@@ -10,7 +10,7 @@
     <a href="#真有用还是烧钱玩具">实测数据</a> ·
     <a href="#1-分钟装上试试">立即安装</a> ·
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">社区讨论</a> ·
-    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.3">v0.5.3</a>
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4">v0.5.4</a>
   </p>
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff&amp;label=npm" alt="npm 版本" /></a>
@@ -117,8 +117,8 @@
 
 | 状态 | DeepSeek Harness（`dsh`） | `dsh-role-team` | Node.js | 说明 |
 |---|---|---|---|---|
-| **推荐组合（已实测）** | **`0.2.2-rc.5`** | **`0.5.3`** | `>= 24.9.0` | 主力开发与评测基准版本 |
-| **声明兼容范围** | `>= 0.2.2-rc.5 < 0.3.0` | `0.5.3` | `>= 24.9.0` | 已写入 `engines.dsh` 与 `peerDependencies`，可通过 DSH 插件安装兼容性校验 |
+| **推荐组合（已实测）** | **`0.2.2-rc.5`** | **`0.5.4`** | `>= 24.9.0` | 主力开发与评测基准版本 |
+| **声明兼容范围** | `>= 0.2.2-rc.5 < 0.3.0` | `0.5.4` | `>= 24.9.0` | 已写入 `engines.dsh` 与 `peerDependencies`，可通过 DSH 插件安装兼容性校验 |
 | **旧版宿主** | `< 0.2.2-rc.5` | — | — | 不支持，请先将 DSH 升级至 `0.2.2-rc.5` 及以上 |
 | **后续 `0.2.3-alpha.*` / `0.3.x`** | 持续跟进上游 | 待适配 | `>= 24.9.0` | 待上游接口稳定后统一发布兼容更新 |
 
@@ -141,14 +141,14 @@ dsh plugin --profile web add dsh-role-team
 <details>
 <summary>离线安装（GitHub Release 压缩包 + SHA-256 校验）</summary>
 
-前往 [v0.5.3 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.3) 下载 `dsh-role-team-0.5.3.tgz` 与 `SHA256SUMS.txt` 后执行：
+前往 [v0.5.4 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4) 下载 `dsh-role-team-0.5.4.tgz` 与 `SHA256SUMS.txt` 后执行：
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-dsh plugin --profile web add "$PWD/dsh-role-team-0.5.3.tgz"
+dsh plugin --profile web add "$PWD/dsh-role-team-0.5.4.tgz"
 
 # macOS Desktop 端
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.5.3.tgz"
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.5.4.tgz"
 ```
 
 </details>

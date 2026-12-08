@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-08
+
+### Added
+- **DSH Go (`dshGo v1`) native Flutter plugin support**: Added optional `ctx.dshGo` host integration and `dshGo` manifest (`pulse` live team status strip, `open-workbench` composer action, unified 4-tab `workbench` sheet for Seats | Brief | Tasks | Overview, and global `overview` page). Outside a team session or in global overview, active teams expand inline via client-local v2 `accordion` panels for seat interrupt/reset, CAS-guarded Team Brief edits, and task summaries—plus a one-tap **Open Web Workbench** (`{ type: "open", page: "web" }`) shortcut into DSH Go's built-in WebView.
+- **Dedicated mobile web layout (`<= 768px`)**: Added a phone-first single-column team card list, full-screen single-seat chat with bottom seat switcher, 85dvh team brief/task/schedule drawer, mobile role library flow, and `data-dsh-adapt="off"` compatibility with `dsh-mobile`.
+- **Member seat `@file` mentions & file drop**: Enabled workspace `@file` autocomplete (with directory drill-down, coexisting below `@member`) and non-image document/code file drops on child member seats (`rt-child-*`)—inserting `@path` chips inside the workspace on Desktop, inlining UTF-8 text/Markdown files up to 64 KB on Web, and passing pure image drops untouched to the host.
+- **One-click copy team lineup**: Added **Copy team lineup** to active and archived team menus to clone a team's formal hierarchy, `leaderPolicy`, and available seat model overrides into a new team draft (filtering temporary/removed/unavailable seats and reparenting surviving subtrees automatically without copying briefs or schedules).
+
+### Fixed
+- Declared `@deepseek-ai/dsh-file-reference` explicitly in `devDependencies` and synchronized `package-lock.json` peer dependency ranges for clean `npm ci` builds.
+
 ## [0.5.3] - 2026-12-07
 
 ### Added
