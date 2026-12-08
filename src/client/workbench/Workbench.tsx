@@ -1,3 +1,4 @@
+import { useMobileStack } from '../mobile.js'
 import { delegationTemplate } from '../../shared/policy.js'
 import type { LeaderPolicy } from '../../shared/index.js'
 import { useTeamTasks, TeamPreview } from './TaskBoard.js'
@@ -9,6 +10,7 @@ import {
   IconEditOutlineRegular,
   IconPanelLeftOutlineRegular,
   IconPlusOutlineRegular,
+  Modal as NativeModal,
   Tooltip,
   HoverCard,
   Menu,
@@ -43,12 +45,14 @@ import { TeamSetup, type RoleChoice } from '../team-setup/TeamSetup.js'
 import { SessionPane, sessionTarget } from './SessionPane.js'
 
 export function Workbench({
-  roles,
+  roles, mobile = false, onLibrary,
   onCoachSeat,
   restore,
   onRestoreHandled,
 }: {
   roles: RoleChoice[]
+  mobile?: boolean
+  onLibrary?: () => void
   onCoachSeat?: (launch: TeamLaunch) => Promise<void>
   restore?: TeamRestore
   onRestoreHandled?: (token: number) => void
@@ -73,6 +77,7 @@ export function Workbench({
       archive.current.open = true
   }), [runs.data])
   const id = selected === '' ? undefined : list.find((r) => r.runId === selected)?.runId ?? active[0]?.runId
+  const { listScreen, setScreen } = useMobileStack(mobile, 'team', !!id)
   const selectedRow = useRef<HTMLButtonElement>(null)
   useLayoutEffect(() => {
     selectedRow.current?.scrollIntoView?.({ block: 'nearest' })
@@ -98,22 +103,33 @@ export function Workbench({
   const listSize = usePaneWidths('teams.list')
   const teamRow = (r: (typeof list)[number]) => {
     const method = r.status === 'active' ? 'archiveTeam' : 'deleteTeam'
+    const select = () => {
+      setRestoreNotice('')
+      setSelected(r.runId)
+      if (mobile) setScreen('team')
+    }
+    const label = <ActivityLabel title={r.title} ids={r.memberSessionIds ?? []} leader={r.rootSessionId} />
     return (
       <MoreMenu key={r.runId} name={r.title} actions={{
         renameTeam: () => setRenaming(r),
         [method]: () => { action.clear(); setConfirm({ run: r, method }) },
       }}>
-        <HoverCard openDelayMs={350} anchor={<button ref={id === r.runId ? selectedRow : undefined} className="rt-team-select" title={r.title}
-          aria-current={id === r.runId ? 'page' : undefined} onClick={() => { setRestoreNotice(''); setSelected(r.runId) }}>
-          <ActivityLabel title={r.title} ids={r.memberSessionIds ?? []} leader={r.rootSessionId} />
-        </button>} content={<TeamPreview run={r} />} />
-        {r.memberCount !== undefined && <small title={t('members')} className="rt-member-count">{r.memberCount}</small>}
+        {mobile ? <button className="rt-mobile-team-card" onClick={select}>
+          {label}
+          <small>{[t(r.status === 'active' ? 'active' : 'archive'), t('members') + ' · ' + (r.memberCount ?? r.memberSessionIds?.length ?? '—'),
+            r.workspaceCwd?.split(/[\\/]/).filter(Boolean).at(-1)].filter(Boolean).join(' · ')}</small>
+          <IconChevronRightOutlineRegular size={16} />
+        </button> : <HoverCard openDelayMs={350} anchor={<button ref={id === r.runId ? selectedRow : undefined} className="rt-team-select" title={r.title}
+          aria-current={id === r.runId ? 'page' : undefined} onClick={select}>
+          {label}
+        </button>} content={<TeamPreview run={r} />} />}
+        {!mobile && r.memberCount !== undefined && <small title={t('members')} className="rt-member-count">{r.memberCount}</small>}
       </MoreMenu>
     )
   }
   return (
     <section className="rt-work">
-      {!collapsed && (
+      {(mobile ? listScreen : !collapsed) && (
         <aside style={paneStyle(listSize.widths.list)} className="rt-team-list rt-list" aria-label={t('teamsList')}>
           <header>
             <h3>{t('teamsList')}</h3>
@@ -123,9 +139,11 @@ export function Workbench({
               aria-label={t('newTeam')}
               onClick={() => setSetup(true)}
             >
-              <IconPlusOutlineRegular size={16} />
+              <IconPlusOutlineRegular size={16} />{mobile && t('newTeam')}
             </button>
           </header>
+          {mobile && <Notice>{runs.error || restoreNotice}</Notice>}
+          {mobile && !active.length && <p>{t(runs.data ? 'emptyTeams' : 'loading')}</p>}
           {active.map(teamRow)}
           {list.some((r) => r.status === 'archived') && (
             <details ref={archive} open={list.some(r => r.runId === selected && r.status === 'archived') || undefined}>
@@ -138,14 +156,15 @@ export function Workbench({
           )}
         </aside>
       )}
-      {!collapsed && <PaneDivider label={t('teamsList')} kind="list" pane="list" resize={listSize.resize} />}
-      <div className="rt-board">
+      {!mobile && !collapsed && <PaneDivider label={t('teamsList')} kind="list" pane="list" resize={listSize.resize} />}
+      {!listScreen && <div className="rt-board">
         <Notice>{runs.error || restoreNotice}</Notice>
         {id ? (
           <TeamBoard
             key={id}
             run={list.find(r => r.runId === id)!}
             roles={roles}
+            mobile={mobile} onBack={() => setScreen('list')} onLibrary={onLibrary}
             toggle={toggle}
             onMembersChanged={runs.refresh}
             onCoachSeat={onCoachSeat}
@@ -154,7 +173,7 @@ export function Workbench({
           />
         ) : (
           <>
-            <div className="rt-controls">{toggle}</div>
+            <div className="rt-controls">{mobile ? <button onClick={() => setScreen('list')}>{t('back')}</button> : toggle}</div>
             <div className="rt-empty">
               <h2>{t(!runs.data ? 'loading' : active.length ? 'selectTeam' : 'emptyTeams')}</h2>
               <button className="rt-primary" onClick={() => setSetup(true)}>
@@ -163,7 +182,7 @@ export function Workbench({
             </div>
           </>
         )}
-      </div>
+      </div>}
       {renaming && <TeamNameForm run={renaming} refresh={runs.refresh} close={() => setRenaming(undefined)} />}
       {confirm && (
         <Modal title={t(confirm.method)} close={() => setConfirm(undefined)} locked={action.busy}>
@@ -200,6 +219,7 @@ export function Workbench({
           close={() => setSetup(false)}
           onDone={(r) => {
             setSelected(r.runId)
+            if (mobile) setScreen('team')
             runs.refresh()
             setSetup(false)
           }}
@@ -230,9 +250,12 @@ function dominantSeat(board: HTMLElement) {
   return winner
 }
 
-function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore, onRestoreHandled }: {
+function TeamBoard({ run, roles, toggle, mobile, onBack, onLibrary, onMembersChanged, onCoachSeat, restore, onRestoreHandled }: {
   run: Run
   roles: RoleChoice[]
+  mobile: boolean
+  onBack(): void
+  onLibrary?: () => void
   toggle: React.ReactNode
   onMembersChanged: () => void
   onCoachSeat?: (launch: TeamLaunch) => Promise<void>
@@ -247,7 +270,7 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
   const [layout, setLayout] = useNavigation('layout'),
     [focus, setFocus] = useState(() => restore?.seatId ?? ''),
     [add, setAdd] = useState(false)
-  const single = layout === 'focus'
+  const single = mobile || layout === 'focus'
   const [drawerOpen, showDrawer] = useState(() => restore?.drawerOpen ?? false)
   const taskButton = useRef<HTMLButtonElement>(null)
   const drawer = useRef<DrawerHandle>(null)
@@ -322,6 +345,7 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
   if (!team.data)
     return (
       <div className="rt-pane-status">
+        {mobile && <button onClick={onBack}>{t('teamsList')}</button>}
         {team.error ? (
           <>
             <Notice>{team.error}</Notice>
@@ -385,6 +409,13 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
       behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
     })
   }
+  function modelTrigger() {
+    const column = board.current?.querySelector<HTMLElement>('.rt-column')
+    if (column?.dataset.seat !== target) return
+    return column.querySelector<HTMLButtonElement>(
+      '[data-member-model] button[aria-haspopup="menu"]:not(:disabled), [data-slot="conversation.input.model"] button[aria-haspopup="menu"]:not(:disabled)',
+    )
+  }
   function changeWidth(value: number | null) {
     defaults.resize({ column: value }, true)
     const overrides = Object.keys(columns.widths)
@@ -393,7 +424,7 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
   return (
     <>
       <Notice>{team.error || coachError}</Notice>
-      <header className="rt-controls">
+      {!mobile && <header className="rt-controls">
         <div className="rt-team-navigation">
           {toggle}
           <strong title={run.title}>{run.title}</strong>
@@ -419,8 +450,9 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
         <button className="rt-icon" title={t('boardSettings')} aria-label={t('boardSettings')} onClick={() => showSettings(true)}>
           <IconSettingsOutlineRegular size={16} />
         </button>
-      </header>
-      <MemberBar seats={seats} active={active} target={target} selected={selected} pickSeat={pickSeat}
+      </header>}
+      <MemberBar mobile={mobile ? { onBack, onLibrary, modelTrigger, onPanel: () => showDrawer(true),
+        onSettings: () => showSettings(true), onAdd: () => setAdd(true), taskButton, activeTaskCount } : undefined} seats={seats} active={active} target={target} selected={selected} pickSeat={pickSeat}
         canCoach={canCoachSeat} hasRole={hasRoleInLibrary} canReset={canResetSeat} canRemove={canRemoveSeat}
         onCoach={(seat) => {
           setCoachError('')
@@ -468,7 +500,7 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
           <TeamNameForm run={run} refresh={onMembersChanged} />
           <WorkspacePathField path={data.run.workspaceCwd} />
         </div>
-        <div className="rt-width-settings">
+        {!mobile && <div className="rt-width-settings">
           <label htmlFor="rt-column-width">{t('columnWidth')} <output htmlFor="rt-column-width">{width} px</output></label>
           <input id="rt-column-width" type="range" min={320} max={960} step={10} value={width}
             onChange={e => changeWidth(e.currentTarget.valueAsNumber)} />
@@ -477,7 +509,7 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
               <button key={key} aria-pressed={width === px} onClick={() => changeWidth(px)}>{t(key)}</button>)}
             <button onClick={() => changeWidth(null)}>{t('restoreWidth')}</button>
           </div>
-        </div>
+        </div>}
         <LeaderPolicySettings key={data.run.runId} run={data.run} refresh={team.refresh} />
       </Modal>}
       <div className="rt-floor">
@@ -531,10 +563,10 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
             ))}
         </div>
         {drawerOpen && <>
-          <PaneDivider kind="drawer" label={t('teamPanel')} pane="drawer" resize={defaults.resize} />
-          <TeamDrawer ref={drawer} team={data} seats={seats} tasks={tasks} width={defaults.widths.drawer}
+          {!mobile && <PaneDivider kind="drawer" label={t('teamPanel')} pane="drawer" resize={defaults.resize} />}
+          <TeamDrawer mobile={mobile} ref={drawer} team={data} seats={seats} tasks={tasks} width={defaults.widths.drawer}
             close={() => { showDrawer(false); taskButton.current?.focus() }}
-            onOwner={id => { setFocus(id); setLayout('focus'); showDrawer(false); taskButton.current?.focus() }} />
+            onOwner={id => { setFocus(id); if (!mobile) setLayout('focus'); showDrawer(false); taskButton.current?.focus() }} />
         </>}
       </div>
       {add && (
@@ -552,7 +584,12 @@ function TeamBoard({ run, roles, toggle, onMembersChanged, onCoachSeat, restore,
     </>
   )
 }
-function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRole, canReset, canRemove, onCoach, onRename, onPromote, onReset, onRemove }: {
+function MemberBar({ mobile, seats, active, target, selected, pickSeat, canCoach, hasRole, canReset, canRemove, onCoach, onRename, onPromote, onReset, onRemove }: {
+  mobile?: {
+    onBack(): void; onLibrary?: () => void; onPanel(): void; onSettings(): void; onAdd(): void
+    modelTrigger(): HTMLButtonElement | undefined | null
+    taskButton: React.RefObject<HTMLButtonElement>; activeTaskCount: number
+  }
   selected?: Seat
   canCoach: (seat: Seat) => boolean
   hasRole: (seat: Seat) => boolean
@@ -565,7 +602,7 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
   onRemove: (seat: Seat) => void
   seats: Seat[]; active: boolean; target: string; pickSeat: (id: string) => void
 }) {
-  const { t } = useUi()
+  const { t, preview } = useUi()
   const chips = useRef<HTMLDivElement>(null)
   const track = useRef<HTMLDivElement>(null)
   const row = useRef<HTMLElement>(null)
@@ -581,11 +618,11 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
   const openSeatId = seatMenuSeatId ?? contextMenu?.seatId
   const menuSeat = seats.find(s => s.seatId === openSeatId && hasSeatActions(s))
   useEffect(() => {
-    if (openSeatId && !menuSeat) {
+    if (openSeatId && !menuSeat && !(mobile && seats.some(s => s.seatId === openSeatId))) {
       setSeatMenuSeatId(undefined)
       setContextMenu(undefined)
     }
-  }, [openSeatId, menuSeat])
+  }, [openSeatId, menuSeat, mobile, seats])
   function renderSeatMenuItems(seat: Seat, close: () => void) {
     const temporary = seat.roleId === null
     const editable = canEditTemporary(seat)
@@ -630,6 +667,7 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
   const buttonSeat = ellipsisSeat ?? selected
   const hasMenu = !!buttonSeat && hasSeatActions(buttonSeat)
   useLayoutEffect(() => {
+    if (mobile) return
     const strip = chips.current!, content = track.current!, bar = row.current!
     const edges = () => {
       strip.toggleAttribute('data-before', strip.scrollLeft > 1)
@@ -659,7 +697,7 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
       strip.removeEventListener('scroll', edges)
       strip.removeEventListener('wheel', wheel)
     }
-  }, [hasMenu])
+  }, [hasMenu, !!mobile])
   useLayoutEffect(() => {
     track.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }, [target, overflow, hasMenu])
@@ -669,6 +707,35 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
     pickSeat(id)
   }
   const menuLabel = buttonSeat ? t('moreActions') + ' · ' + buttonSeat.displayName : ''
+  if (mobile) return <header className="rt-mobile-nav">
+    <button className="rt-icon" aria-label={t('teamsList')} onClick={mobile.onBack}>←</button>
+    <button className="rt-seat-switch" aria-label={t('switchSeat') + (selected ? ' · ' + selected.displayName : '')} aria-haspopup="dialog" aria-expanded={picker}
+      onClick={() => showPicker(true)}>
+      {selected && <SeatLabel seat={selected} active={active} />}<IconChevronDownOutlineRegular size={14} />
+    </button>
+    <button className="rt-icon rt-mobile-tasks" ref={mobile.taskButton} title={t('teamPanel')} aria-label={t('teamPanel')}
+      aria-haspopup="dialog" onClick={mobile.onPanel}>
+      <IconFlatListOutlineRegular size={18} />{mobile.activeTaskCount > 0 && <small>{mobile.activeTaskCount}</small>}
+    </button>
+    <Menu open={!!seatMenuSeatId} portal autoFocus align="end" onClose={() => setSeatMenuSeatId(undefined)}
+      anchor={<button className="rt-icon" aria-label={t('moreActions')} aria-haspopup="menu" aria-expanded={!!seatMenuSeatId}
+        onClick={() => setSeatMenuSeatId(seatMenuSeatId ? undefined : target)}><IconEllipsisOutlineRegular size={18} /></button>}>
+      {active && seatMenuSeatId && <MenuItemButton disabled={seatMenuSeatId !== target || !mobile.modelTrigger()}
+        onSelect={() => { const trigger = mobile.modelTrigger(); setSeatMenuSeatId(undefined); trigger?.click() }}>
+        {t('chooseModel')}</MenuItemButton>}
+      {menuSeat && renderSeatMenuItems(menuSeat, () => setSeatMenuSeatId(undefined))}
+      <MenuItemButton onSelect={() => { setSeatMenuSeatId(undefined); mobile.onSettings() }}>{t('boardSettings')}</MenuItemButton>
+      {preview && <MenuItemButton disabled={preview.state() === 'unavailable'} onSelect={() => { setSeatMenuSeatId(undefined); preview.toggle() }}>
+        {t(preview.state() === 'open' ? 'closePreview' : 'openPreview')}</MenuItemButton>}
+      <MenuItemButton onSelect={() => { setSeatMenuSeatId(undefined); mobile.onLibrary?.() }}>{t('library')}</MenuItemButton>
+    </Menu>
+    {picker && <NativeModal open title={t('members')} closeLabel={t('close')} onClose={() => showPicker(false)}
+      className="rt-modal rt-mobile-sheet" contentClassName="rt-modal-content">
+      <div className="rt-mobile-seats">{seats.map(s => <button key={s.seatId} aria-pressed={s.seatId === target}
+        onClick={() => select(s.seatId)}><SeatLabel seat={s} active={active} showUnread /></button>)}</div>
+      {active && <button className="rt-primary" onClick={() => { showPicker(false); mobile.onAdd() }}>{t('addMember')}</button>}
+    </NativeModal>}
+  </header>
   return (
     <nav ref={row} className="rt-member-bar" aria-label={t('members')}>
       <div className="rt-chips" ref={chips}>
@@ -714,7 +781,7 @@ function MemberBar({ seats, active, target, selected, pickSeat, canCoach, hasRol
     </nav>
   )
 }
-function SeatLabel({ seat, active }: { seat: Seat; active: boolean }) {
+function SeatLabel({ seat, active, showUnread }: { seat: Seat; active: boolean; showUnread?: boolean }) {
   const { t } = useUi()
   const status = useActivity(active ? [seat.currentSessionId] : [], '', false)
   const leader = seat.parentSeatId === null
@@ -723,7 +790,7 @@ function SeatLabel({ seat, active }: { seat: Seat; active: boolean }) {
     <span className="rt-seat-name" data-unread={status === 'seatUnread' || undefined} title={seat.displayName}>{seat.displayName}</span>
     {seat.roleId === null && <small className="rt-temp-badge">{t('temporarySeat')}</small>}
     {leader && <span className="rt-lead-badge">{t('leader')}</span>}
-    {leader && status === 'seatUnread' && <span className="rt-seat-dot" data-status="seatUnread" aria-hidden />}
+    {(leader || showUnread) && status === 'seatUnread' && <span className="rt-seat-dot" data-status="seatUnread" aria-hidden />}
   </>
 }
 function MemberColumn({

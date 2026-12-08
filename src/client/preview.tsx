@@ -16,6 +16,7 @@ export function registerPreviewWorkspace(ctx: Context, Main: ComponentType<Works
   teamForRoot?: (sessionId: string) => Promise<string | undefined>): WorkspacePreview {
   const content = document.createElement('div')
   content.className = 'rt-workspace-host'
+  content.dataset.dshAdapt = 'off'
   const listeners = new Set<() => void>()
   const notify = () => {
     for (const listener of listeners) listener()
@@ -66,7 +67,7 @@ export function registerPreviewWorkspace(ctx: Context, Main: ComponentType<Works
     queueMicrotask(notify)
   }
   function Center() {
-    return <div className="rt-workspace-host" ref={attach} />
+    return <div className="rt-workspace-host" data-dsh-adapt="off" ref={attach} />
   }
   function Workspace(props: WorkspaceProps) {
     return useSyncExternalStore(subscribe, attached) ? createPortal(<Main {...props} />, content) : null

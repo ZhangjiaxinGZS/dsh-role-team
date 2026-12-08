@@ -1,6 +1,7 @@
 import { useState, useSyncExternalStore } from 'react'
 
 type Navigation = {
+  mobileScreen: 'list' | 'team' | 'role'
   page: 'teams' | 'library'
   role: string
   layout: 'columns' | 'focus'
@@ -8,10 +9,11 @@ type Navigation = {
 }
 
 type RoleView = 'chatOnly' | 'splitView' | 'settingsOnly'
-const defaults: Navigation = { page: 'teams', role: '', team: null, layout: 'columns' }
+const defaults: Navigation = { mobileScreen: 'list', page: 'teams', role: '', team: null, layout: 'columns' }
 const memory = new Map<string, string>()
 
 function read(key: string) {
+  if (key === 'mobileScreen') return memory.get(key)
   try {
     return localStorage.getItem('dsh.roleTeam.navigation.' + key) ?? memory.get(key)
   } catch {
@@ -21,6 +23,7 @@ function read(key: string) {
 
 function remember(key: string, value: string) {
   memory.set(key, value)
+  if (key === 'mobileScreen') return
   try {
     localStorage.setItem('dsh.roleTeam.navigation.' + key, value)
   } catch {
@@ -51,6 +54,7 @@ const workspaceTeamListeners = new Set<(runId: string) => void>()
 
 export function openWorkspaceTeam(runId: string) {
   remember('team', runId)
+  remember('mobileScreen', 'team')
   rememberNavigation('page', 'teams')
   for (const listener of workspaceTeamListeners) listener(runId)
 }

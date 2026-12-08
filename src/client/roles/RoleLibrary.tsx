@@ -1,9 +1,10 @@
+import { useMobileStack } from '../mobile.js'
 import { PaneDivider, paneStyle, usePaneWidths } from '../PaneDivider.js'
 import { rememberRoleView, useNavigation, useRoleView } from '../navigation.js'
 import { duplicateRoleName, roleNameKey, type ModelChoice, type PermissionPresetId } from '../../shared/index.js'
 import { useContext, useEffect, useRef, useState } from 'react'
 import type { Diagnostic } from '../../shared/index.js'
-import { Button, IconChevronLeftOutlineRegular, IconCloseOutlineRegular, IconPlusOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconChevronLeftOutlineRegular, IconChevronRightOutlineRegular, IconCloseOutlineRegular, IconPlusOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { MoreMenu, Modal, Notice, useAction, useLoad, useUi, type Training } from '../ui.js'
 import type { CoachReturn } from '../coach-roundtrip.js'
 import type { RoleChoice } from '../team-setup/TeamSetup.js'
@@ -15,12 +16,13 @@ import { ActivityLabel } from '../workbench/ActivityLabel.js'
 import { SessionCache } from '../workbench/session-cache.js'
 export type LibraryRole = RoleChoice & { error?: Diagnostic | null; empty?: boolean; trainingSessionIds?: string[]; latestTraining?: Training }
 export function RoleLibrary({
-  roles: catalog,
+  roles: catalog, mobile = false,
   changed,
   coachReturn,
   onReturnToTeam,
   onClearReturn,
 }: {
+  mobile?: boolean
   roles: LibraryRole[]
   changed: () => void
   coachReturn?: CoachReturn
@@ -40,6 +42,10 @@ export function RoleLibrary({
     id = active?.id
   const sessions = useContext(SessionCache)
   const guard = useRef<ProfileGuard['current']>(null)
+  const { listScreen, setScreen } = useMobileStack(mobile, 'role', !!id)
+  useEffect(() => {
+    if (mobile && !id && !listScreen) setScreen('list')
+  }, [mobile, id, listScreen])
   const listSize = usePaneWidths('roles.list')
   const nameTaken = (name: string, except?: string) =>
     roles.some((r) => r.id !== except && roleNameKey(r.name) === roleNameKey(name))
@@ -49,7 +55,7 @@ export function RoleLibrary({
   return (
     <section className="rt-library">
       <div className="rt-library-grid">
-        <aside style={paneStyle(listSize.widths.list)} className="rt-rolelist rt-list" aria-label={t('rolesList')}>
+        {(!mobile || listScreen) && <aside style={paneStyle(listSize.widths.list)} className="rt-rolelist rt-list" aria-label={t('rolesList')}>
           <header>
             <h3>{t('rolesList')}</h3>
             <button
@@ -58,7 +64,7 @@ export function RoleLibrary({
               title={t('newRole')}
               onClick={() => setModal('create')}
             >
-              <IconPlusOutlineRegular size={16} />
+              <IconPlusOutlineRegular size={16} />{mobile && t('newRole')}
             </button>
           </header>
           {roles.map((r) => (
@@ -67,26 +73,30 @@ export function RoleLibrary({
                 title={r.name}
                 aria-current={id === r.id ? 'page' : undefined}
                 onClick={() => {
+                  if (id === r.id && mobile) setScreen('role')
                   if (id !== r.id)
                     leaveProfile(guard, {
                       kind: 'switch',
                       proceed: () => {
                         onClearReturn?.()
                         setRole(r.id)
+                        if (mobile) setScreen('role')
                       },
                     })
                 }}
               >
                 <ActivityLabel title={r.name} ids={r.trainingSessionIds ?? []} />
+                {mobile && <IconChevronRightOutlineRegular size={16} />}
               </button>
               <MoreMenu name={r.name} actions={{ deleteRole: () => setDeleting(r) }} />
             </div>
           ))}
-        </aside>
-        <PaneDivider label={t('rolesList')} kind="list" pane="list" resize={listSize.resize} />
-        {id ? (
+          {listScreen && !roles.length && <p>{t('emptyRoleHint')}</p>}
+        </aside>}
+        {!mobile && <PaneDivider label={t('rolesList')} kind="list" pane="list" resize={listSize.resize} />}
+        {!listScreen && (id ? (
           <RoleDetail
-            key={id}
+            key={id} mobile={mobile} back={() => setScreen('list')}
             id={id}
             active={active}
             guard={guard}
@@ -101,7 +111,7 @@ export function RoleLibrary({
             <h2>{t('emptyRoles')}</h2>
             <p>{t('emptyRoleHint')}</p>
           </div>
-        )}
+        ))}
       </div>
       {deleting && (
         <DeleteRole
@@ -139,6 +149,7 @@ export function RoleLibrary({
             setCreated({ id, name, revision: result.status.publishedRevision, empty: true })
             onClearReturn?.()
             setRole(id)
+            if (mobile) setScreen('role')
             changed()
             setModal('')
           }}
@@ -148,7 +159,7 @@ export function RoleLibrary({
   )
 }
 function RoleDetail({
-  id,
+  id, mobile, back,
   active,
   guard,
   nameTaken,
@@ -158,6 +169,8 @@ function RoleDetail({
   onClearReturn,
 }: {
   id: string
+  mobile: boolean
+  back(): void
   nameTaken: (name: string) => boolean
   guard: ProfileGuard
   active?: LibraryRole
@@ -168,7 +181,9 @@ function RoleDetail({
 }) {
   const { t, call } = useUi()
   const sessions = useContext(SessionCache)
-  const [view, setView] = useRoleView(id, Boolean(coachReturn))
+  const [desktopView, setView] = useRoleView(id, Boolean(coachReturn))
+  const [profile, setProfile] = useState(false)
+  const view = mobile ? (profile ? 'settingsOnly' : 'chatOnly') : desktopView
   const profileSize = usePaneWidths('roles.settings')
   const training = useLoad(id, () => call('openTraining', { roleId: id }), 2400)
   const listed = active?.latestTraining
@@ -199,7 +214,7 @@ function RoleDetail({
       >
         {t('newTraining')}
       </Button>
-      {view === 'chatOnly' && <Button size="sm" variant="outline" onClick={() => setView('splitView')}>{t('card')}</Button>}
+      {!mobile && view === 'chatOnly' && <Button size="sm" variant="outline" onClick={() => setView('splitView')}>{t('card')}</Button>}
     </div>
   )
   const updatedRevision =
@@ -208,6 +223,14 @@ function RoleDetail({
       : null
   return (
     <div className="rt-detail">
+      {mobile && <header className="rt-mobile-nav">
+        <button className="rt-icon" aria-label={t('rolesList')}
+          onClick={() => leaveProfile(guard, { kind: 'switch', proceed: back })}>←</button>
+        <strong>{active?.name}</strong>
+        <button aria-pressed={profile} onClick={() => leaveProfile(guard, {
+          kind: 'switch', proceed: () => setProfile(!profile),
+        })}>{t(profile ? 'training' : 'card')}</button>
+      </header>}
       {coachReturn && onReturnToTeam && (
         <div className="rt-coach-return">
           <button
@@ -293,8 +316,8 @@ function RoleDetail({
           changed={changed}
           nameTaken={nameTaken}
           fullscreen={view === 'settingsOnly'}
-          toggleSize={() => setView(view === 'settingsOnly' ? 'splitView' : 'settingsOnly')}
-          collapse={() => setView('chatOnly')}
+          toggleSize={mobile ? undefined : () => setView(view === 'settingsOnly' ? 'splitView' : 'settingsOnly')}
+          collapse={mobile ? undefined : () => setView('chatOnly')}
         />
       </div>
     </div>

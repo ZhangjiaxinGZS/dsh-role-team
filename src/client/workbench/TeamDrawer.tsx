@@ -1,4 +1,4 @@
-import { IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconCloseOutlineRegular, useModalLayer } from '@deepseek-ai/dsh-client-ui-primitives'
 import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useRef, useState } from 'react'
 import { useUi, type Seat, type Team } from '../ui.js'
 import { paneStyle } from '../PaneDivider.js'
@@ -19,12 +19,13 @@ function initialTab(): Tab {
 
 export interface DrawerHandle { requestClose(): void; requestLeave(action: () => void): void }
 export const TeamDrawer = forwardRef<DrawerHandle, {
-  team: Team; seats: Seat[]; tasks: ReturnType<typeof useTeamTasks>; width?: number; close(): void; onOwner(id: string): void
-}>(function TeamDrawer({ team, seats, tasks, width, close, onOwner }, ref) {
+  mobile?: boolean; team: Team; seats: Seat[]; tasks: ReturnType<typeof useTeamTasks>; width?: number; close(): void; onOwner(id: string): void
+}>(function TeamDrawer({ mobile, team, seats, tasks, width, close, onOwner }, ref) {
   const { t } = useUi()
   const id = useId()
   const [tab, setTab] = useState(initialTab)
   const guard = useRef<BriefGuard>(null)
+  const panel = useRef<HTMLElement>(null)
   const tabList = useRef<HTMLDivElement>(null)
   const available = team.capabilities?.schedules !== false
   const schedules = useTeamSchedules(team.run.runId, available)
@@ -33,6 +34,7 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
 
   const leave = useCallback((action: () => void) => guard.current ? guard.current(action) : action(), [])
   const requestClose = useCallback(() => leave(close), [leave, close])
+  useModalLayer(panel, !!mobile, requestClose)
   useImperativeHandle(ref, () => ({ requestClose, requestLeave: leave }), [requestClose, leave])
   useEffect(() => {
     tabList.current?.querySelector<HTMLButtonElement>('[aria-selected=true]')?.focus()
@@ -56,7 +58,7 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
       tabList.current?.querySelector<HTMLButtonElement>(`[data-tab="${next}"]`)?.focus()
     })
   }
-  return <aside className="rt-team-drawer" style={paneStyle(width)} aria-label={t('teamPanel')}>
+  return <><aside ref={panel} role={mobile ? 'dialog' : undefined} aria-modal={mobile || undefined} className="rt-team-drawer" style={paneStyle(width)} aria-label={t('teamPanel')}>
     <header><div className="rt-segment" role="tablist" aria-label={t('teamPanel')} ref={tabList}>
       {tabs.map((key, i) => <button key={key} role="tab" data-tab={key} id={id + key} aria-controls={id + '-page'} aria-selected={key === tab} tabIndex={key === tab ? 0 : -1}
         onClick={() => select(key)} onKeyDown={e => {
@@ -70,5 +72,5 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
       {tab === 'tasks' && <TaskBoard embedded state={tasks} seats={seats} allSeats={team.seats} onOwner={onOwner} close={close}/>}
       {tab === 'schedules' && <SchedulePanel runId={team.run.runId} active={team.run.status === 'active'} available={available} tasks={schedules}/>}
     </div>
-  </aside>
+  </aside>{mobile && <div aria-hidden="true" className="rt-mobile-mask" onClick={requestClose} />}</>
 })

@@ -26,6 +26,7 @@ import type {} from '@deepseek-ai/dsh-subagent/client'
 import { SubagentPanel } from './SubagentPanel.js'
 import { useActivity } from './activity.js'
 
+import { useIsMobile } from '../mobile.js'
 import { SessionCache } from './session-cache.js'
 
 export type Pane = {
@@ -137,10 +138,11 @@ function BoundPane({
       preview?.activate(target)
     }
   }
+  const mobile = useIsMobile()
   const container = useRef<HTMLElement>(null)
   useEffect(() => {
     const pane = container.current
-    if (!focusOnOpen || !reference || !pane) return
+    if (mobile || !focusOnOpen || !reference || !pane) return
     const focusEditor = () => {
       const editor = pane.querySelector<HTMLElement>('[data-composer-input]')
       if (!editor) return false
@@ -163,7 +165,7 @@ function BoundPane({
     })
     observer.observe(pane, { childList: true, subtree: true })
     return () => observer.disconnect()
-  }, [focusOnOpen, reference])
+  }, [focusOnOpen, reference, mobile])
   useEffect(() => {
     if (!reference || !onToolResult) return
     const source = reference.binding.eventSource
@@ -252,8 +254,10 @@ export function SessionChat(
   const tabs = props
     .useConversationViews((views) => views)
     .filter((view) => view.id === 'chat' || view.id === 'trajectory')
+  const mobile = useIsMobile()
   const catalog = props.useProjection('subagentCatalog')
   const children = formalSessionIds && Array.isArray(catalog) ? catalog.filter(child => !formalSessionIds.includes(child.id)) : []
+  const hasViews = tabs.length > 1 || children.length > 0
   const childStatus = useActivity(children.map(child => child.id), '', true)
   const [showChildren, setShowChildren] = useState(false)
   const viewingChildren = showChildren && children.length > 0
@@ -280,8 +284,8 @@ export function SessionChat(
       data-child={seat?.parentSeatId ? true : undefined}
     >
       <div className="rt-transcript">
-        <div className="rt-session-bar">
-          {(tabs.length > 1 || children.length > 0) && (
+        {(!mobile || hasViews || toolbarActions) && <div className="rt-session-bar">
+          {hasViews && (
             <div className="rt-view-navigation rt-segment" role="tablist">
               {tabs.map((tab) => (
                 <button
@@ -300,9 +304,9 @@ export function SessionChat(
               </button>}
             </div>
           )}
-          <div className="rt-header-actions">{props.renderSlot('roleTeam.headerActions', {})}</div>
+          {!mobile && <div className="rt-header-actions">{props.renderSlot('roleTeam.headerActions', {})}</div>}
           {toolbarActions}
-        </div>
+        </div>}
         {chatHint && selected === 'chat' && <p className="rt-intro">{chatHint}</p>}
         {viewingChildren ? <SubagentPanel parent={reference.sessionId}>{children}</SubagentPanel> : props.renderFactorySlot('conversation.content', factoryInput)}
       </div>
@@ -470,7 +474,7 @@ function MemberPicker({ Picker, modelFace, save, loadCatalog, seat, leader, onSe
     }
   }, [face.directory, seat.selection, pending])
   return <>
-    <Picker {...face} available directory={directory} t={t} locked={!!removed || !!pending}
+    <span data-member-model="" style={{ display: 'contents' }}><Picker {...face} available directory={directory} t={t} locked={!!removed || !!pending}
       load={() => { setError(''); void loadCatalog(leader).catch(e => setError(String(e))) }}
       select={async selection => {
         setPending(selection)
@@ -486,7 +490,7 @@ function MemberPicker({ Picker, modelFace, save, loadCatalog, seat, leader, onSe
       }}
       renderSlot={(slot, owner, options) => slot === 'conversation.input.model.label'
         ? renderSlot('roleTeam.modelLabel', owner as unknown as OwnerOf<'roleTeam.modelLabel'>, options)
-        : renderSlot('roleTeam.modelOptions', owner as unknown as OwnerOf<'roleTeam.modelOptions'>)} />
+        : renderSlot('roleTeam.modelOptions', owner as unknown as OwnerOf<'roleTeam.modelOptions'>)} /></span>
     <Notice>{error}</Notice>
   </>
 }

@@ -97,7 +97,7 @@ it('loads the manifest-selected Host and renderer artifacts and disposes their r
       | ((resolve: (id: string) => unknown) => { apply(ctx: unknown): Promise<void> })
       | undefined
     runInNewContext(client, {
-      document: { createElement: () => ({ remove: () => {} }), head: { append: () => {} } },
+      document: { createElement: () => ({ dataset: {}, remove: () => {} }), head: { append: () => {} } },
       window: {
         __ModuleLoader__: {
           load(entry: { id: string; factory: NonNullable<typeof factory> }) {

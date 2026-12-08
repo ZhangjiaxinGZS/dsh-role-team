@@ -31,7 +31,7 @@ import { prefillReviewDraft, reviewTeamSource } from '../src/client/roles/Review
 import { nextReviewMention, reviewMention } from '../src/shared/review-mention.js'
 import type { ReferenceInsert, TokenSpan } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { buildCoachPrompt, buildPromoteDebriefPrompt } from '../src/client/coach-roundtrip.js'
-import { rememberNavigation, rememberRoleView } from '../src/client/navigation.js'
+import { openWorkspaceTeam, rememberNavigation, rememberRoleView } from '../src/client/navigation.js'
 import { DocumentEditor, Documents, EditorBuffers } from '../src/client/roles/DocumentEditor.js'
 import { TeamSetup } from '../src/client/team-setup/TeamSetup.js'
 import * as briefLength from '../src/shared/brief-length.js'
@@ -39,7 +39,10 @@ import { roleMeta } from '../src/shared/index.js'
 import { parseMarkdown, serializeMarkdown } from '../src/shared/markdown.js'
 import type { SessionListState, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 // The browser supplies the shared menu. Exercise the catalog and selection callbacks here.
-vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
+vi.mock('@deepseek-ai/dsh-client-ui-primitives', async () => ({
+  useModalLayer: (await vi.importActual<typeof import('@deepseek-ai/dsh-client-ui-primitives')>(
+    '@deepseek-ai/dsh-client-ui-primitives/src/useModalLayer.ts',
+  )).useModalLayer,
   HoverCard: ({ anchor }: { anchor: ReactNode }) => <span>{anchor}</span>,
   extractMarkdownPlainText: (markdown: string) => markdown.split('\n')[0].replaceAll('**', ''),
   MarkdownText: ({ text }: { text: string }) => <div data-testid="native-markdown">{text}</div>,
@@ -1386,6 +1389,8 @@ it('preserves independent scroll offsets when React replaces the preview outlet'
   const teams = await screen.findByTestId('teams')
   const chat = screen.getByTestId('chat')
   const host = teams.parentElement!
+  expect(host.dataset.dshAdapt).toBe('off')
+  expect(host.parentElement?.dataset.dshAdapt).toBe('off')
   const scrollers = [host, teams, chat]
   for (const el of scrollers) {
     // jsdom has no scrolling layout or Element.scrollTo implementation.
@@ -4154,4 +4159,76 @@ it.each(['missing', 'rejected', 'throws', 'no codec'])('falls back to a sendable
   expect(input.requestDraftInitialization).toHaveBeenLastCalledWith(binding, { prompt, whenDraftExists: 'replace' })
   expect(nextReviewMention(prompt, 0)).toMatchObject({ label: 'Ops [QA]', runId: 'run-01' })
   if (why === 'no codec') expect(insertReference).not.toHaveBeenCalled()
+})
+
+it('navigates phone lists, seat and task sheets, and role details without changing desktop layout preferences', async () => {
+  let width = 390
+  const changes = new EventTarget()
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query === '(max-width: 768px)' && width <= 768,
+    addEventListener: changes.addEventListener.bind(changes),
+    removeEventListener: changes.removeEventListener.bind(changes),
+  }))
+  rememberNavigation('page', 'teams')
+  rememberNavigation('team', 'mobile')
+  rememberNavigation('layout', 'columns')
+  rememberNavigation('mobileScreen', 'list')
+  const run = { runId: 'mobile', title: 'Orchard', status: 'active', workspaceCwd: '/projects/orchard',
+    leaderSeatId: 'lead', rootSessionId: 'lead-session', memberCount: 2 }
+  const call = vi.fn(async (method: string) => {
+    switch (method) {
+      case 'listTeams': return [run]
+      case 'getTeam': return { run, seats: [seat('lead', null), seat('editor', 'lead')] }
+      case 'listRoles': return [{ roleId: 'editor', publishedRevision: 1 }]
+      case 'readSnapshot': return { role: { meta: { name: 'Editor' }, body: 'Reviews' }, memories: [] }
+      case 'listMemories': case 'listTrainings': case 'teamSchedules': return []
+      case 'openTraining': return { roleId: 'editor', trainingId: 'training', sessionId: 'mobile-role' }
+      case 'checkUpdate': return { enabled: false }
+      default: return null
+    }
+  })
+  const h = harness(call)
+  h.approvals.add('editor-session')
+  h.mount(<App />)
+  const card = await screen.findByRole('button', { name: /Orchard.*Members/ })
+  expect(screen.getByRole('main').dataset.mobile).toBe('true')
+  expect(screen.getByRole('main').dataset.dshAdapt).toBe('off')
+  expect(call.mock.calls.some(([method]) => method === 'getTeam')).toBe(false)
+  fireEvent.click(card)
+  await screen.findByText('stream:lead-session')
+  expect(screen.getByRole('button', { name: en.ui.teamsList }).textContent).toBe('←')
+  expect(document.querySelector('.rt-header-actions')).toBeNull()
+  expect(document.querySelector('.rt-top')).toBeNull()
+  expect(document.querySelectorAll('.rt-column')).toHaveLength(1)
+  fireEvent.click(screen.getByRole('button', { name: /Switch seat/ }))
+  fireEvent.click(within(screen.getByRole('dialog', { name: en.ui.members })).getByRole('button', { name: /editor/ }))
+  await screen.findByText('approve:editor-session')
+  fireEvent.click(screen.getByRole('button', { name: en.ui.teamPanel }))
+  const panel = within(screen.getByRole('dialog', { name: en.ui.teamPanel }))
+  fireEvent.click(panel.getByRole('tab', { name: en.ui.tasksTab }))
+  fireEvent.click(panel.getByRole('tab', { name: en.ui.briefTab }))
+  fireEvent.click(await panel.findByRole('button', { name: en.ui.createBrief }))
+  fireEvent.change(panel.getByRole('textbox'), { target: { value: 'Keep this draft' } })
+  fireEvent.click(panel.getByRole('button', { name: en.ui.close }))
+  fireEvent.click(within(screen.getByRole('dialog', { name: en.ui.briefUnsaved })).getByRole('button', { name: en.ui.briefDiscard }))
+  fireEvent.click(screen.getByRole('button', { name: en.ui.teamsList }))
+  await screen.findByRole('button', { name: /Orchard.*Members/ })
+  fireEvent.click(screen.getByRole('button', { name: en.ui.library }))
+  expect(call.mock.calls.some(([method]) => method === 'openTraining')).toBe(false)
+  fireEvent.click(screen.getByRole('button', { name: 'Editor' }))
+  await screen.findByText('stream:mobile-role')
+  fireEvent.click(screen.getByRole('button', { name: en.ui.card }))
+  expect(document.querySelector('.rt-split')?.getAttribute('data-view')).toBe('settingsOnly')
+  fireEvent.click(screen.getByRole('button', { name: en.ui.rolesList }))
+  await screen.findByRole('button', { name: 'Editor' })
+  act(() => openWorkspaceTeam('mobile'))
+  await screen.findByText('stream:lead-session')
+  act(() => { width = 768; changes.dispatchEvent(new Event('change')) })
+  expect(document.querySelectorAll('.rt-column')).toHaveLength(1)
+  act(() => { width = 769; changes.dispatchEvent(new Event('change')) })
+  await screen.findByText('stream:editor-session')
+  expect(document.querySelectorAll('.rt-column')).toHaveLength(2)
+  expect(document.querySelector('.rt-team-list')).toBeTruthy()
+  expect(screen.getByRole('main').hasAttribute('data-mobile')).toBe(false)
+  expect(document.querySelector('.rt-header-actions')).toBeTruthy()
 })

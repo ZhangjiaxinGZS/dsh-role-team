@@ -1,3 +1,4 @@
+import { useIsMobile } from './mobile.js'
 import { MigrationGate, missingCards, type MigrationRole } from './MigrationGate.js'
 import { UpdateNotice } from './UpdateNotice.js'
 import { rememberNavigation, useNavigation } from './navigation.js'
@@ -43,6 +44,9 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
   const [migration, setMigration] = useState<MigrationRole[]>()
   const { call, sendTrainingMessage, prefillTrainingDraft, retain, language, t, preview } = useUi(),
     [view, open] = useNavigation('page')
+  const mobile = useIsMobile()
+  const [screen, setScreen] = useNavigation('mobileScreen')
+  const detail = screen === (view === 'teams' ? 'team' : 'role')
   const [promotedRole, setPromotedRole] = useState<LibraryRole>()
   const [coachReturn, setCoachReturn] = useState<CoachReturn>()
   const [teamRestore, setTeamRestore] = useState<TeamRestore>()
@@ -179,6 +183,7 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
       baseRevision: liveRole?.publishedRevision ?? null,
       draftUnavailable,
     })
+    setScreen('role')
     open('library')
   }
   function returnToTeam(ret: CoachReturn) {
@@ -193,11 +198,12 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
       layout: ret.layout,
       drawerOpen: ret.drawerOpen,
     })
+    setScreen('team')
     open('teams')
   }
   return (
-    <main className="rt-app">
-      <header className="rt-top" data-window-drag>
+    <main className="rt-app" data-dsh-adapt="off" data-mobile={mobile || undefined}>
+      {(!mobile || !detail) && <header className="rt-top" data-window-drag>
         <h1>{t('title')}</h1>
         <nav>
           {(['teams', 'library'] as const).map((k) => (
@@ -206,6 +212,7 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
               aria-current={view === k ? 'page' : undefined}
               onClick={() => {
                 if (k === 'teams') setCoachReturn(undefined)
+                setScreen('list')
                 open(k)
               }}
             >
@@ -213,13 +220,14 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
             </button>
           ))}
         </nav>
-        <UpdateNotice />
-        {preview && <PreviewToggle preview={preview} />}
-      </header>
+        {!mobile && <UpdateNotice />}
+        {!mobile && preview && <PreviewToggle preview={preview} />}
+      </header>}
       <Notice>{catalog.error}</Notice>
       <SessionCache.Provider value={sessions}>
         {view === 'teams' ? (
           <Workbench
+            mobile={mobile} onLibrary={() => { setScreen('list'); setCoachReturn(undefined); open('library') }}
             roles={catalog.data ?? []}
             onCoachSeat={coachFromTeam}
             restore={teamRestore}
@@ -227,7 +235,7 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
           />
         ) : (
           <EditorBuffers.Provider value={buffers}>
-            <RoleLibrary
+            <RoleLibrary mobile={mobile}
               roles={promotedRole && !catalog.data.some(r => r.id === promotedRole.id) ? [...catalog.data, promotedRole] : catalog.data}
               changed={catalog.refresh}
               coachReturn={coachReturn}
