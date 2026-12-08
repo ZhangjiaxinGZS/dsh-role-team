@@ -1,9 +1,3 @@
-/**
- * [INPUT]: 依赖 ../../shared/index.js 的 LeaderPolicy/ModelChoice，依赖 ../ui.js 的 Seat/Team
- * [OUTPUT]: 对外提供复制团队阵容的纯投影与草稿辅助函数（formatCopyTeamTitle/buildCopyLineupDraft/removeDraftRow/rowDisplayLabel/resolveAvailableModel）
- * [POS]: client/team-setup 的纯数据投影层，被 TeamSetup.tsx 与单元测试消费
- * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
- */
 import type { LeaderPolicy, ModelChoice } from '../../shared/index.js'
 import type { Seat, Team } from '../ui.js'
 

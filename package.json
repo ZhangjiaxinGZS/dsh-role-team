@@ -173,6 +173,7 @@
     "@deepseek-ai/dsh-client-ui-settings": "0.2.2-rc.5",
     "@deepseek-ai/dsh-client-ui-sidebar": "0.2.2-rc.5",
     "@deepseek-ai/dsh-client-ui-slots": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-file-reference": "0.2.2-rc.5",
     "@deepseek-ai/dsh-permission-presets": "0.2.2-rc.5",
     "@deepseek-ai/dsh-ptc-runtime-node": "0.2.2-rc.5",
     "@deepseek-ai/dsh-sandbox-local": "0.2.2-rc.5",
