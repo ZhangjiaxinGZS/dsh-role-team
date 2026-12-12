@@ -51,7 +51,7 @@ export interface Ui {
   retain(target: SessionTarget): SessionReference
   sessionList: ISessions['list']
   SessionProvider: SessionProviderComponent
-  sessionStatus?: import('@deepseek-ai/dsh-client-ui-session/client').UiSession['sessionStatus']
+  sessionStatus?: Pick<import('@deepseek-ai/dsh-client-ui-session-status/client').UiSessionStatus, 'subscribe' | 'getSnapshot'>
   pluginUpdate?: ReturnType<typeof import('./plugin-update.js').createPluginUpdate>
   preview?: WorkspacePreview
   chat(): ReactNode

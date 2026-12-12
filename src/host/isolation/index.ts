@@ -6,9 +6,9 @@ import { parsePatch } from '@deepseek-ai/dsh-fs-patch'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent'
-import { scopeParentOf } from '@deepseek-ai/dsh-scope'
+import { scopeParentOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import type {} from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 
 export const trainingTools = ['update_role', 'remember_experience', 'revise_experience'] as const
 
@@ -25,7 +25,7 @@ export async function workspacePath(path: string, roles: string) {
   return cwd
 }
 
-// DSH's session-query and workspace-list plugins expose logs and identities outside the current tree.
+// Session discovery and direct Session messages cross the managed team tree.
 const crossSession = new Set([
   'session_search',
   'session_event_search',
@@ -33,6 +33,7 @@ const crossSession = new Set([
   'session_event_trace',
   'session_event_read',
   'session_reference',
+  'session_send_message',
   'list_workspace',
   'list_session',
 ])
@@ -100,15 +101,39 @@ export function installRolePrompt(agent: Agent, text: () => string, scope: Conte
   })
 }
 
+// DSH emits tools/change between unloading a root and selecting its replacement.
+export function readToolRegistry<T>(read: () => T): T | undefined {
+  try {
+    return read()
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'TOOL_REGISTRY_UNAVAILABLE') return
+    throw error
+  }
+}
+
+// Include a stable definition only in its owning seat's native or PTC view.
+// The unscoped catalog must also enumerate it for tool restriction validation.
+export function registerSeatTool(scope: Context, owner: Agent, tool: ToolDefinition, available = () => true) {
+  const visible = (viewer?: ScopeKey) => viewer === undefined || (viewer === owner && available())
+  scope.tools.include({
+    get: (name, viewer) => name === tool.name && visible(viewer) ? tool : undefined,
+    getAll: viewer => visible(viewer) ? [tool] : [],
+  })
+}
+
 export function isolate(agent: Agent, roles: string, active: () => boolean, locale: 'zh' | 'en' = 'zh', team?: 'leader' | 'member', scope: Context = agent.ctx) {
   const tools = scope.tools
   // Mask inherited lookup tools for both native and PTC executors, including late registrations.
   const blocked = (name: string) => blockedTool(name) || (!!team && name.startsWith('schedule_')) || (team === 'member' && (name.startsWith('team_schedule_') || name === 'update_team_brief' || name === 'add_team_member'))
-  const masked = new Set<string>()
+  // A PTC root lists only run_code. Restrict inherited bindings by name even before registration.
+  const masked = new Set([...crossSession].flatMap(name => [name, name.replaceAll('_', '-')]))
+  if (team) for (const name of ['schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view']) masked.add(name)
+  if (team === 'member') for (const name of ['team_schedule_create', 'team_schedule_change', 'team_schedule_list', 'update_team_brief', 'add_team_member']) masked.add(name)
+  tools.restrict({ deny: [...masked] })
   const restrictLookup = () => {
-    const names = tools
-      .definitions(scopeParentOf(agent))
-      .map((t) => t.name)
+    const inherited = readToolRegistry(() => tools.getAll(scopeParentOf(agent)))
+    if (!inherited) return
+    const names = inherited.map(t => t.name)
       .filter((name) => blocked(name) && !masked.has(name))
     if (!names.length) return
     for (const name of names) masked.add(name)

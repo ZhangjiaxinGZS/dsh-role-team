@@ -18,8 +18,9 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ConversationSessionHeaderSlotProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import type {} from '@deepseek-ai/dsh-agent/types'
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import { useUi, Notice, useLoad, useAction, type Seat, type SessionTarget } from '../ui.js'
 
 import type {} from '@deepseek-ai/dsh-subagent/client'
@@ -302,8 +303,8 @@ export function SessionChat(
     const latest = entries.findLast(
       ({ event }) => event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start',
     )?.event
-    if (latest?.type === 'tool/call') props.actions.openView(view, String(latest.data.callId))
-    if (latest?.type === 'tool/ptc-dispatch-start') props.actions.openView(view, latest.data.subCallId)
+    if (latest?.type === 'tool/call') props.actions.openView(view, { kind: 'tool-call', callId: String(latest.data.callId) })
+    if (latest?.type === 'tool/ptc-dispatch-start') props.actions.openView(view, { kind: 'tool-call', callId: latest.data.subCallId })
   }
   if (props.sessionId !== reference.sessionId) throw new Error('Mismatched SessionProvider')
   return (
@@ -456,9 +457,16 @@ function LeaderPermission({
   )
 }
 
-type NativePickerProps = ModelSelectInjected & PropsLocale<'model'> & {
-  locked: boolean
-  renderSlot: PropsRenderSlots<'conversation.input.model.label' | 'conversation.input.model.options'>['renderSlot']
+const modelSlots = {
+  'conversation.input.model.label': 'roleTeam.modelLabel',
+  'conversation.input.model.options': 'roleTeam.modelOptions',
+  'conversation.input.model.pane': 'roleTeam.modelPane',
+} as const
+
+type MemberModelSlot = (typeof modelSlots)[keyof typeof modelSlots]
+type NativePickerProps = ModelSelectInjected & PropsLocale<'model'> &
+  Pick<PropsRuntime<'conversation.input.model'>, 'locked' | 'useMobile' | 'useDocumentPortal'> & {
+  renderSlot: PropsRenderSlots<keyof typeof modelSlots>['renderSlot']
 }
 export type MemberPickerBinding = {
   Picker: ComponentType<NativePickerProps>
@@ -467,7 +475,7 @@ export type MemberPickerBinding = {
   save: (seat: Seat, selection: ModelSelection) => ReturnType<ModelSelectInjected['select']>
 }
 type MemberControls = PropsRuntime<'conversation.input.right'> & PropsLocale<'model'> & MemberPickerBinding
-  & PropsRenderSlots<'roleTeam.modelLabel' | 'roleTeam.modelOptions'>
+  & PropsRenderSlots<MemberModelSlot>
 
 export function ChildControls(props: MemberControls) {
   const pane = useContext(PaneContext)
@@ -475,7 +483,7 @@ export function ChildControls(props: MemberControls) {
   return <MemberPicker {...props} seat={pane.seat} leader={pane.leaderSessionId as SessionId} onSelection={pane.onSelection} />
 }
 
-function MemberPicker({ Picker, modelFace, save, loadCatalog, seat, leader, onSelection, sessionId, useSession, t, renderSlot }:
+function MemberPicker({ Picker, modelFace, save, loadCatalog, seat, leader, onSelection, sessionId, useSession, useMobile, useDocumentPortal, t, renderSlot }:
   MemberControls & { seat: Seat; leader: SessionId; onSelection?: () => void }) {
   const face = useMemo(() => modelFace(sessionId), [modelFace, sessionId])
   const [pending, setPending] = useState<ModelSelection | null>(null)
@@ -503,7 +511,7 @@ function MemberPicker({ Picker, modelFace, save, loadCatalog, seat, leader, onSe
     }
   }, [face.directory, seat.selection, pending])
   return <>
-    <span data-member-model="" style={{ display: 'contents' }}><Picker {...face} available directory={directory} t={t} locked={!!removed || !!pending}
+    <span data-member-model="" style={{ display: 'contents' }}><Picker {...face} useMobile={useMobile} useDocumentPortal={useDocumentPortal} available directory={directory} t={t} locked={!!removed || !!pending}
       load={() => { setError(''); void loadCatalog(leader).catch(e => setError(String(e))) }}
       select={async selection => {
         setPending(selection)
@@ -517,9 +525,8 @@ function MemberPicker({ Picker, modelFace, save, loadCatalog, seat, leader, onSe
           setPending(null)
         }
       }}
-      renderSlot={(slot, owner, options) => slot === 'conversation.input.model.label'
-        ? renderSlot('roleTeam.modelLabel', owner as unknown as OwnerOf<'roleTeam.modelLabel'>, options)
-        : renderSlot('roleTeam.modelOptions', owner as unknown as OwnerOf<'roleTeam.modelOptions'>)} /></span>
+      renderSlot={(slot, owner: object, options) =>
+        renderSlot<MemberModelSlot>(modelSlots[slot], owner as OwnerOf<MemberModelSlot>, options)} /></span>
     <Notice>{error}</Notice>
   </>
 }

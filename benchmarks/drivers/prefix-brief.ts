@@ -18,7 +18,7 @@ export function installPrefixBrief(ctx: Context, currentRun: () => string) {
       ].join('\n')
       return {
         ...base,
-        sections: [{ name: 'benchmark-team-brief', text, interpolate: false }, ...base.sections],
+        sections: [{ name: 'benchmark-team-brief', order: 0, text, interpolate: false }, ...base.sections],
       }
     },
     { prepend: true },

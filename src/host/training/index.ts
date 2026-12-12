@@ -232,10 +232,13 @@ export class TrainingRuntime {
     const presets = this.native.ctx.get('permissionPresets')
     if (row.initializing && presets) {
       const previous = this.current(row.roleId).at(-1)
-      const preset = snapshot?.role.meta.defaultPermission ?? (previous
-        ? await this.native.ctx.sessionQuery.inspectSession(previous.sessionId as SessionId, (session) => presets.current(session))
-        : 'danger-full-access')
-      presets.set(agent.session, preset)
+      let preset: string | undefined = snapshot?.role.meta.defaultPermission
+      if (preset === undefined && previous) {
+        using cut = await this.native.ctx.sessionQuery.observeSession(previous.sessionId as SessionId)
+        preset = cut.projections?.values.permissions?.currentValue
+        if (!preset) throw new Error('Cannot recover the previous training permission preset')
+      }
+      presets.set(agent.session, preset ?? 'danger-full-access')
     }
     const locale = row.locale ?? 'zh'
     const guidance = coachingGuidance[locale]

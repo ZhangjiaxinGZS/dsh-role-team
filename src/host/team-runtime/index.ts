@@ -18,6 +18,7 @@ import { NativeTeam } from './native.js'
 
 import { trackBriefProgress } from './brief-progress.js'
 import { policyNotice } from './policy.js'
+import { installRetryReminder } from './retry.js'
 import { TeamBriefs, briefContents, briefNotice } from './briefs.js'
 import { removedNotice, seatAddress } from './roster.js'
 import { installInterrupt } from './interrupt.js'
@@ -822,8 +823,12 @@ export class TeamRuntime {
         return
       }
       if (header.delegationDepth === 1) return
-      header = this.native.ctx.agents.get(parent)?.session.header ??
-        await this.native.ctx.sessionQuery.inspectSession(parent, session => session.header)
+      const live = this.native.ctx.agents.get(parent)
+      if (live) header = live.session.header
+      else {
+        using cut = await this.native.ctx.sessionQuery.observeSession(parent, { projectionMode: 'none' })
+        header = cut.header
+      }
     }
     if (header.parentSession?.startsWith('rt-')) throw new Error('Managed session has no current binding')
   }
@@ -952,7 +957,15 @@ export class TeamRuntime {
         { prepend: true },
       )
       isolate(agent, this.roles.root, active, run.locale, seat.parentSeatId ? 'member' : 'leader', scope)
-      if (!seat.parentSeatId) installAddMember(this, scope, agent, run)
+      if (!seat.parentSeatId) {
+        installAddMember(this, scope, agent, run)
+        installRetryReminder(scope, agent, () => {
+          if (!active()) return
+          const team = this.getTeam(seat.runId)
+          if (team.run.status === 'active' && team.seats.some(s => s.seatId !== seat.seatId &&
+            s.status === 'active' && !s.joining && !s.removing)) return team.run
+        })
+      }
       installInterrupt(this, agent, seat, run.locale === 'en', scope)
       this.briefs.install(agent, seat.runId, !seat.parentSeatId, scope, run.locale ?? 'zh')
       if (!seat.parentSeatId) scope.inject(['schedule'], scheduleScope => this.schedules.install(agent, seat.runId, scheduleScope))

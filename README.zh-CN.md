@@ -10,11 +10,11 @@
     <a href="#真有用还是烧钱玩具">实测数据</a> ·
     <a href="#1-分钟装上试试">立即安装</a> ·
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">社区讨论</a> ·
-    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4">v0.5.4</a>
+    <span>v0.6.0-alpha.1</span>
   </p>
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff&amp;label=npm" alt="npm 版本" /></a>
-    <img src="https://img.shields.io/badge/DSH-%3E%3D0.2.2--rc.5%20%3C0.3.0-4D6BFE?style=flat-square" alt="DeepSeek Harness 兼容版本" />
+    <img src="https://img.shields.io/badge/DSH-0.3.0--alpha.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 兼容版本" />
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub Stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square&amp;label=%E8%AE%B8%E5%8F%AF" alt="MIT 许可证" /></a>
     <a href="https://dshfind.com/zh/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=zh" alt="dshfind 收录" /></a>
@@ -111,47 +111,24 @@
 
 ## 1 分钟装上试试
 
-环境要求：**DeepSeek Harness `0.2.2-rc.5`（`0.2.x`）** + **Node.js `24.9+`**。
+本分支的 `0.6.0-alpha.1` 适配 DeepSeek Harness `0.3.0-alpha.1`，需要 Node.js `^24.22.3 || >=26.13.1`。使用 DSH `0.2.2-rc.5` 时请继续使用原插件，参阅 [0.5.4 版说明](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4)。不同版本请使用独立的数据目录，避免让新版打开旧版会话。
 
-### 宿主版本兼容矩阵
-
-| 状态 | DeepSeek Harness（`dsh`） | `dsh-role-team` | Node.js | 说明 |
-|---|---|---|---|---|
-| **推荐组合（已实测）** | **`0.2.2-rc.5`** | **`0.5.4`** | `>= 24.9.0` | 主力开发与评测基准版本 |
-| **声明兼容范围** | `>= 0.2.2-rc.5 < 0.3.0` | `0.5.4` | `>= 24.9.0` | 已写入 `engines.dsh` 与 `peerDependencies`，可通过 DSH 插件安装兼容性校验 |
-| **旧版宿主** | `< 0.2.2-rc.5` | — | — | 不支持，请先将 DSH 升级至 `0.2.2-rc.5` 及以上 |
-| **后续 `0.2.3-alpha.*` / `0.3.x`** | 持续跟进上游 | 待适配 | `>= 24.9.0` | 待上游接口稳定后统一发布兼容更新 |
-
-打开 DeepSeek Harness 的 **「插件」** 页面，输入 `dsh-role-team` 确认安装即可；或者用命令行：
+在本地源码目录中运行以下命令。插件安装在临时 Web 配置中，服务只监听本机。
 
 ```sh
-# Web 端
-dsh plugin --profile web add dsh-role-team
-# macOS Desktop 端
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add dsh-role-team
+npm ci
+npm run build
+(
+  export DSH_HOME="$(mktemp -d)"
+  archive=$(npm pack --ignore-scripts --silent --pack-destination "$DSH_HOME")
+  ./node_modules/.bin/dsh plugin --profile web add "$DSH_HOME/$archive" --ignore-scripts
+  ./node_modules/.bin/dsh web --host 127.0.0.1 --port 0 --no-open
+)
 ```
 
-> **桌面端与中国大陆镜像源提示：**
-> - **DSH Desktop（桌面端）**：侧栏打开 **插件 → 添加插件**，输入 `dsh-role-team` 并点击安装（**中国大陆用户可在安装源中选择「中国大陆镜像源」** `registry.npmmirror.com`，避免拉包超时）。桌面端与 Web 端各自使用独立的 profile。
-> - **命令行指定国内镜像源**（如果默认 npm 官方源较慢）：
->   ```sh
->   dsh plugin --profile web add dsh-role-team --registry=https://registry.npmmirror.com/
->   ```
+当默认委派模式下的队长因上下文超限而重试同一步时，如果压缩移除了当前协作策略，插件会补一条核对分工的短提醒。它不会投递任务，也不会替代原策略和简报。正常步骤仍按原规则恢复被移出的内容。自由协作和自定义模式不触发此提醒。
 
-<details>
-<summary>离线安装（GitHub Release 压缩包 + SHA-256 校验）</summary>
-
-前往 [v0.5.4 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4) 下载 `dsh-role-team-0.5.4.tgz` 与 `SHA256SUMS.txt` 后执行：
-
-```sh
-shasum -a 256 -c SHA256SUMS.txt
-dsh plugin --profile web add "$PWD/dsh-role-team-0.5.4.tgz"
-
-# macOS Desktop 端
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.5.4.tgz"
-```
-
-</details>
+仅暴露 `run_code` 的 PTC 注册表无法让插件直接确认 `skill` 是否可用。此时角色经验使用现有的内联方式，上限为 16,000 个字符。原生模式确认 `skill` 可用后切回按需加载。
 
 **装好后，第一次只做这 3 件事：**
 1. 打开 **「角色团队 → 角色库与培养」**，先建 2 个角色（比如「方案设计师」「开发工程师」），各写两句话说明分工。

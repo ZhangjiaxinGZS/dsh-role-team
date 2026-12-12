@@ -108,7 +108,7 @@ export function hostPort(ctx: Context, roleStore: string, route: { provider: str
           return {
             ...base,
             sections: [
-              { name: 'benchmark-static-head', text: o.header, interpolate: false },
+              { name: 'benchmark-static-head', order: 0, text: o.header, interpolate: false },
               ...base.sections,
             ],
           }

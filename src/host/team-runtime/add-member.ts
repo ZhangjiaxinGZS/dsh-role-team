@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
+import { registerSeatTool } from '../isolation/index.js'
 import { modelChoice, roleNameKey, type IndexRecord } from '../../shared/index.js'
 import type { TeamRuntime } from './index.js'
 import { seatAddress } from './roster.js'
@@ -10,7 +11,7 @@ const input = z.strictObject({ source: z.enum(['library', 'temporary']),
 
 export function installAddMember(team: TeamRuntime, scope: Context, leader: Agent, run: IndexRecord<'team_runs'>) {
   const english = run.locale === 'en'
-  scope.tools.register({
+  registerSeatTool(scope, leader, {
     name: 'add_team_member',
     description: english
       ? 'Only when the user explicitly requests an additional member or a temporary role, add a library role by roleId or name, or a blank temporary role by name. Without that request, never call this tool, add anyone, or proactively suggest adding members.'
@@ -41,5 +42,5 @@ export function installAddMember(team: TeamRuntime, scope: Context, leader: Agen
       return { seatId: seat.seatId, displayName: seats.find(s => s.seatId === seat.seatId)!.displayName,
         address: seatAddress(seats, seat), source, roleId: seat.roleId }
     },
-  }, { when: context => context.agent === leader })
+  })
 }

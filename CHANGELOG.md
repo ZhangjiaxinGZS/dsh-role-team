@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0-alpha.1] - 2026-12-12
+
+- Target DeepSeek Harness 0.3.0-alpha.1 for session observation, model selection, member activation, client slots and tool registries. Use the 0.5 series with DSH 0.2.2-rc.5.
+- Remind the leader to check outstanding assignments when overflow recovery removes the active delegation policy before an in-step retry. Keep the original policy, brief and normal compaction behavior.
+- Restrict cross-session messaging inside managed teams. Use bounded inline experience text when a PTC root hides its skill binding.
+
+## [0.5.5-rc.1] - 2026-12-12
+
+- Restore a short assignment check on overflow retries that remove the active leader policy on DSH 0.2.2-rc.5.
+
 ## [0.5.4] - 2026-12-08
 
 ### Added

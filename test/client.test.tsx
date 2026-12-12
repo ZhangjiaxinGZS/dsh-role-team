@@ -42,7 +42,7 @@ import type { SessionListState, SessionReference } from '@deepseek-ai/dsh-api-se
 // The browser supplies the shared menu. Exercise the catalog and selection callbacks here.
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', async () => ({
   useModalLayer: (await vi.importActual<typeof import('@deepseek-ai/dsh-client-ui-primitives')>(
-    '@deepseek-ai/dsh-client-ui-primitives/src/useModalLayer.ts',
+    '@deepseek-ai/dsh-client-ui-primitives/src/client/useModalLayer.ts',
   )).useModalLayer,
   HoverCard: ({ anchor }: { anchor: ReactNode }) => <span>{anchor}</span>,
   extractMarkdownPlainText: (markdown: string) => markdown.split('\n')[0].replaceAll('**', ''),
@@ -192,7 +192,9 @@ function harness(call: ReturnType<typeof vi.fn>) {
   const state = { current: null, groups: providers, status: 'ready', failures: [], pending: null, error: null }
   const modelFace = () => ({ directory: { subscribe: () => () => {}, getSnapshot: () => state } })
   const loadCatalog = vi.fn(async () => {})
-  const Picker: MemberPickerBinding['Picker'] = ({ directory, select, load }) => {
+  const Picker: MemberPickerBinding['Picker'] = ({ directory, select, load, useMobile, useDocumentPortal }) => {
+    expect(useMobile()).toBe(false)
+    expect(useDocumentPortal()).toBeInstanceOf(Function)
     const { current, groups } = directory.getSnapshot()
     return <div aria-label="native model picker"><button onClick={load}>Load models</button>
       {groups.map(group => <section aria-label={group.name} key={group.id}>{group.models.map(model =>
@@ -236,7 +238,7 @@ function harness(call: ReturnType<typeof vi.fn>) {
                 } as unknown as ComponentProps<typeof ChildPermission>)}
               />
               <ChildControls
-                {...({ sessionId: id, useSession: () => false, Picker, modelFace, loadCatalog,
+                {...({ sessionId: id, useSession: () => false, useMobile: () => false, useDocumentPortal: () => () => null, Picker, modelFace, loadCatalog,
                   save: async (seat: Seat, selection: NonNullable<Seat['selection']>) => {
                     await (call as Ui['call'])('selectSeatModel', {seatId:seat.seatId, generation:seat.currentGeneration, selection})
                     return {ok:true, value:undefined}
@@ -1311,7 +1313,7 @@ it('restores the last role, role view, page and team after leaving the panel', a
   fireEvent.click(await screen.findByRole('button', { name: en.ui.library }))
   fireEvent.click(await screen.findByRole('button', { name: 'Editor' }))
   fireEvent.click(await screen.findByText('Trajectory:Editor-session'))
-  expect(h.openView).toHaveBeenCalledWith('trajectory', 'Editor-session-nested')
+  expect(h.openView).toHaveBeenCalledWith('trajectory', { kind: 'tool-call', callId: 'Editor-session-nested' })
   fireEvent.click(screen.getByRole('button', { name: en.ui.expandProfile }))
   fireEvent.click(screen.getByRole('button', { name: 'Writer' }))
   expect(profileView()).toBe('splitView')
@@ -1817,8 +1819,8 @@ it('keeps the layout and column preference, locates members, and shows live sess
     return []
   }))
   const id = 'writer-session' as SessionReference['sessionId']
-  const status = { running: true, completionUnread: false, pendingInteraction: undefined }
-  const states = new Map<typeof id, import('@deepseek-ai/dsh-client-ui-session/client').SessionStatus>([[id, status]])
+  const status = { running: true, completionUnread: false, completionFailed: false, pendingInteraction: undefined }
+  const states = new Map<typeof id, import('@deepseek-ai/dsh-client-ui-session-status/client').SessionStatus>([[id, status]])
   const listeners = new Set<() => void>()
   h.ui.sessionStatus = {
     subscribe: fn => { listeners.add(fn); return () => { listeners.delete(fn) } },

@@ -5,6 +5,7 @@ import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SkillProviderControl, SkillViewOptions } from '@deepseek-ai/dsh-skill'
 import type { Snapshot } from '../../shared/index.js'
 
+import { readToolRegistry } from '../isolation/index.js'
 import { inlineText, splitMemories } from '../../shared/memory-layering.js'
 
 type MemorySnapshot = Pick<Snapshot, 'role' | 'memories'>
@@ -22,7 +23,9 @@ export function installMemoryLayering(agent: Agent, memory: () => MemorySnapshot
     const policy = snapshot.role.meta.tools
     return !!control && !control.signal.aborted && !policy?.deny?.includes('skill') &&
       (!policy?.allow || policy.allow.includes('skill')) &&
-      !!scope.get('tools')?.definitions(agent).some(t => t.name === 'skill')
+      // A PTC-only root exposes run_code, but no public lookup for individual bindings.
+      // Keep bounded inline memory unless the skill loader is verifiably available.
+      !!readToolRegistry(() => scope.get('tools')?.get('skill', agent))
   }
   function plan() {
     const snapshot = memory()

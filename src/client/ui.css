@@ -563,6 +563,8 @@ body:has(.rt-divider[data-dragging]) * {
 .rt-chat[data-read-only] [data-composer-seat] {
   display: none;
 }
+/* An addressed seat commits through its generation-aware picker, including before host address discovery. */
+.rt-session:has([data-member-model]) [data-slot='conversation.input.model'],
 .rt-chat[data-child] [data-slot='conversation.input.permission'] {
   display: none !important;
 }

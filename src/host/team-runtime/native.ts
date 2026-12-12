@@ -7,6 +7,7 @@ import { SessionSeq, type SessionId, type SessionEvent, type SessionEventInput }
 import type {} from '@deepseek-ai/dsh-agent-team'
 import type { SessionPromptRequest } from '@deepseek-ai/dsh-api-session-controller'
 import type { IndexRecord, ModelChoice } from '../../shared/index.js'
+import type {} from '@deepseek-ai/dsh-api-settings-controller'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type { Input } from '../../shared/runtime.js'
@@ -99,7 +100,7 @@ export class NativeTeam {
     }
   }
   async models() {
-    const catalog = await this.ctx.sessionController.modelCatalog()
+    const catalog = await this.ctx.modelController.catalog()
     const def = catalog.default
     return catalog.groups.flatMap((group) =>
       group.models.map((model) => {
@@ -155,7 +156,8 @@ export class NativeTeam {
   }
   async exists(id: string) {
     try {
-      return await this.ctx.sessionQuery.inspectSession(id as SessionId, () => true)
+      using observation = await this.ctx.sessionQuery.observeSession(id as SessionId, { projectionMode: 'none' })
+      return true
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND')
         return false
@@ -302,7 +304,7 @@ export class NativeTeam {
 
   private async spawnChild(parent: Agent, childId: string, name: string, label: string) {
     const provider = this.ctx.subagents.getProvider('spawn')
-    if (!provider?.prepareContinuable || provider.inheritsParentContext !== false)
+    if (!provider?.continuable || provider.inheritsParentContext !== false)
       throw new Error('Fresh continuable spawn provider required')
     const token = `role-team-admit:${randomUUID()}`
     this.silentBoot.set(childId, token)

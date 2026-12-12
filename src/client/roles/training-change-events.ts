@@ -1,4 +1,4 @@
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/client'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/client'
 import type { SessionEventLike } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ChatNode } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ConversationNodeDefinition, ToolCallBlock, ToolResultNode } from '@deepseek-ai/dsh-client-ui-conversation/client'

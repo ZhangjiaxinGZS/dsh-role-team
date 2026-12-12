@@ -84,6 +84,7 @@ export default class RoleTeamService extends TypertRemoteService implements Role
         'llm',
         'agents',
         'sessionController',
+        'modelController',
         'sessionQuery',
         'sessionPersistence',
         'subagents',

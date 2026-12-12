@@ -10,11 +10,11 @@
     <a href="#does-it-actually-pay-off">Benchmarks</a> ·
     <a href="#install-in-1-minute">Install</a> ·
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">Discussions</a> ·
-    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4">v0.5.4</a>
+    <span>v0.6.0-alpha.1</span>
   </p>
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff" alt="npm version" /></a>
-    <img src="https://img.shields.io/badge/DSH-%3E%3D0.2.2--rc.5%20%3C0.3.0-4D6BFE?style=flat-square" alt="DeepSeek Harness compatibility" />
+    <img src="https://img.shields.io/badge/DSH-0.3.0--alpha.1-4D6BFE?style=flat-square" alt="DeepSeek Harness compatibility" />
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="MIT License" /></a>
     <a href="https://dshfind.com/en/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=en" alt="Listed on dshfind" /></a>
@@ -111,47 +111,24 @@ Start with one trained role for a bounded task or static lookup. Use a team for 
 
 ## Install in 1 Minute
 
-Requirements: **DeepSeek Harness `0.2.2-rc.5` (`0.2.x`)** and **Node.js `24.9+`**.
+This branch builds `0.6.0-alpha.1` for DeepSeek Harness `0.3.0-alpha.1` with Node.js `^24.22.3 || >=26.13.1`. Keep the existing plugin on DSH `0.2.2-rc.5` and see the [0.5.4 release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4). Use separate data directories to keep the new host from opening existing sessions.
 
-### Host Compatibility Matrix
-
-| Status | DeepSeek Harness (`dsh`) | `dsh-role-team` | Node.js | Notes |
-|---|---|---|---|---|
-| **Recommended (Verified)** | **`0.2.2-rc.5`** | **`0.5.4`** | `>= 24.9.0` | Primary build & benchmark target |
-| **Declared Range** | `>= 0.2.2-rc.5 < 0.3.0` | `0.5.4` | `>= 24.9.0` | Declared in `engines.dsh` & `peerDependencies`; accepted by DSH compatibility check |
-| **Older Hosts** | `< 0.2.2-rc.5` | — | — | Not supported; upgrade DSH to `0.2.2-rc.5+` first |
-| **Upcoming `0.2.3-alpha.*` / `0.3.x`** | Tracking upstream | TBD | `>= 24.9.0` | Compatibility will be updated after upstream API stabilizes |
-
-Open **Plugins** in DeepSeek Harness, enter `dsh-role-team`, and confirm—or run:
+Run these commands from the plugin checkout to load a local archive in a temporary Web profile on loopback.
 
 ```sh
-# Web profile
-dsh plugin --profile web add dsh-role-team
-# macOS Desktop profile
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add dsh-role-team
+npm ci
+npm run build
+(
+  export DSH_HOME="$(mktemp -d)"
+  archive=$(npm pack --ignore-scripts --silent --pack-destination "$DSH_HOME")
+  ./node_modules/.bin/dsh plugin --profile web add "$DSH_HOME/$archive" --ignore-scripts
+  ./node_modules/.bin/dsh web --host 127.0.0.1 --port 0 --no-open
+)
 ```
 
-> **Desktop & Mainland China mirror tip:**
-> - **DSH Desktop**: Open **Plugins → Add plugin**, enter `dsh-role-team`, and confirm (**users in Mainland China can switch the registry source to the Mainland China mirror** `registry.npmmirror.com` for faster installs). Desktop and Web maintain separate profiles.
-> - **CLI with npmmirror** (optional, if `registry.npmjs.org` is slow):
->   ```sh
->   dsh plugin --profile web add dsh-role-team --registry=https://registry.npmmirror.com/
->   ```
+When an overflow retry displaces the current delegation policy, a leader with active teammates receives one short assignment check for that retry. The reminder sends no tasks. Regular steps restore the original policy and brief as needed. Balanced and custom modes keep their own rules.
 
-<details>
-<summary>Offline installation (GitHub Release tarball + SHA-256 verification)</summary>
-
-Download `dsh-role-team-0.5.4.tgz` and `SHA256SUMS.txt` from the [v0.5.4 Release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4):
-
-```sh
-shasum -a 256 -c SHA256SUMS.txt
-dsh plugin --profile web add "$PWD/dsh-role-team-0.5.4.tgz"
-
-# macOS Desktop
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" plugin --profile desktop add "$PWD/dsh-role-team-0.5.4.tgz"
-```
-
-</details>
+A PTC registry that exposes only `run_code` prevents direct verification of `skill` availability. The plugin then falls back to inline experience text capped at 16,000 characters. Native mode resumes on-demand loading when it can verify `skill`.
 
 **Your first 3 minutes:**
 1. Open **Role teams → Roles & training** and create 2 roles (e.g., *Architect* and *Backend Engineer*) with 2 sentences each.

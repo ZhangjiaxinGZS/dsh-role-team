@@ -12,7 +12,7 @@ it.each([
   [next + '-beta.12', next + '-beta.12', true],
   [pkg.version, pkg.version, false],
   [pkg.version + '+build.7', pkg.version + '+build.7', false],
-  [pkg.version + '-rc.1', pkg.version + '-rc.1', false],
+  ['0.5.4-rc.1', '0.5.4-rc.1', false],
   ['0.0.0', '0.0.0', false],
   ['v01.4.0', null, false], ['v2.0', null, false], ['v2.0.0-alpha.01', null, false],
   ['=2.0.0', null, false], ['vv2.0.0', null, false], ['v2.0.0 ', null, false],

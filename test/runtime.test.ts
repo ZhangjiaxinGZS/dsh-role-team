@@ -17,6 +17,7 @@ import AgentPreset from '@deepseek-ai/dsh-agent-preset'
 import DefaultModel from '@deepseek-ai/dsh-agent-default-model'
 import Attachments from '@deepseek-ai/dsh-attachment-local'
 import SessionTitle from '@deepseek-ai/dsh-session-title'
+import { ModelController } from '@deepseek-ai/dsh-api-settings-controller'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import SessionReferences from '@deepseek-ai/dsh-session-reference'
 import Registry from '@deepseek-ai/dsh-typert-registry'
@@ -46,7 +47,7 @@ import Subagents from '@deepseek-ai/dsh-subagent'
 import * as Spawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import Teams from '@deepseek-ai/dsh-agent-team'
 import * as SubagentControl from '@deepseek-ai/dsh-tool-subagent-control'
-import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import * as BoardTools from '@deepseek-ai/dsh-tool-agent-team'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { policyNotice } from '../src/host/team-runtime/policy.js'
@@ -135,7 +136,7 @@ async function boot() {
   await ctx.plugin(Persistence, { root: join(folder, 'logs') })
   await ctx.plugin(Catalog)
   await ctx.plugin(Workspace)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop)
   await ctx.plugin(Subagents)
   await ctx.plugin(Spawn, { providerName: 'spawn' })
   await ctx.plugin(Teams)
@@ -161,6 +162,7 @@ async function boot() {
   await ctx.plugin(RemoteAccess)
   await ctx.plugin(Gateway)
   await ctx.plugin(SessionController)
+  await ctx.plugin(ModelController)
   await ctx.plugin(SessionReferences)
   model = new Adapter()
   ctx.llm.registerAdapter(['fixture'], model)
@@ -212,11 +214,18 @@ function request(id: string) {
   expect(req, 'provider request from ' + id).toBeDefined()
   return req!
 }
-async function tool(id: string, name: string, args: Record<string, unknown>, toolSet?: ResolvedToolSet, signal = new AbortController().signal) {
+// DSH keeps the original system prefix and appends replacements for changed sections.
+function latestRoleSection(request: GenerateOptions) {
+  const message = request.messages.findLast(m => m.role === 'system' &&
+    m.source.kind === 'system-prompt' && m.source.sections?.some(section => section.name === 'role-team-role'))
+  expect(message).toBeDefined()
+  return JSON.stringify(message!.content)
+}
+async function tool(id: string, name: string, args: Record<string, unknown>, toolStep?: ToolStep, signal = new AbortController().signal) {
   const agent = ctx.agents.get(id as SessionId)!
   expect(agent, 'live tool caller ' + id).toBeDefined()
   const batch = await ctx.tools.execute({
-    agent, toolSet, signal,
+    agent, toolStep, signal,
     calls: [
       {
         type: 'tool-call',
@@ -352,7 +361,7 @@ it('uses the latest published role and memory on the next turn across teams and 
     await service.rememberExperience({ ...memoryFields, roleId, body: 'updated-lesson' })
     await prompt(b.run.rootSessionId, 'new team turn')
     expect(JSON.stringify(request(b.run.rootSessionId).messages)).toContain('updated-lesson')
-    expect(JSON.stringify(request(b.run.rootSessionId).messages[0])).toContain('rule-two')
+    expect(latestRoleSection(request(b.run.rootSessionId))).toContain('rule-two')
     expect(JSON.stringify(request(a.run.rootSessionId).messages)).not.toContain('rule-two')
     expect((await service.getTeam({ runId: a.run.runId })).seats[0].adoptedRoleRev).toBe(1)
     await service.promptSeat({
@@ -374,8 +383,8 @@ it('uses the latest published role and memory on the next turn across teams and 
   await boot()
   await prompt(a.run.rootSessionId, 'next')
   await prompt(b.run.rootSessionId, 'next')
-  expect(JSON.stringify(request(a.run.rootSessionId).messages[0])).toContain('rule-two')
-  expect(JSON.stringify(request(b.run.rootSessionId).messages[0])).toContain('rule-two')
+  expect(latestRoleSection(request(a.run.rootSessionId))).toContain('rule-two')
+  expect(latestRoleSection(request(b.run.rootSessionId))).toContain('rule-two')
   expect((await service.getTeam({ runId: a.run.runId })).seats[0].adoptedRoleRev).toBe(3)
 })
 it('saves coaching changes and only shares the role profile across teams', async () => {
@@ -530,8 +539,10 @@ it('keeps the coaching display name and rejects a new system name before saving'
 it('creates a private empty workspace for each directory-free training session', async () => {
   const first = await service.createTraining({ roleId, mode: 'create' })
   const second = await service.createTraining({ roleId, mode: 'coach' })
-  const sessionCwd = async (id: string) =>
-    ctx.sessionQuery.inspectSession(id as SessionId, (session) => session.header.cwd!)
+  const sessionCwd = async (id: string) => {
+    using cut = await ctx.sessionQuery.observeSession(id as SessionId, { projectionMode: 'none' })
+    return cut.header.cwd!
+  }
   const sandbox = await sessionCwd(first.sessionId),
     other = await sessionCwd(second.sessionId)
   const author = await service.createTraining({ roleId: 'author', mode: 'create' })
@@ -1458,8 +1469,7 @@ it('refreshes list_agents descriptions and rendered text in the DSH envelope aft
   const added = await addSeatTool(root.id, { source: 'temporary', name: 'Scout' })
   const { seatId, address } = added.value as { seatId: string; address: string }
 
-  // rc.5 supplies the array schema and renderer. Exercise the envelope through the
-  // same DSH pipeline, including a stale discovery row after a seat is removed.
+  // Use the host schema and renderer with a stale discovery row after removal.
   const native = ctx.tools.get('list_agents', root)!
   const entries = [
     { name: 'lead', status: 'running', description: 'root agent' },
@@ -1470,16 +1480,10 @@ it('refreshes list_agents descriptions and rendered text in the DSH envelope aft
   const wrapped: typeof native = {
     ...native,
     execute: async () => ({ running: 1, limit: 8, agents: entries }),
-    output: {
-      schema: { type: 'object', additionalProperties: false, required: ['running', 'limit', 'agents'],
-        properties: { running: { type: 'integer' }, limit: { type: 'integer' }, agents: native.output.schema } },
-      render: (args, value) => native.output.render(args,
-        value && typeof value === 'object' && !Array.isArray(value) ? value.agents : []),
-    },
   }
-  const toolSet = { view: () => new Map([[wrapped.name, wrapped]]), dispose() {} }
+  root.ctx.tools.register(wrapped)
   async function check(temporaryName?: string) {
-    const result = await tool(root.id, 'list_agents', {}, toolSet)
+    const result = await tool(root.id, 'list_agents', {})
     const agents = [
       { ...entries[0], description: 'Quality reviewer' },
       { ...entries[1], description: 'Quality reviewer 2' },
@@ -1489,6 +1493,7 @@ it('refreshes list_agents descriptions and rendered text in the DSH envelope aft
     expect(result.isError, JSON.stringify(result.content)).toBe(false)
     expect(result.value).toEqual({ running: 1, limit: 8, agents })
     expect(result.content).toEqual([{ type: 'text', text: [
+      'Subagent capacity: running=1, limit=8',
       'lead [running] — Quality reviewer',
       member.nativeAgentName + ' [inactive] — Quality reviewer 2',
       ...(temporaryName ? [address + ' [inactive] — ' + temporaryName] : []),
@@ -1534,12 +1539,11 @@ it.each(['disabled', 'global', 'preset'])('admits targeted interrupts only for c
     agentPreset: mode === 'preset' ? 'control' : undefined })
   const foreign = await newTeam('Separate team')
   const root = ctx.agents.get(run.rootSessionId as SessionId)!
-  const resolve = (agent: typeof root) => agent.ctx.tools.resolve({ agent,
-    modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })
+  const resolve = (agent: typeof root) => ToolStep.capture(ctx.tools, agent)
   const empty = await resolve(root)
-  expect(empty.view(root).has('interrupt_agent')).toBe(false)
+  expect(empty.declarations.some(t => t.name === 'interrupt_agent')).toBe(false)
   expect((await tool(root.id, 'interrupt_agent', { agent: 'lead' }, empty)).isError).toBe(true)
-  empty.dispose()
+
 
   const add = (displayName: string, parentSeatId?: string) =>
     service.addMember({ runId: run.runId, roleId, displayName, parentSeatId })
@@ -1564,15 +1568,13 @@ it.each(['disabled', 'global', 'preset'])('admits targeted interrupts only for c
       if (checked.has(req.sessionId)) return
       const caller = ctx.agents.get(req.sessionId as SessionId)!
       const allowed = await resolve(caller)
-      try {
-        const isManager = caller.id === branch.currentSessionId
-        const target = isManager ? 'peer' : 'branch'
-        expect(allowed.view(caller).has('interrupt_agent')).toBe(isManager)
-        expect((await tool(caller.id, 'interrupt_agent', { agent: target }, allowed)).isError).toBe(true)
-        if (isManager) expect((await tool(caller.id, 'interrupt_agent', { agent: 'branch/leaf' }, allowed)).value)
-          .toEqual({ accepted: true })
-        checked.add(caller.id)
-      } finally { allowed.dispose() }
+      const isManager = caller.id === branch.currentSessionId
+      const target = isManager ? 'peer' : 'branch'
+      expect(allowed.declarations.some(t => t.name === 'interrupt_agent')).toBe(isManager)
+      expect((await tool(caller.id, 'interrupt_agent', { agent: target }, allowed)).isError).toBe(true)
+      if (isManager) expect((await tool(caller.id, 'interrupt_agent', { agent: 'branch/leaf' }, allowed)).value)
+        .toEqual({ accepted: true })
+      checked.add(caller.id)
     }
     for (const member of [branch, leaf]) {
       await service.promptSeat({ seatId: member.seatId, generation: 1, delivery: 'queue',
@@ -1586,7 +1588,7 @@ it.each(['disabled', 'global', 'preset'])('admits targeted interrupts only for c
     await service['index'].seats.update(peer.seatId, s => ({ ...s, status: 'archived' }))
     expect((await tool(root.id, 'interrupt_agent', { agent: peer.currentSessionId }, admissions)).isError).toBe(true)
     expect(observed).toHaveBeenCalledTimes(2)
-  } finally { admissions.dispose(); observed.mockRestore() }
+  } finally { observed.mockRestore() }
 })
 
 it.each(['native', 'ptc'])('stops an in-flight publish before immediate corrective delivery through %s', async mode => {
@@ -1633,14 +1635,11 @@ it.each(['native', 'ptc'])('stops an in-flight publish before immediate correcti
       expect(events.filter(e => e.type === 'tool/ptc-dispatch').map(e => [e.data.name, e.data.isError]))
         .toEqual([['interrupt_agent', false], ['send_message', false]])
     } else {
-      const set = await root.ctx.tools.resolve({ agent: root, modelSelection: { provider: 'fixture', model: 'fixture' },
-        signal: new AbortController().signal })
-      try {
-        const result = await tool(root.id, 'interrupt_agent', { agent: 'writer' }, set)
-        expect(result.value, JSON.stringify(result))
-          .toEqual({ accepted: true })
-        expect((await tool(root.id, 'send_message', { agent: 'writer', message: correction })).isError).toBe(false)
-      } finally { set.dispose() }
+      const set = ToolStep.capture(ctx.tools, root)
+      const result = await tool(root.id, 'interrupt_agent', { agent: 'writer' }, set)
+      expect(result.value, JSON.stringify(result))
+        .toEqual({ accepted: true })
+      expect((await tool(root.id, 'send_message', { agent: 'writer', message: correction })).isError).toBe(false)
     }
   } finally { commit.dispatchEvent(new Event('publish')) }
   await ctx.subagents.waitForTreeWork(root)
@@ -1653,16 +1652,15 @@ it('honors caller cancellation before dispatching an interrupt', async () => {
   const { run } = await newTeam('Cancelled request')
   const root = ctx.agents.get(run.rootSessionId as SessionId)!
   const writer = await service.addMember({ runId: run.runId, roleId })
-  const set = await root.ctx.tools.resolve({ agent: root,
-    modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })
+  const set = ToolStep.capture(ctx.tools, root)
   const interrupt = vi.spyOn(ctx.subagents, 'interrupt')
   try {
-    expect(set.view(root).has('interrupt_agent')).toBe(true)
+    expect(set.declarations.some(t => t.name === 'interrupt_agent')).toBe(true)
     const result = tool(root.id, 'interrupt_agent', { agent: writer.currentSessionId }, set,
       AbortSignal.abort(new Error('Caller cancelled')))
     expect(await result.then(r => r.isError, () => true)).toBe(true)
     expect(interrupt).not.toHaveBeenCalled()
-  } finally { interrupt.mockRestore(); set.dispose() }
+  } finally { interrupt.mockRestore() }
 })
 
 it.each([
@@ -1707,8 +1705,7 @@ it.each([
   const old = 'Keep the reference number in the draft'
   const revised = 'Switch to draft only'
   const send = (message: string) => tool(root.id, 'send_message', { agent: 'writer', message })
-  const set = await root.ctx.tools.resolve({ agent: root,
-    modelSelection: { provider: 'fixture', model: 'fixture' }, signal: new AbortController().signal })
+  const set = ToolStep.capture(ctx.tools, root)
   try {
     await service.promptSeat({ seatId: writer.seatId, generation: 1, delivery: 'queue',
       requestId: crypto.randomUUID(), text: 'Begin the release' })
@@ -1726,7 +1723,6 @@ it.each([
   } finally {
     publish.dispatchEvent(new Event('commit'))
     release.resolve()
-    set.dispose()
   }
   await ctx.subagents.waitForTreeWork(root)
   await root.whenIdle()
@@ -1753,11 +1749,8 @@ it('keeps a resumed intermediate parent live until its child is admitted', async
   const detach = ctx.on('agent/turn-stopping', ({ agent }) => {
     if (agent.id === parentId) stopping.resolve()
   })
-  const provider = ctx.subagents.getProvider('spawn')!
-  const prepare = provider.prepareContinuable!.bind(provider)
-  const spy = vi.spyOn(provider, 'prepareContinuable').mockImplementation(async (request) => {
-    await stopping.promise
-    return prepare(request)
+  const stopAdmission = ctx.on('agent/created', async ({ agent }) => {
+    if (agent.session.header.parentSession === parentId) await stopping.promise
   })
   try {
     const child = await service.addMember({ runId: run.runId, roleId, parentSeatId: parent.seatId })
@@ -1765,7 +1758,7 @@ it('keeps a resumed intermediate parent live until its child is admitted', async
     await vi.waitFor(() => expect(ctx.agents.get(parentId)).toBeUndefined())
   } finally {
     stopping.resolve()
-    spy.mockRestore()
+    stopAdmission()
     detach()
   }
 })
@@ -1956,10 +1949,9 @@ it('limits native PTC schedule access to the calling team and its confirmed lead
   await ctx.plugin(NodePtcRuntime, { executionMode: 'per-call' })
   await ctx.plugin(AgentPreset, {
     id: 'ptc',
-    plugins: [{ id: 'ptc-executor', name: '@deepseek-ai/dsh-tool-executor-ptc' }],
+    plugins: [{ id: 'ptc-executor', name: '@deepseek-ai/dsh-tool-registry-ptc' }],
   })
   const { run: a } = await newTeam('PTC A')
-  await ctx.agentPresets.select(ctx.agents.get(a.rootSessionId as SessionId)!, 'ptc')
   const { run: b } = await newTeam('PTC B')
   const foreign = await service.createTeamSchedule({
     runId: b.runId,
@@ -1972,7 +1964,7 @@ it('limits native PTC schedule access to the calling team and its confirmed lead
     if (s.id === a.rootSessionId) events.push(e)
   })
   const lead = ctx.agents.get(a.rootSessionId as SessionId)!
-  const pluginTools = lead.ctx.tools.definitions(lead).filter(t => ['read_team_brief','update_team_brief'].includes(t.name) || t.name.startsWith('team_schedule_'))
+  const pluginTools = lead.ctx.tools.getAll(lead).filter(t => ['read_team_brief','update_team_brief'].includes(t.name) || t.name.startsWith('team_schedule_'))
   expect(pluginTools).toHaveLength(5)
   for (const def of pluginTools) {
     const schema = def.parameters as { type:string; properties:Record<string,{type:string}> }
@@ -1981,6 +1973,8 @@ it('limits native PTC schedule access to the calling team and its confirmed lead
     expect(JSON.stringify(schema)).not.toMatch(/"(?:anyOf|oneOf|nullable|~standard)"/)
     for (const field of Object.values(schema.properties)) expect(['string','number','boolean','array']).toContain(field.type)
   }
+  await ctx.agentPresets.select(lead, 'ptc')
+  expect(lead.ctx.tools.getAll(lead).map(t => t.name)).toEqual(['run_code'])
   model.program = 'await tools.read_team_brief({}); await tools.update_team_brief({text:"PTC plan"}); ' +
     'await tools.team_schedule_create({title:"Confirmed",prompt:"Inspect fixture",kind:"after",after_seconds:600})'
   await prompt(a.rootSessionId, '确认，十分钟后检查测试数据。')
@@ -2077,7 +2071,7 @@ it('stores isolated team briefs atomically and enforces CAS, file boundaries and
   try {
     // Use registered tools so a failure cannot be mistaken for "unknown tool".
     for (const name of ['glob', 'grep', 'apply_patch']) {
-      if (ctx.agents.get(member.currentSessionId as SessionId)!.ctx.tools.definitions(ctx.agents.get(member.currentSessionId as SessionId)!).some(t => t.name === name)) continue
+      if (ctx.agents.get(member.currentSessionId as SessionId)!.ctx.tools.getAll(ctx.agents.get(member.currentSessionId as SessionId)!).some(t => t.name === name)) continue
       ctx.tools.register({ name, description: name, parameters: { type: 'object' },
         output: { schema: { type: 'string' }, render: () => [] }, execute: async () => 'unexpected' })
     }
@@ -2601,7 +2595,7 @@ async function installReviewTestPtc() {
   await ctx.plugin(NodePtcRuntime, { executionMode: 'per-call' })
   await ctx.plugin(AgentPreset, {
     id: 'ptc',
-    plugins: [{ id: 'ptc-executor', name: '@deepseek-ai/dsh-tool-executor-ptc' }],
+    plugins: [{ id: 'ptc-executor', name: '@deepseek-ai/dsh-tool-registry-ptc' }],
   })
 }
 
@@ -2646,7 +2640,7 @@ it('grants team review only from an admitted human mention; restores grants only
   await ctx.fiber.dispose()
   await boot()
   await humanMessage(sessionId, 'Continue the review')
-  expect(JSON.stringify(request(sessionId).messages[0])).toContain('Teams authorized for read-only review')
+  expect(latestRoleSection(request(sessionId))).toContain('Teams authorized for read-only review')
   expect(await transcript()).toMatchObject({ isError: false, value: { seatId: a.seats[0].seatId } })
   const fresh = await service.createTraining({ roleId, mode: 'coach' })
   expect(await tool(fresh.sessionId, 'inspect_team_overview', { runId })).toMatchObject({ isError: true })
@@ -2986,7 +2980,7 @@ it('soft-removes an idle leaf member, blocks unsafe removals without force-stopp
   expect(listed.find(r => r.runId === run.runId)).toMatchObject({ memberCount: 2 })
   const listedAgents = await tool(run.rootSessionId, 'list_agents', {})
   expect(listedAgents.isError).toBe(false)
-  const agentNames = (listedAgents.value as { name: string }[]).map(e => e.name)
+  const agentNames = (listedAgents.value as { agents: { name: string }[] }).agents.map(e => e.name)
   expect(agentNames).toContain('lead')
   expect(agentNames).toContain(manager.nativeAgentName)
   expect(agentNames).not.toContain(`${manager.nativeAgentName}/${report.nativeAgentName}`)
@@ -3178,7 +3172,7 @@ it('exposes a member added mid-turn during a lead tool call in the very next ste
   const leadReqs = model.requests.filter((r) => r.sessionId === root.id)
   expect(leadReqs).toHaveLength(2)
   expect(JSON.stringify(leadReqs[0].messages)).not.toContain(added.seatId)
-  const step2System = JSON.stringify(leadReqs[1].messages.filter((m) => m.role === 'system'))
+  const step2System = latestRoleSection(leadReqs[1])
   expect(step2System).toContain(added.seatId)
   expect(step2System).toContain(added.nativeAgentName)
   expect(step2System).toContain('Audit SQL queries')
@@ -3276,7 +3270,7 @@ it('piggybacks a one-time removal notice on the lead’s next turn without wakin
   // list_agents must filter out the archived/removed seat while keeping active seats.
   const listResult = await tool(root.id, 'list_agents', {})
   expect(listResult.isError).toBe(false)
-  const listedNames = (listResult.value as { name: string }[]).map((e) => e.name)
+  const listedNames = (listResult.value as { agents: { name: string }[] }).agents.map((e) => e.name)
   expect(listedNames).toEqual(['lead', manager.nativeAgentName])
 
   // send_message to the removed address is denied.
@@ -3286,7 +3280,7 @@ it('piggybacks a one-time removal notice on the lead’s next turn without wakin
   // Turn 2: lead receives the piggybacked <team-roster-update> with hierarchical address and updated system roster.
   await prompt(root.id, 'Second planning turn')
   const turn2 = request(root.id)
-  const turn2System = JSON.stringify(turn2.messages.filter((m) => m.role === 'system'))
+  const turn2System = latestRoleSection(turn2)
   const turn2User = JSON.stringify(turn2.messages.filter((m) => m.role === 'user'))
   expect(turn2System).not.toContain(report.seatId)
   expect(turn2System).toContain(manager.seatId)
@@ -3337,7 +3331,7 @@ it('injects a removal notice into the next step when a member is removed mid-tur
   expect(leadReqs).toHaveLength(2)
   const step1System = JSON.stringify(leadReqs[0].messages.filter((m) => m.role === 'system'))
   expect(step1System).toContain(worker.seatId)
-  const step2System = JSON.stringify(leadReqs[1].messages.filter((m) => m.role === 'system'))
+  const step2System = latestRoleSection(leadReqs[1])
   const step2User = JSON.stringify(leadReqs[1].messages.filter((m) => m.role === 'user'))
   expect(step2System).not.toContain(worker.seatId)
   expect(step2User).toContain('<team-roster-update>')
@@ -3409,7 +3403,7 @@ it('delivers English removal notices to active peers on their next real turn and
   })
   const listResult = await tool(root.id, 'list_agents', {})
   expect(listResult.isError).toBe(false)
-  const listedNames = (listResult.value as { name: string }[]).map((e) => e.name)
+  const listedNames = (listResult.value as { agents: { name: string }[] }).agents.map((e) => e.name)
   expect(listedNames).toEqual(['lead', reset.nativeAgentName])
   expect(listedNames).not.toContain(alpha.nativeAgentName)
   expect(listedNames).not.toContain(beta.nativeAgentName)
@@ -3792,17 +3786,17 @@ it('isolates damaged historical logs during preset migration and corrupt coachin
   await service.index.training.update(broken.trainingId, row => ({ ...row, initializing: true }))
   await pluginFiber.dispose()
   const stat = ctx.sessionPersistence.stat.bind(ctx.sessionPersistence)
-  const inspect = ctx.sessionQuery.inspectSession.bind(ctx.sessionQuery)
+  const inspect = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery)
   const corrupt = Object.assign(new Error('Invalid session header'), { name: 'SessionPersistenceCorruptionError' })
   const statSpy = vi.spyOn(ctx.sessionPersistence, 'stat').mockImplementation((id, ...args) => {
     if (id === broken.sessionId) throw corrupt
     return stat(id, ...args)
   })
-  const inspectSpy = vi.spyOn(ctx.sessionQuery, 'inspectSession').mockImplementation((id, reader, options) => {
+  const inspectSpy = vi.spyOn(ctx.sessionQuery, 'observeSession').mockImplementation(async (id, options) => {
     if (id === broken.sessionId) throw Object.assign(new Error('Unreadable session', { cause: corrupt }), {
       code: 'SESSION_QUERY_PERSISTENCE_FAILED',
     })
-    return inspect(id, reader, options)
+    return inspect(id, options)
   })
   try {
     await activateRoleTeam()
@@ -3866,18 +3860,10 @@ it('cleanly detaches old hooks and reattaches live team and training agents acro
   await activateRoleTeam()
 
   // Verify tool resolution on live leader agent succeeds with zero closed-domain errors and keeps interrupt_agent + brief tools.
-  const resolved = await ctx.tools.resolve({
-    agent: root,
-    modelSelection: { provider: 'fixture', model: 'fixture' },
-    signal: new AbortController().signal,
-  })
-  try {
-    expect(resolved.view(root).has('interrupt_agent')).toBe(true)
-    expect(resolved.view(root).has('read_team_brief')).toBe(true)
-    expect(resolved.view(root).has('update_team_brief')).toBe(true)
-  } finally {
-    resolved.dispose()
-  }
+  const resolved = ToolStep.capture(ctx.tools, root)
+  expect(resolved.declarations.some(t => t.name === 'interrupt_agent')).toBe(true)
+  expect(resolved.declarations.some(t => t.name === 'read_team_brief')).toBe(true)
+  expect(resolved.declarations.some(t => t.name === 'update_team_brief')).toBe(true)
 
   // Send follow-up messages directly into the already-live leader and training sessions after reload.
   await prompt(root.id, 'After hot-reload')
@@ -4024,9 +4010,8 @@ async function tempSeatTurn(runId: string, seatId: string, text: string) {
 }
 async function addSeatTool(id: string, args: Record<string, unknown>) {
   const agent = ctx.agents.get(id as SessionId)!
-  const set = await agent.ctx.tools.resolve({ agent, modelSelection: { provider: 'fixture', model: 'fixture' },
-    signal: new AbortController().signal })
-  try { return await tool(id, 'add_team_member', args, set) } finally { set.dispose() }
+  const set = ToolStep.capture(ctx.tools, agent)
+  return tool(id, 'add_team_member', args, set)
 }
 
 it('admits temporary seats silently, resolves library names, and keeps member native and PTC tools isolated', async () => {
@@ -4339,4 +4324,115 @@ it('creates a team with inherited leaderPolicy and optional leader model selecti
     const leaderSeat = custom.seats.find((s) => s.seatId === custom.run.leaderSeatId)
     expect(leaderSeat?.selection).toEqual({ provider: pick.provider, model: pick.model })
   }
+})
+
+it('replays the live delegation policy and brief exactly once in model requests after real DSH compaction', async () => {
+  const { TokenMeter } = await import('@deepseek-ai/dsh-token-meter')
+  const { BasicCompactionEngine } = await import('@deepseek-ai/dsh-compaction-basic')
+  await ctx.plugin(TokenMeter)
+  await ctx.plugin(BasicCompactionEngine, { auto: false })
+  const { run } = await newTeam('Compaction with a worker')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  await service.addMember({ runId: run.runId, roleId, displayName: 'Worker' })
+  const brief = 'Preserve the assigned QA handoff'
+  await service.saveTeamBrief({ runId: run.runId, text: brief, expectedHash: null })
+  const current = () => JSON.stringify(request(root.id).messages)
+  const checkRequest = () => {
+    expect(current().match(/<team-leader-policy mode=/g)).toHaveLength(1)
+    expect(current().split(brief)).toHaveLength(2)
+  }
+  const noticeCounts = () => {
+    const events = root.session.ownEvents()
+    return ['team-policy', 'team-brief'].map(kind =>
+      events.filter(e => e.type === 'user/message' && e.data.source.kind === kind).length)
+  }
+  await prompt(root.id, 'Start the review')
+  checkRequest()
+  expect(noticeCounts()).toEqual([1, 1])
+  for (const pass of [1, 2]) {
+    model.reply = 'Checkpoint ' + pass
+    const compacted = await ctx.compaction.compactNow(root, new AbortController().signal)
+    expect(compacted).not.toBeNull()
+    model.reply = 'ok'
+    await prompt(root.id, 'Resume review')
+    expect(current()).toContain('Checkpoint ' + pass)
+    checkRequest()
+    await prompt(root.id, 'Continue review')
+    checkRequest()
+    expect(noticeCounts()).toEqual([pass + 1, pass + 1])
+    expect(current()).not.toContain('team-retry-reminder')
+  }
+})
+
+it.each([
+  ['delegate', 'zh', '勿重复派单'],
+  ['delegate', 'en', 'Verify unclear status'],
+  ['balanced', 'zh', null],
+  ['custom', 'en', null],
+] as const)('limits in-step retry reminders to a displaced delegation policy (%s, %s)', async (mode, locale, cue) => {
+  const { TokenMeter } = await import('@deepseek-ai/dsh-token-meter')
+  const { BasicCompactionEngine } = await import('@deepseek-ai/dsh-compaction-basic')
+  await ctx.plugin(TokenMeter)
+  await ctx.plugin(BasicCompactionEngine, { auto: true })
+  const { run } = await service.createTeam({
+    title: 'Overflow with a worker', roleId, workspaceCwd: cwd, locale,
+    leaderPolicy: mode === 'custom' ? { mode, customText: 'Only review, never delegate.' } : { mode },
+  })
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  await service.addMember({ runId: run.runId, roleId, displayName: 'Worker' })
+  const brief = 'Preserve the assigned QA handoff'
+  await service.saveTeamBrief({ runId: run.runId, text: brief, expectedHash: null })
+  await prompt(root.id, 'Start the review')
+  const prior = request(root.id)
+  expect(JSON.stringify(prior.messages)).toContain('<team-leader-policy mode=')
+  // A second, transient failure retries the same step again without a new summary.
+  ctx.on('agent/request-error', async ({ failure }, next) =>
+    failure.code === 'FIXTURE_TRANSIENT' ? { kind: 'retry' } : next())
+  const original = model.stream.bind(model)
+  const stream = vi.spyOn(model, 'stream')
+  stream.mockImplementationOnce(async function* (req): AsyncIterable<StreamChunk> {
+    model.requests.push(req)
+    yield { type: 'finish', reason: { kind: 'error', failure: {
+      message: 'request too long', code: 'CONTEXT_WINDOW_EXCEEDED',
+    } } }
+  })
+  let retried = false
+  stream.mockImplementation(async function* (req): AsyncIterable<StreamChunk> {
+    if (!retried && req.messages.some(m => m.source?.kind === 'compact-checkpoint')) {
+      retried = true
+      model.requests.push(req)
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: 'retry', code: 'FIXTURE_TRANSIENT' } } }
+      return
+    }
+    yield* original(req)
+  })
+  model.reply = 'Short summary with no assignments.'
+  try {
+    await prompt(root.id, 'Resume quality assurance')
+  } finally {
+    stream.mockRestore()
+    model.reply = 'ok'
+  }
+  const attempts = model.requests.filter(r => r.messages.some(m => m.source?.kind === 'compact-checkpoint'))
+  expect(attempts).toHaveLength(2)
+  for (const attempt of attempts) {
+    const reminders = attempt.messages.filter(m => m.source?.kind === 'team-retry-reminder')
+    expect(reminders).toHaveLength(cue ? 1 : 0)
+    if (cue) {
+      expect(JSON.stringify(reminders[0].content)).toContain(cue)
+      expect(JSON.stringify(reminders[0].content).length).toBeLessThan(300)
+    }
+  }
+  const retry = JSON.stringify(request(root.id).messages)
+  expect(retry).toContain('Short summary with no assignments.')
+  expect(retry).toContain('Resume quality assurance')
+  expect(root.session.ownEvents().filter(e => e.type === 'compaction/summary')).toHaveLength(1)
+  await prompt(root.id, 'Next turn')
+  const next = JSON.stringify(request(root.id).messages)
+  expect(next.match(/<team-leader-policy mode=/g)).toHaveLength(1)
+  expect(next.split(brief)).toHaveLength(2)
+  expect(retry).not.toContain('<team-leader-policy mode=')
+  expect(retry).not.toContain(brief)
+  expect(root.session.ownEvents().filter(e => e.type === 'user/message' &&
+    e.data.source.kind === 'team-retry-reminder')).toHaveLength(cue ? 1 : 0)
 })

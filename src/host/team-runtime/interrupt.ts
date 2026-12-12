@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
+import { registerSeatTool } from '../isolation/index.js'
 import type { Seat, TeamRuntime } from './index.js'
 
 const input = z.strictObject({ agent: z.string().min(1) })
@@ -31,7 +32,9 @@ export function installInterrupt(team: TeamRuntime, agent: Agent, seat: Seat, en
     }
   }
 
-  scope.tools.register({
+  // Hide the inherited control even when this seat has no interrupt authority.
+  scope.tools.restrict({ deny: ['interrupt_agent'] })
+  registerSeatTool(scope, agent, {
     name: 'interrupt_agent',
     description: english ? 'Request an interrupt for one affected descendant by roster address. Returns immediately.'
       : '按花名册地址请求中断一名受影响下属的当前工作，受理后立即返回。',
@@ -48,7 +51,7 @@ export function installInterrupt(team: TeamRuntime, agent: Agent, seat: Seat, en
       team.native.ctx.subagents.interrupt(id, { kind: 'ancestor', agent })
       return { accepted: true }
     },
-  }, { when: context => context.agent === agent && canLead() })
+  }, canLead)
 
   scope.on('tools/pre-execute', async (exec, next) => {
     if (exec.name === 'interrupt_agent' && exec.agent === agent && !targetId(exec.arguments))

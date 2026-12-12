@@ -117,14 +117,21 @@ it('loads the manifest-selected Host and renderer artifacts and disposes their r
     })
     // Use the published renderer's SlotRegistry and Cordis lifecycle with the packaged browser factory.
     type Renderer = typeof import('@deepseek-ai/dsh-client-ui-renderer/client')
+    type Slots = typeof import('@deepseek-ai/dsh-client-ui-slots/client')
+    let slots!: Slots
+    const slotId = '@deepseek-ai/dsh-client-ui-slots/client'
+    runInNewContext(await readFile(require.resolve(slotId), 'utf8'), {
+      queueMicrotask,
+      window: { __ModuleLoader__: { load(entry: { factory(resolve: typeof require): Slots }) { slots = entry.factory(require) } } },
+    })
     let renderer!: Renderer
     runInNewContext(
       await readFile(require.resolve('@deepseek-ai/dsh-client-ui-renderer/client'), 'utf8'),
       {
         window: {
           __ModuleLoader__: {
-            load(entry: { factory(resolve: typeof require): Renderer }) {
-              renderer = entry.factory(require)
+            load(entry: { factory(resolve: (id: string) => unknown): Renderer }) {
+              renderer = entry.factory((id) => id === slotId ? slots : require(id))
             },
           },
         },
