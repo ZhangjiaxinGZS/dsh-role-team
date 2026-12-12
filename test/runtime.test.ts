@@ -4340,3 +4340,114 @@ it('creates a team with inherited leaderPolicy and optional leader model selecti
     expect(leaderSeat?.selection).toEqual({ provider: pick.provider, model: pick.model })
   }
 })
+
+it('replays the live delegation policy and brief exactly once in model requests after real DSH compaction', async () => {
+  const { TokenMeter } = await import('@deepseek-ai/dsh-token-meter')
+  const { BasicCompactionEngine } = await import('@deepseek-ai/dsh-compaction-basic')
+  await ctx.plugin(TokenMeter)
+  await ctx.plugin(BasicCompactionEngine, { auto: false })
+  const { run } = await newTeam('Compaction with a worker')
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  await service.addMember({ runId: run.runId, roleId, displayName: 'Worker' })
+  const brief = 'Preserve the assigned QA handoff'
+  await service.saveTeamBrief({ runId: run.runId, text: brief, expectedHash: null })
+  const current = () => JSON.stringify(request(root.id).messages)
+  const checkRequest = () => {
+    expect(current().match(/<team-leader-policy mode=/g)).toHaveLength(1)
+    expect(current().split(brief)).toHaveLength(2)
+  }
+  const noticeCounts = () => {
+    const events = root.session.ownEvents()
+    return ['team-policy', 'team-brief'].map(kind =>
+      events.filter(e => e.type === 'user/message' && e.data.source.kind === kind).length)
+  }
+  await prompt(root.id, 'Start the review')
+  checkRequest()
+  expect(noticeCounts()).toEqual([1, 1])
+  for (const pass of [1, 2]) {
+    model.reply = 'Checkpoint ' + pass
+    const compacted = await ctx.compaction.compactNow(root, new AbortController().signal)
+    expect(compacted).not.toBeNull()
+    model.reply = 'ok'
+    await prompt(root.id, 'Resume review')
+    expect(current()).toContain('Checkpoint ' + pass)
+    checkRequest()
+    await prompt(root.id, 'Continue review')
+    checkRequest()
+    expect(noticeCounts()).toEqual([pass + 1, pass + 1])
+    expect(current()).not.toContain('team-retry-reminder')
+  }
+})
+
+it.each([
+  ['delegate', 'zh', '勿重复派单'],
+  ['delegate', 'en', 'Verify unclear status'],
+  ['balanced', 'zh', null],
+  ['custom', 'en', null],
+] as const)('limits in-step retry reminders to a displaced delegation policy (%s, %s)', async (mode, locale, cue) => {
+  const { TokenMeter } = await import('@deepseek-ai/dsh-token-meter')
+  const { BasicCompactionEngine } = await import('@deepseek-ai/dsh-compaction-basic')
+  await ctx.plugin(TokenMeter)
+  await ctx.plugin(BasicCompactionEngine, { auto: true })
+  const { run } = await service.createTeam({
+    title: 'Overflow with a worker', roleId, workspaceCwd: cwd, locale,
+    leaderPolicy: mode === 'custom' ? { mode, customText: 'Only review, never delegate.' } : { mode },
+  })
+  const root = ctx.agents.get(run.rootSessionId as SessionId)!
+  await service.addMember({ runId: run.runId, roleId, displayName: 'Worker' })
+  const brief = 'Preserve the assigned QA handoff'
+  await service.saveTeamBrief({ runId: run.runId, text: brief, expectedHash: null })
+  await prompt(root.id, 'Start the review')
+  const prior = request(root.id)
+  expect(JSON.stringify(prior.messages)).toContain('<team-leader-policy mode=')
+  // A second, transient failure retries the same step again without a new summary.
+  ctx.on('agent/request-error', async ({ failure }, next) =>
+    failure.code === 'FIXTURE_TRANSIENT' ? { kind: 'retry' } : next())
+  const original = model.stream.bind(model)
+  const stream = vi.spyOn(model, 'stream')
+  stream.mockImplementationOnce(async function* (req): AsyncIterable<StreamChunk> {
+    model.requests.push(req)
+    yield { type: 'finish', reason: { kind: 'error', failure: {
+      message: 'request too long', code: 'CONTEXT_WINDOW_EXCEEDED',
+    } } }
+  })
+  let retried = false
+  stream.mockImplementation(async function* (req): AsyncIterable<StreamChunk> {
+    if (!retried && req.messages.some(m => m.source?.kind === 'compact-checkpoint')) {
+      retried = true
+      model.requests.push(req)
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: 'retry', code: 'FIXTURE_TRANSIENT' } } }
+      return
+    }
+    yield* original(req)
+  })
+  model.reply = 'Short summary with no assignments.'
+  try {
+    await prompt(root.id, 'Resume quality assurance')
+  } finally {
+    stream.mockRestore()
+    model.reply = 'ok'
+  }
+  const attempts = model.requests.filter(r => r.messages.some(m => m.source?.kind === 'compact-checkpoint'))
+  expect(attempts).toHaveLength(2)
+  for (const attempt of attempts) {
+    const reminders = attempt.messages.filter(m => m.source?.kind === 'team-retry-reminder')
+    expect(reminders).toHaveLength(cue ? 1 : 0)
+    if (cue) {
+      expect(JSON.stringify(reminders[0].content)).toContain(cue)
+      expect(JSON.stringify(reminders[0].content).length).toBeLessThan(300)
+    }
+  }
+  const retry = JSON.stringify(request(root.id).messages)
+  expect(retry).toContain('Short summary with no assignments.')
+  expect(retry).toContain('Resume quality assurance')
+  expect(root.session.ownEvents().filter(e => e.type === 'compaction/summary')).toHaveLength(1)
+  await prompt(root.id, 'Next turn')
+  const next = JSON.stringify(request(root.id).messages)
+  expect(next.match(/<team-leader-policy mode=/g)).toHaveLength(1)
+  expect(next.split(brief)).toHaveLength(2)
+  expect(retry).not.toContain('<team-leader-policy mode=')
+  expect(retry).not.toContain(brief)
+  expect(root.session.ownEvents().filter(e => e.type === 'user/message' &&
+    e.data.source.kind === 'team-retry-reminder')).toHaveLength(cue ? 1 : 0)
+})

@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.5-rc.1] - 2026-12-12
+
+- Restore a short assignment check on overflow retries that remove the active leader policy on DSH 0.2.2-rc.5.
+
 ## [0.5.4] - 2026-12-08
 
 ### Added

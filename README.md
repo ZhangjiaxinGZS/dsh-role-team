@@ -64,6 +64,8 @@ Create the roles you need (Architect, Backend Engineer, Code Reviewer) and talk 
 - **Change scope in one place**: update the **Shared Team Brief** on the right once, and every active teammate picks it up cleanly.
 - **Add temporary seats on demand, promote only what earns a spot**: ask the Lead mid-project to pull in an existing library specialist or add a blank team-only **Temp** seat (inherits the Lead's model and never clutters your role library). Rename it anytime, or click **Save as a library role** to promote it in place with a pre-filled `@Team` debrief draft ready for you to review and send.
 
+When an overflow retry displaces the current delegation policy, a leader with active teammates receives one short assignment check for that retry. The reminder sends no tasks. Regular steps restore the original policy and brief as needed. Balanced and custom modes keep their own rules.
+
 ### 3. Debrief once, benefit on every future project
 
 Spotted a missed edge case or bad habit? Jump back into that role's coaching chat and say *"Next time X happens, check Y first."* The lesson sticks automatically for the next project.
