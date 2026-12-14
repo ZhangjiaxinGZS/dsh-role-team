@@ -4,6 +4,9 @@
  * [POS]: client/team-setup 的建队/加人/复制阵容核心表单组件，被 Workbench.tsx 消费
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
+import { uniqueId } from '../org-tree/model.js'
+import { OrgTreeEditor } from '../org-tree/OrgTreeEditor.js'
+import type { InitialOrgSeat } from '../org-tree/types.js'
 import { useEffect, useRef, useState } from 'react'
 import {
   Modal,
@@ -28,19 +31,71 @@ import {
 
 export type { RoleChoice } from './copy-lineup.js'
 
-export function TeamSetup({
-  roles,
-  team,
-  source,
-  onDone,
-  close,
-}: {
+declare module '../ui.js' {
+  interface Ui { supportsFederatedCreation?: boolean }
+}
+interface SetupProps {
   roles: RoleChoice[]
   team?: Team
   source?: Team
   onDone: (run: Run) => void
   close: () => void
-}) {
+}
+
+export function TeamSetup(props: SetupProps) {
+  const { supportsFederatedCreation } = useUi()
+  if (!props.team && supportsFederatedCreation) return <FederatedSetup {...props} />
+  return <LegacySetup {...props} />
+}
+
+function FederatedSetup({ roles, source, onDone, close }: SetupProps) {
+  const { t, call, presets } = useUi()
+  const copy = useLoad(source?.run.runId ?? '', async () => {
+    if (!source) return
+    const federated = source.engine === 'federated-roots-v1' || (source.run as Run).engine === 'federated-roots-v1'
+    const [models, catalog] = await Promise.all([
+      source.seats.some(s => s.selection) ? call('seatModels', {}).catch(() => null) : null,
+      source.run.agentPreset && presets ? presets.list() : [],
+    ])
+    // Copy the reporting lines onto fresh seat identities. Sessions and their history belong to the source.
+    const leader = uniqueId()
+    let seats: InitialOrgSeat[]
+    if (federated) {
+      const roster = source.seats.filter(s => s.status !== 'archived')
+      const ids = new Map(roster.map(s => [s.seatId, s.seatId === source.run.leaderSeatId ? leader : uniqueId()]))
+      seats = roster.map(s => ({
+        seatId: ids.get(s.seatId)!, parentSeatId: s.parentSeatId ? ids.get(s.parentSeatId) ?? leader : null,
+        roleId: roles.some(r => r.id === s.roleId && r.revision !== null) ? s.roleId : null,
+        displayName: s.displayName, model: resolveAvailableModel(s.selection, models),
+      }))
+    } else {
+      const draft = buildCopyLineupDraft(source, roles)
+      const name = (id: string) => roles.find(r => r.id === id)?.name ?? id
+      const ids = new Map(draft.rows.map(row => [row.key, uniqueId()]))
+      seats = [{
+        seatId: leader, parentSeatId: null, roleId: draft.leaderRoleId || null,
+        displayName: draft.leaderRoleId ? name(draft.leaderRoleId) : t('leader'),
+        model: resolveAvailableModel(draft.leaderModel, models),
+      }, ...draft.rows.map((row, i) => ({
+        seatId: ids.get(row.key)!, parentSeatId: ids.get(row.parentKey) ?? leader, roleId: row.roleId,
+        displayName: rowDisplayLabel(draft.rows, i, name), model: resolveAvailableModel(row.model, models),
+      }))]
+    }
+    return { initialSeats: seats, initialLeaderSeatId: leader, initialWorkspaceCwd: source.run.workspaceCwd,
+      initialLeaderPolicy: source.run.leaderPolicy?.mode === 'delegate' ? undefined : source.run.leaderPolicy,
+      initialTitle: formatCopyTeamTitle(source.run.title, t('copyTeamDefaultName')),
+      initialPreset: catalog.find(p => !p.broken && p.id === source.run.agentPreset)?.id }
+  })
+  if (source && !copy.data) return <Modal title={t('copyTeamTitle')} close={close}>
+    {copy.error ? <><Notice>{copy.error}</Notice><button onClick={copy.refresh}>{t('retry')}</button></> : t('loading')}
+  </Modal>
+  return <OrgTreeEditor mode="create" roles={roles} {...copy.data} onClose={close} onCreated={detail => {
+    const leader = detail.seats.find(s => s.seatId === detail.run.leaderSeatId)!
+    onDone({ ...detail.meta, engine: detail.run.engine, leaderSeatId: leader.seatId, rootSessionId: leader.currentSessionId })
+  }} />
+}
+
+function LegacySetup({ roles, team, source, onDone, close }: SetupProps) {
   const { call, presets, t } = useUi(),
     a = useAction(),
     eligible = roles.filter((r) => r.revision !== null),

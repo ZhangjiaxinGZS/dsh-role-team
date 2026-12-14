@@ -47,7 +47,7 @@ export function memberSource(call: Ui['call'], t: Ui['t']): InputTriggerSource {
       if (signal.aborted || drilled || quoted || !teamSession.test(sessionId)) return []
       const team = await call('teamMentionRoster', { sessionId })
       if (!team || signal.aborted || !team.members.length) return []
-      const everyone = t('mentionEveryone')
+      const everyone = team.scope === 'neighborhood' ? t('mentionNeighborhood').replace('{n}', String(team.members.length)) : t('mentionEveryone')
       const names = new Set([everyone])
       const repeated = new Set<string>()
       for (const { name } of team.members) {

@@ -10,7 +10,7 @@ import {
   type TeamRestore,
 } from './coach-roundtrip.js'
 import { Button, IconPanelLeftOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
-import { useState, useRef, useEffect, useSyncExternalStore } from 'react'
+import { useState, useRef, useEffect, useMemo, useSyncExternalStore } from 'react'
 import { type WorkspacePreview, Notice, useAction, useLoad, useUi } from './ui.js'
 import { RoleLibrary, type LibraryRole } from './roles/RoleLibrary.js'
 import { EditorBuffers } from './roles/DocumentEditor.js'
@@ -42,7 +42,7 @@ export function App() {
 
 function RoleWorkspace({ recheck }: { recheck: () => void }) {
   const [migration, setMigration] = useState<MigrationRole[]>()
-  const { call, sendTrainingMessage, prefillTrainingDraft, retain, language, t, preview } = useUi(),
+  const { cache, sessions: sharedSessions, call, sendTrainingMessage, prefillTrainingDraft, retain, language, t, preview } = useUi(),
     [view, open] = useNavigation('page')
   const mobile = useIsMobile()
   const [screen, setScreen] = useNavigation('mobileScreen')
@@ -51,37 +51,43 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
   const [coachReturn, setCoachReturn] = useState<CoachReturn>()
   const [teamRestore, setTeamRestore] = useState<TeamRestore>()
   const restoreSeq = useRef(0)
-  const [buffers] = useState(() => new Map()),
-    names = useRef(new Map<string, { name: string; revision: number; empty: boolean; missing: MigrationRole['missing'] }>())
-  const [sessions] = useState(() => new WorkspaceSessions())
-  useEffect(() => () => sessions.clear(), [sessions])
+  const [buffers] = useState(() => new Map())
+  type SnapshotMeta = { name: string; summary?: string; revision: number; empty: boolean; missing: MigrationRole['missing'] }
+  const [names] = useState(() => {
+    const key = '__role_snapshot_meta__'
+    const existing = cache?.get(key) as Map<string, SnapshotMeta> | undefined
+    if (existing) return existing
+    const entries = new Map<string, SnapshotMeta>()
+    cache?.set(key, entries)
+    return entries
+  })
+  const sessions = useMemo(() => sharedSessions ?? new WorkspaceSessions(), [sharedSessions])
+  useEffect(() => {
+    if (!sharedSessions) return () => sessions.clear()
+  }, [sessions, sharedSessions])
   const catalog = useLoad(
     'library',
     async () => {
       const [files, trainings] = await Promise.all([call('listRoles'), call('listTrainings', {})])
       const rows = await Promise.all(
         files.map(async (f) => {
-          let name = f.roleId
-          if (f.publishedRevision) {
-            const cached = names.current.get(f.roleId)
-            if (cached?.revision !== f.publishedRevision) {
-              const snap = await call('readSnapshot', f.roleId, f.publishedRevision)
-              names.current.set(f.roleId, {
-                name: snap.role.meta.name,
-                revision: f.publishedRevision,
-                empty: !snap.role.body.trim(),
-                missing: missingCards(snap),
-              })
+          let meta = names.get(f.roleId)
+          if (f.publishedRevision && meta?.revision !== f.publishedRevision) {
+            const snap = await call('readSnapshot', f.roleId, f.publishedRevision)
+            meta = {
+              name: snap.role.meta.name, summary: snap.role.meta.summary, revision: f.publishedRevision,
+              empty: !snap.role.body.trim(), missing: missingCards(snap),
             }
-            name = names.current.get(f.roleId)!.name
+            names.set(f.roleId, meta)
           }
           return {
             id: f.roleId,
-            name,
+            name: f.publishedRevision && meta ? meta.name : f.roleId,
+            summary: f.publishedRevision ? meta?.summary : undefined,
             revision: f.publishedRevision,
             error: f.error,
-            missing: f.publishedRevision ? names.current.get(f.roleId)!.missing : [],
-            empty: names.current.get(f.roleId)?.empty,
+            missing: f.publishedRevision && meta ? meta.missing : [],
+            empty: meta?.empty,
           }
         }),
       )
@@ -100,7 +106,7 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
       }
       return Array.from(catalog.values())
     },
-    migration ? 0 : 6000,
+    migration ? 0 : 6000, undefined, 'library',
   )
   // Catalog refresh also catches deletions and replacements from another window.
   const previousCatalog = useRef(catalog.data)
@@ -119,12 +125,14 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
   useEffect(() => {
     if (promotedRole && catalog.data?.some(r => r.id === promotedRole.id)) setPromotedRole(undefined)
   }, [catalog.data, promotedRole])
+  // A cached migration may have already finished in this or another window.
+  const initialCatalog = useRef(catalog.data)
   const needed = catalog.data?.filter(r => r.missing.length)
   useEffect(() => {
-    if (!migration && needed?.length) setMigration(needed)
+    if (catalog.data !== initialCatalog.current && !migration && needed?.length) setMigration(needed)
   }, [catalog.data, migration])
   if (migration || needed?.length) return <MigrationGate initial={migration ?? needed!} enter={recheck} />
-  if (!catalog.data) return <main className="rt-app" aria-busy={!catalog.error}>
+  if (!catalog.data && (catalog.error || view !== 'teams')) return <main className="rt-app" aria-busy={!catalog.error}>
     {catalog.error ? <><Notice>{catalog.error}</Notice><button onClick={catalog.refresh}>{t('retry')}</button></> : t('loading')}
   </main>
   async function coachFromTeam(launch: TeamLaunch) {
@@ -201,6 +209,7 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
     setScreen('team')
     open('teams')
   }
+  const roles = catalog.data ?? []
   return (
     <main className="rt-app" data-dsh-adapt="off" data-mobile={mobile || undefined}>
       {(!mobile || !detail) && <header className="rt-top" data-window-drag>
@@ -228,7 +237,7 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
         {view === 'teams' ? (
           <Workbench
             mobile={mobile} onLibrary={() => { setScreen('list'); setCoachReturn(undefined); open('library') }}
-            roles={catalog.data ?? []}
+            roles={roles}
             onCoachSeat={coachFromTeam}
             restore={teamRestore}
             onRestoreHandled={(token) => setTeamRestore((prev) => (prev?.token === token ? undefined : prev))}
@@ -236,7 +245,7 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
         ) : (
           <EditorBuffers.Provider value={buffers}>
             <RoleLibrary mobile={mobile}
-              roles={promotedRole && !catalog.data.some(r => r.id === promotedRole.id) ? [...catalog.data, promotedRole] : catalog.data}
+              roles={promotedRole && !roles.some(r => r.id === promotedRole.id) ? [...roles, promotedRole] : roles}
               changed={catalog.refresh}
               coachReturn={coachReturn}
               onReturnToTeam={returnToTeam}

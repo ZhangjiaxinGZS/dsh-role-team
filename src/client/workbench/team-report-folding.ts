@@ -19,13 +19,30 @@ export function teamMessage({ source, content }: Input) {
     else parts.push({ text: block.text })
   }
   let alias: string | undefined
-  const settled = source.kind === 'subagent-settled'
+  let settled = source.kind === 'subagent-settled'
   let status = field('stopReason')
   let omitted = false
   const first = parts[0]
   if (first && 'text' in first) {
-    const text = first.text.replace(/^\s*这条通知触发了本轮回复。[ \t]*(?:\r?\n|$)/, '')
-    if (settled) {
+    const triggerNotice = /^\s*这条通知触发了本轮回复。[ \t]*(?:\r?\n|$)/
+    const text = first.text.replace(triggerNotice, '')
+    const federationSettlement = source.kind === 'agent-message' && field('deliveryKind') === 'settlement'
+    const named = federationSettlement
+      ? /^\[([^\r\n]+?) \(gen \d+\) · turn \d+ · (?:human|agent|mixed|system) · ([a-z-]+)(?: · 部分结果)?\](?:\r?\n|$)/.exec(text)
+      : null
+    const legacy = federationSettlement && !named
+      ? /^([^\r\n·]+) · turn \d+ · (?:human|agent|mixed|system) · ([a-z-]+)(?: · 部分结果)?(?:\r?\n|$)/.exec(text)
+      : null
+    const senderSeatId = field('senderSeatId')
+    const settlement = named ?? (senderSeatId === undefined || senderSeatId === legacy?.[1] ? legacy : null)
+    if (settlement) {
+      first.text = text.slice(settlement[0].length)
+      const reason = settlement[2]
+      if (reason !== 'completed') {
+        settled = true
+        status ??= reason
+      }
+    } else if (settled) {
       // The host may emit the envelope, marker and answer in separate text blocks.
       const prefix = /^Background subagent ([^\r\n]{1,256}?) (finished and will do no further work unless you send it more\.|finished\. It cannot receive follow-up messages\.|was stopped before it finished\.|ran out of room before it finished\.|declined the task\.|failed before it finished\.|ended abnormally \([^\r\n)]*\) before it finished\.)/.exec(text)
       alias = prefix?.[1]
@@ -43,13 +60,12 @@ export function teamMessage({ source, content }: Input) {
       if (content[1]?.type === 'text' && content[1].text === 'Its closing message:' && body.startsWith(content[1].text))
         body = body.slice(content[1].text.length)
       else body = body.replace(/^\s*(?:Its closing message:|It left no closing message\.|It sent you a message just before finishing, so its closing message is omitted\.)[ \t]*(?:\r?\n)?/, '')
-      first.text = body
+      first.text = body.replace(triggerNotice, '')
     } else {
       const prefix = /^Agent ([^\r\n]{1,256}?) sent a message:[ \t]?/.exec(text)
       alias = prefix?.[1]
-      first.text = prefix ? text.slice(prefix[0].length) : text
+      first.text = (prefix ? text.slice(prefix[0].length) : text).replace(triggerNotice, '')
     }
-    first.text = first.text.replace(/^\s*这条通知触发了本轮回复。[ \t]*(?:\r?\n|$)/, '')
   }
   return { senderId: field('senderSessionId') ?? field('senderId'), senderName: field('senderName') ?? alias, parts, settled, status, omitted }
 }

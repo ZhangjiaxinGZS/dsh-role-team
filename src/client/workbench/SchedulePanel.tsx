@@ -1,7 +1,8 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
-import { Notice, useAction, useLoad, useUi } from '../ui.js'
+import { Notice, useAction, useLoad, useUi, type FederatedTeamDetail } from '../ui.js'
+import { useFederatedPanelData, type FederatedPanelData } from './TaskBoard.js'
 import type { Input } from '../../shared/runtime.js'
-import type { ScheduleRow, Timing } from '../../shared/schedules.js'
+import { inferScheduleScope, type ScheduleScope, type ScheduleRow, type Timing } from '../../shared/schedules.js'
 
 function defaultRule(kind: Timing['kind']): Timing {
   const time_zone = Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -177,13 +178,59 @@ function TimingFields({ rule, change }: { rule: Timing; change: (value: Timing) 
   )
 }
 
+function ScopeFields({ scope, ownerSeatId, team, disabled, changeScope, changeOwner }: {
+  scope: ScheduleScope; ownerSeatId: string; team: FederatedTeamDetail; disabled: boolean
+  changeScope(value: ScheduleScope): void; changeOwner(id: string): void
+}) {
+  const { t } = useUi()
+  return <fieldset className="rt-schedule-scope" disabled={disabled}>
+    <legend>{t('scheduleScopeLabel')}</legend>
+    <div className="rt-segment">
+      {(['team', 'seat'] as const).map(value => <button type="button" key={value} aria-pressed={scope === value}
+        onClick={() => changeScope(value)}>{t(value === 'team' ? 'scheduleScopeTeam' : 'scheduleScopeSeat')}</button>)}
+    </div>
+    {scope === 'seat' && <label>{t('scheduleOwnerLabel')}
+      <select value={ownerSeatId} onChange={e => changeOwner(e.currentTarget.value)}>
+        {team.seats.filter(s => s.status === 'active').map(s => <option key={s.seatId} value={s.seatId}>{s.displayName}</option>)}
+      </select>
+    </label>}
+  </fieldset>
+}
+
+function ExistingScope({ binding, team, editable, locked, refresh }: {
+  binding: FederatedTeamDetail['schedules'][number]; team: FederatedTeamDetail; editable: boolean
+  locked: ReturnType<typeof useAction>; refresh(): void
+}) {
+  const { call, t } = useUi()
+  const savedScope = binding.scope ?? 'seat'
+  const [chosenScope, setScope] = useState<ScheduleScope>()
+  const scope = chosenScope ?? savedScope
+  const [owner, setOwner] = useState(binding.ownerSeatId)
+  const target = scope === 'team' ? team.run.leaderSeatId : owner
+  const name = team.seats.find(s => s.seatId === binding.ownerSeatId)?.displayName ?? binding.ownerSeatId
+  return <>
+    <p className="rt-timer-owner">{t(savedScope === 'team' ? 'scheduleScopeTeam' : 'scheduleScopeSeat')}
+      {' · '}{savedScope === 'team' && t('orgTreeLeaderBadge') + ' · '}{name}</p>
+    {editable && <>
+      <ScopeFields scope={scope} ownerSeatId={owner} team={team} disabled={locked.busy} changeScope={setScope} changeOwner={setOwner}/>
+      {((chosenScope !== undefined && chosenScope !== binding.scope) || target !== binding.ownerSeatId) && <button type="button" disabled={locked.busy || !team.seats.some(s => s.seatId === target && s.status === 'active')}
+        onClick={() => void locked.run(async () => {
+          await call('updateTeamScheduleScope', { runId: team.run.runId, scheduleId: binding.scheduleId, scope, ownerSeatId: target })
+          refresh()
+        })}>{t('save')}</button>}
+    </>}
+  </>
+}
+
 function Editor({
   runId,
   task,
   done,
   locked,
+  team,
 }: {
   runId: string
+  team?: FederatedTeamDetail
   task?: ScheduleRow
   done: () => void
   locked: ReturnType<typeof useAction>
@@ -192,6 +239,11 @@ function Editor({
   const [title, setTitle] = useState(task?.title ?? ''),
     [prompt, setPrompt] = useState(task?.prompt ?? '')
   const [rule, setRule] = useState(task?.timing ?? defaultRule('after'))
+  const [manualScope, setManualScope] = useState<ScheduleScope>()
+  const [owner, setOwner] = useState<string>()
+  const scope = manualScope ?? (team ? inferScheduleScope({ title, prompt }) : 'team')
+  const ownerSeatId = scope === 'seat' && owner ? owner : team?.run.leaderSeatId
+  const invalidOwner = team && !team.seats.some(s => s.seatId === ownerSeatId && s.status === 'active')
   const kinds: Timing['kind'][] = ['after', 'at', 'daily', 'weekly', 'cron']
   if (!kinds.includes(rule.kind)) kinds.push(rule.kind)
   return (
@@ -210,7 +262,7 @@ function Editor({
               prompt,
               ...(JSON.stringify(rule) !== JSON.stringify(task.timing) && { timing: rule }),
             })
-          else await call('createTeamSchedule', { runId, title, prompt, timing: rule })
+          else await call('createTeamSchedule', { runId, title, prompt, timing: rule, ...(team && { scope, ownerSeatId }) })
           done()
         })
       }}
@@ -242,6 +294,11 @@ function Editor({
           ))}
         </select>
       </label>
+      {team && <>
+        <ScopeFields scope={scope} ownerSeatId={ownerSeatId ?? ''} team={team} disabled={locked.busy}
+          changeScope={setManualScope} changeOwner={id => { setOwner(id); setManualScope('seat') }}/>
+        {!manualScope && <small>{t('scheduleScopeAutoHint')}</small>}
+      </>}
       <TimingFields rule={rule} change={setRule} />
       <footer>
         <button type="button" disabled={locked.busy} onClick={done}>
@@ -249,7 +306,7 @@ function Editor({
         </button>
         <button
           className="rt-primary"
-          disabled={locked.busy || (rule.kind === 'weekly' && !rule.weekly.weekdays.length)}
+          disabled={locked.busy || invalidOwner || (rule.kind === 'weekly' && !rule.weekly.weekdays.length)}
         >
           {t(task ? 'save' : 'create')}
         </button>
@@ -324,10 +381,12 @@ export function useTeamSchedules(runId: string, available: boolean) {
     () => available ? call('teamSchedules', { runId }) : Promise.resolve([]), available ? 2500 : 0)
 }
 
-export function SchedulePanel({ runId, active, tasks, available = true }: {
-  runId: string; active: boolean; tasks: ReturnType<typeof useTeamSchedules>; available?: boolean
+export function SchedulePanel({ runId, active, tasks, available = true, federated = false, federation, onOpenOrgTree }: {
+  runId: string; active: boolean; tasks: ReturnType<typeof useTeamSchedules>; available?: boolean; federated?: boolean; federation?: FederatedPanelData; onOpenOrgTree?: () => void
 }) {
   const { call, t } = useUi(), action = useAction()
+  const detail = useFederatedPanelData(runId, federated && available, federation)
+  const bindings = new Map(detail.data?.schedules.map(s => [s.scheduleId, s]))
   const [editor, setEditor] = useState<ScheduleRow | 'new'>(),
     [history, setHistory] = useState<ScheduleRow>(),
     [deleting, setDeleting] = useState<string>()
@@ -336,6 +395,7 @@ export function SchedulePanel({ runId, active, tasks, available = true }: {
     setHistory(undefined)
     action.clear()
     tasks.refresh()
+    detail.refresh()
   }
   function apply(task: ScheduleRow, operation: Input<'changeTeamSchedule'>['action']) {
     void action.run(async () => {
@@ -347,16 +407,18 @@ export function SchedulePanel({ runId, active, tasks, available = true }: {
       })
       setDeleting(undefined)
       tasks.refresh()
+      detail.refresh()
     })
   }
   if (!available) return <p>{t('schedulesUnavailable')}</p>
   return (
     <section className="rt-schedules">
-      <Notice>{action.error || tasks.error}</Notice>
+      <Notice>{action.error || tasks.error || detail.error}</Notice>
       {editor ? (
         <Editor
           runId={runId}
           task={editor === 'new' ? undefined : editor}
+          team={editor === 'new' && federated ? detail.data ?? undefined : undefined}
           done={list}
           locked={action}
         />
@@ -373,6 +435,7 @@ export function SchedulePanel({ runId, active, tasks, available = true }: {
             <div>
               <button
                 className="rt-primary"
+                disabled={federated && !detail.data}
                 onClick={() => {
                   action.clear()
                   setEditor('new')
@@ -382,8 +445,16 @@ export function SchedulePanel({ runId, active, tasks, available = true }: {
               </button>
             </div>
           )}
+          {federated && active && onOpenOrgTree && tasks.data?.some(task => task.status !== 'ended' && bindings.has(task.id) && bindings.get(task.id)?.scope !== 'team') && (
+            <div className="rt-timer-tree-link">
+              <small>{t('scheduleDragTreeHint')}</small>
+              <button onClick={onOpenOrgTree}>{t('scheduleMoveInOrgTree')}</button>
+            </div>
+          )}
           {!tasks.data ? <p>{t('loading')}</p> : !tasks.data.length && <p>{t('emptyTimers')}</p>}
-          {tasks.data?.map((task) => (
+          {tasks.data?.map(task => {
+            const binding = bindings.get(task.id)
+            return (
             <article className="rt-timer-card" key={task.id}>
               <header>
                 <h4>{task.title}</h4>
@@ -398,6 +469,11 @@ export function SchedulePanel({ runId, active, tasks, available = true }: {
                   <dd><time dateTime={task.scheduledAt}>{new Date(task.scheduledAt).toLocaleString()}</time></dd>
                 </div>}
               </dl>
+              {federated && (detail.data && binding ? <ExistingScope
+                key={JSON.stringify([binding.scope, binding.ownerSeatId, binding.bindingRevision])}
+                team={detail.data} binding={binding} editable={active && task.status !== 'ended'} locked={action}
+                refresh={() => { tasks.refresh(); detail.refresh() }}/>
+                : <p className="rt-timer-owner">{t(detail.data ? 'unassigned' : 'loading')}</p>)}
               <SchedulePrompt text={task.prompt} />
               {deleting === task.id ? (
                 <div className="rt-timer-confirm" role="group" aria-label={t('deleteTimer')}>
@@ -442,7 +518,8 @@ export function SchedulePanel({ runId, active, tasks, available = true }: {
                 </div>
               )}
             </article>
-          ))}
+            )
+          })}
         </div>
       )}
     </section>

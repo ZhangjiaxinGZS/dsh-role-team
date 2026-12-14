@@ -1,3 +1,5 @@
+import { useSyncExternalStore } from 'react'
+import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { trainingChangeDefinition } from './roles/training-change-events.js'
 import { registerTrainingChangeTail } from './roles/TrainingChangeTail.js'
 import type {
@@ -28,9 +30,11 @@ import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/d
 import en from '../../locales/en-US.json' with { type: 'json' }
 import zh from '../../locales/zh-CN.json' with { type: 'json' }
 import css from './ui.css'
+import orgTreeCss from './org-tree/org-tree.css'
 import { TYPERT_REMOTE } from '../shared/remote.js'
 import { createPluginUpdate } from './plugin-update.js'
 import { Client, unwrap, type Labels, type Ui } from './ui.js'
+import { WorkspaceSessions } from './workbench/session-cache.js'
 import { observeCompletions } from './workbench/activity.js'
 import { prefillReviewDraft, registerReviewMentions } from './roles/ReviewMentions.js'
 import { registerTeamMentions } from './workbench/TeamMentions.js'
@@ -70,17 +74,11 @@ function mount(ctx: Context) {
   ctx.effect(() => ctx.locale.register('roleTeam', { en: en.ui, zh: zh.ui }))
   ctx.effect(() => {
     const style = document.createElement('style')
-    style.textContent = css
+    style.textContent = css + '\n' + orgTreeCss
     document.head.append(style)
     return () => style.remove()
   })
   const t = ctx.locale.bind('roleTeam')
-  const workspace = ctx.get('uiWorkspace') as
-    | { pickDirectory?: () => Promise<string | null> }
-    | undefined
-  const desktop = (
-    globalThis as typeof globalThis & { __DSH_DIRECTORY_PICKER__?: { pick(): Promise<string | null> } }
-  ).__DSH_DIRECTORY_PICKER__
   const options = { source: 'roleTeam' as const, facets: { conversation: true as const } }
   const presetRemote = () =>
     ctx.get(
@@ -88,11 +86,15 @@ function mount(ctx: Context) {
     ) as import('@deepseek-ai/dsh-typert-protocol').TypertRemoteNamespaceMap['agentPresets']
   const sessionRemote = () =>
     ctx.get('remote.session') as import('@deepseek-ai/dsh-typert-protocol').TypertRemoteNamespaceMap['session']
+  const sharedSessions = new WorkspaceSessions()
+  ctx.effect(() => () => sharedSessions.clear())
   const shared: Ui = {
+    sessions: sharedSessions,
+    cache: new Map<string, unknown>(),
+    get supportsFederatedCreation() { return typeof ctx.remote.roleTeam?.createFederatedTeam === 'function' },
     pluginUpdate: createPluginUpdate(ctx),
     get language(): 'zh' | 'en' { return ctx.locale.getLocale().active === 'zh' ? 'zh' : 'en' },
     t,
-    get sessionStatus() { return ctx.get('uiSession.sessionStatus') },
     presets: {
       async list() {
         const { presets } = unwrap(await presetRemote().list())
@@ -131,25 +133,47 @@ function mount(ctx: Context) {
     sessionList: ctx.sessions.list,
     call: (async (method, ...args) => {
       const input =
-        method === 'createTeam' || method === 'createTraining' || method === 'openTraining'
+        method === 'createFederatedTeam' || method === 'createTeam' || method === 'createTraining' || method === 'openTraining'
           ? [{ ...Object(args[0]), locale: ctx.locale.getLocale().active === 'zh' ? 'zh' : 'en' }]
           : args
       return unwrap(await Reflect.apply(ctx.remote.roleTeam[method], ctx.remote.roleTeam, input))
     }) as Ui['call'],
     SessionProvider: ({ children }) => children,
     chat: () => null,
-    pick: desktop?.pick
-      ? () => desktop.pick()
-      : workspace?.pickDirectory
-        ? () => workspace.pickDirectory!()
-        : undefined,
+    async pick() {
+      const desktop = (globalThis as typeof globalThis & {
+        __DSH_DIRECTORY_PICKER__?: { pick(): Promise<string | null> }
+      }).__DSH_DIRECTORY_PICKER__
+      if (desktop?.pick) return desktop.pick()
+      const workspace = ctx.get('uiWorkspace') as { pickDirectory?(): Promise<string | null> } | undefined
+      if (workspace?.pickDirectory) return workspace.pickDirectory()
+      const remote = ctx.get('remote.directoryPicker') as { pick?(): Promise<RemoteResult<string | null>> } | undefined
+      if (remote?.pick) return unwrap(await remote.pick())
+    },
   }
   ctx.inject(['inputTriggers', 'uiConversation'], scope => {
     registerTeamMentions(scope, shared.call, t)
     registerTeamFileMentions(scope, shared.call, t)
     registerReviewMentions(scope, shared.call, t)
   })
-  ctx.inject(['uiSession.sessionStatus'], scope => scope.effect(() => observeCompletions(scope.uiSession.sessionStatus)))
+  // The workspace can outlive the optional status service. Rebind mounted panes
+  // when it arrives or unloads, without rerendering Main on every status change.
+  let status: Ui['sessionStatus']
+  const statusListeners = new Set<() => void>()
+  const subscribeStatus = (notify: () => void) => {
+    statusListeners.add(notify)
+    return () => { statusListeners.delete(notify) }
+  }
+  ctx.inject(['uiSession.sessionStatus'], scope => scope.effect(() => {
+    status = scope.uiSession.sessionStatus
+    const stop = observeCompletions(status)
+    for (const notify of statusListeners) notify()
+    return () => {
+      stop()
+      status = undefined
+      for (const notify of statusListeners) notify()
+    }
+  }))
   registerTeamTrigger(ctx, shared.call, t)
   registerTeamReportTail(ctx, shared)
   ctx.inject(['uiConversation'], scope => scope.uiConversation.events.register(trainingChangeDefinition))
@@ -159,9 +183,10 @@ function mount(ctx: Context) {
     renderSlot,
     t,
   }: PropsRenderSlots<'roleTeam.chat'> & PropsLocale<'roleTeam'>) {
+    const sessionStatus = useSyncExternalStore(subscribeStatus, () => status)
     return (
       <Client.Provider
-        value={{ ...shared, t, SessionProvider, chat: () => renderSlot('roleTeam.chat', {}) }}
+        value={{ ...shared, sessionStatus, t, SessionProvider, chat: () => renderSlot('roleTeam.chat', {}) }}
       >
         <App />
       </Client.Provider>
@@ -204,8 +229,9 @@ function mount(ctx: Context) {
     ),
   )
   shared.preview = registerPreviewWorkspace(ctx, Main, async id => {
-    const runs = await shared.call('listTeams', {})
-    return runs.find(run => run.rootSessionId === id && (run.status === 'active' || run.status === 'archived'))?.runId
+    const runs = await shared.call('listTeams', { includeMemberCounts: true })
+    return runs.find(run => (run.status === 'active' || run.status === 'archived') &&
+      (run.rootSessionId === id || run.memberSessionIds?.includes(id)))?.runId
   })
   // Share the host's per-session view store and selection action. The host owns its header outlet.
   ctx.slots.inject('roleTeam.chat', () => {

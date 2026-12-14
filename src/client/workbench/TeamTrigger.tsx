@@ -5,6 +5,7 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import { extractMarkdownPlainText, IconChevronDownOutlineRegular, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react'
 import { foldTurnReports, teamMessage, type Message, type ReportMessage } from './team-report-folding.js'
+import { isSilentTeamNotice } from '../../shared/message-taxonomy.js'
 import type { Ui } from '../ui.js'
 
 export { teamMessage } from './team-report-folding.js'
@@ -79,11 +80,6 @@ export function TeamMessageCard({ message, name, time, t, fromParent = false }: 
   </section>
 }
 
-function isSilentHostNotice(source: unknown): boolean {
-  if (!source || typeof source !== 'object' || !('kind' in source)) return false
-  return source.kind === 'team-brief-reminder' || source.kind === 'team-brief' || source.kind === 'team-policy' || source.kind === 'team-roster'
-}
-
 // Native turn sources return stable immutable arrays. All seats reading the same
 // pair share the fold, and dropping an event window also releases its cache.
 type Rows = readonly ContextMessageNode[]
@@ -147,7 +143,7 @@ export function registerTeamTrigger(ctx: Context, call: Ui['call'], t: Text) {
     const { node, useChat, sessionId } = props
     const { contexts, reports } = useTurnReports(useChat, node.data.turn)
     return <>{contexts.filter(row => inProcess(row.seq, props)).map(row => {
-      if (isSilentHostNotice(row.source)) return null
+      if (isSilentTeamNotice(row.source)) return null
       const report = reports.get(row.seq)
       return report && !report.consumed && <Report key={row.seq} message={report.message} sessionId={sessionId} time={row.time} fallback={null} />
     })}</>
@@ -181,7 +177,7 @@ export function registerTeamTrigger(ctx: Context, call: Ui['call'], t: Text) {
   for (const key of ['turn-trigger', 'context'] as const) {
     register(key, (props, native) => {
       const { data } = props.node
-      if (isSilentHostNotice(data.source)) return null
+      if (isSilentTeamNotice(data.source)) return null
       const location = props.node.location
       const turn = location?.kind === 'turn' || location?.kind === 'step' ? location.turn?.turn : undefined
       return turn === undefined ? reportRow(props, native, teamMessage(data)) : <TurnRow props={props} native={native} turn={turn} />

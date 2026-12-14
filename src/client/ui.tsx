@@ -25,9 +25,10 @@ import type en from '../../locales/en-US.json'
 
 export type Labels = keyof typeof en.ui
 export type Seat = IndexRecord<'team_seats'>
-export type Run = IndexRecord<'team_runs'>
+export type Run = IndexRecord<'team_runs'> & { engine?: 'native-tree-v1' | 'federated-roots-v1'; memberCount?: number; memberSessionIds?: string[] }
 export type Training = IndexRecord<'training_sessions'>
-export type Team = { run: Run; seats: Seat[]; formalSessionIds?: string[]; capabilities?: { schedules: boolean } }
+export type Team = { engine?: 'native-tree-v1' | 'federated-roots-v1'; run: Run; seats: Seat[]; formalSessionIds?: string[]; capabilities?: { schedules: boolean } }
+export type FederatedTeamDetail = Awaited<ReturnType<RoleTeamRpc['getFederatedTeam']>>
 export type SessionTarget = Parameters<ISessions['retain']>[0]
 export type PreviewState = 'unavailable' | 'closed' | 'open'
 export interface WorkspacePreview {
@@ -40,6 +41,8 @@ export interface WorkspacePreview {
   toggle(): void
 }
 export interface Ui {
+  cache?: Map<string, unknown>
+  sessions?: import('./workbench/session-cache.js').WorkspaceSessions
   language?: 'zh' | 'en'
   call<K extends keyof RoleTeamRpc>(
     method: K,
@@ -62,7 +65,7 @@ export interface Ui {
   permissions?: {
     list(): Promise<{ options: { value: string; name: string }[]; defaultPreset: string } | null>
   }
-  pick?: () => Promise<string | null>
+  pick?: () => Promise<string | null | undefined>
   settings?: {
     read(): Promise<{ revision: number; writable: boolean }>
     write(path: string, revision: number): Promise<void>
@@ -100,12 +103,17 @@ export function useAction() {
   return { busy, error, run, clear: () => setError('') }
 }
 /** Keep only results for the visible identity. Overlapping refreshes cannot publish stale data. */
-export function useLoad<T>(key: string, read: () => Promise<T>, interval = 0, revision?: string) {
+export function useLoad<T>(key: string, read: () => Promise<T>, interval = 0, revision?: string, cacheKey?: string) {
+  const sharedCache = useContext(Client)?.cache
+  const cache = cacheKey && key ? sharedCache : undefined
+  type LoadState = { key: string; data?: T; error?: string }
+  const cached = (): LoadState | undefined => cacheKey && cache?.has(cacheKey)
+    ? { key, data: cache.get(cacheKey) as T } : undefined
   const reader = useRef(read)
   reader.current = read
   const sequence = useRef(0),
     [version, setVersion] = useState(0)
-  const [state, setState] = useState<{ key: string; data?: T; error?: string }>({ key: '' })
+  const [state, setState] = useState<LoadState>(() => cached() ?? { key: '' })
   useEffect(() => {
     let alive = true,
       pending = false
@@ -115,12 +123,15 @@ export function useLoad<T>(key: string, read: () => Promise<T>, interval = 0, re
       pending = true
       try {
         const data = await reader.current()
-        if (alive && seq === sequence.current) setState({ key, data })
+        if (alive && seq === sequence.current) {
+          if (cacheKey) cache?.set(cacheKey, data)
+          setState({ key, data })
+        }
       } catch (e) {
         if (alive && seq === sequence.current)
           setState((last) => ({
             key,
-            data: last.key === key ? last.data : undefined,
+            data: last.key === key ? last.data : cached()?.data,
             error: String(e instanceof Error ? e.message : e),
           }))
       } finally {
@@ -137,9 +148,9 @@ export function useLoad<T>(key: string, read: () => Promise<T>, interval = 0, re
       alive = false
       window.clearInterval(timer)
     }
-  }, [key, interval, version, revision])
+  }, [key, interval, version, revision, cache, cacheKey])
   return {
-    ...(state.key === key ? state : {}),
+    ...(state.key === key ? state : cached() ?? {}),
     refresh: useCallback(() => setVersion((v) => v + 1), []),
   }
 }
@@ -259,9 +270,40 @@ export function MoreMenu({
     setOpen({ x: e.clientX, y: e.clientY })
   }}>{children}{menu}</div>
 }
+function DirectoryPickerModal({ initial, select, close }: {
+  initial: string
+  select: (path: string) => void
+  close: () => void
+}) {
+  const { t, call } = useUi()
+  const [path, setPath] = useState(initial)
+  const { data, error } = useLoad(path, () => call('browseDirectories', { path }))
+  return <Modal title={t('browseDirTitle')} close={close}>
+    <div className="rt-directory-picker">
+      <Notice>{error}</Notice>
+      {!data && !error && <p role="status">{t('loading')}</p>}
+      {data && <>
+        {data.workspaces.length > 0 && <fieldset className="rt-directory-workspaces">
+          <legend>{t('browseDirWorkspaces')}</legend>
+          {data.workspaces.map(ws => <button key={ws} type="button" onClick={() => setPath(ws)}>{ws}</button>)}
+        </fieldset>}
+        <div className="rt-directory-current">
+          <button type="button" disabled={!data.parent} onClick={() => data.parent && setPath(data.parent)}>{t('browseDirUp')}</button>
+          <span>{data.current}</span>
+        </div>
+        <div className="rt-directory-list">
+          {data.directories.map(dir => <button type="button" key={dir.path} onClick={() => setPath(dir.path)}>{dir.name}</button>)}
+          {!data.directories.length && <small>{t('browseDirEmpty')}</small>}
+        </div>
+        <button type="button" onClick={() => select(data.current)}>{t('browseDirSelectHere')}</button>
+      </>}
+    </div>
+  </Modal>
+}
 export function PathInput({ value, onChange }: { value: string; onChange: (path: string) => void }) {
-  const { t, pick } = useUi(),
-    a = useAction()
+  const { t, pick } = useUi()
+  const a = useAction()
+  const [browsing, setBrowsing] = useState(false)
   return (
     <>
       <label>
@@ -273,23 +315,19 @@ export function PathInput({ value, onChange }: { value: string; onChange: (path:
             onChange={(e) => onChange(e.target.value)}
             placeholder="/workspace/project"
           />
-          {pick && (
-            <button
-              type="button"
-              disabled={a.busy}
-              onClick={() =>
-                a.run(async () => {
-                  const path = await pick()
-                  if (path) onChange(path)
-                })
-              }
-            >
-              {t('browse')}
-            </button>
-          )}
+          <button type="button" disabled={a.busy} onClick={() => {
+            void a.run(async () => {
+              const path = await pick?.()
+              if (path === undefined) setBrowsing(true)
+              else if (path) onChange(path)
+            })
+          }}>{t('browse')}</button>
         </span>
       </label>
-      <small>{t('dirHint')}</small>
+      {browsing && <DirectoryPickerModal initial={value} close={() => setBrowsing(false)} select={path => {
+        onChange(path)
+        setBrowsing(false)
+      }} />}
       <Notice>{a.error}</Notice>
     </>
   )

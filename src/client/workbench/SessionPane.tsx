@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
+import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import {
   Menu,
   Tooltip,
@@ -109,7 +109,7 @@ export function useRetainedSession(target: SessionTarget, draftOwner?: string) {
   }, [id, parent, mode, retain, sessionList, attempt, cache, draftOwner])
   return { reference, error, retry: () => retry((v) => v + 1) }
 }
-function BoundPane({
+const BoundPane = memo(function BoundPane({
   target,
   draftOwner,
   seat,
@@ -252,7 +252,7 @@ function BoundPane({
       </section>
     </SessionProvider>
   )
-}
+})
 const PaneContext = createContext<{
   formalSessionIds?: readonly string[]
   toolbarActions?: ReactNode
@@ -280,7 +280,7 @@ export function SessionChat(
     phase: 'active',
     onWorkspaceSelected: async () => {},
   } as const
-  const { reference, seat, readOnly, toolbarActions, chatHint, formalSessionIds } = useContext(PaneContext)!
+  const { reference, seat, leaderSessionId, readOnly, toolbarActions, chatHint, formalSessionIds } = useContext(PaneContext)!
   const tabs = props
     .useConversationViews((views) => views)
     .filter((view) => view.id === 'chat' || view.id === 'trajectory')
@@ -311,7 +311,7 @@ export function SessionChat(
     <div
       className="rt-chat"
       data-read-only={readOnly || undefined}
-      data-child={seat?.parentSeatId ? true : undefined}
+      data-child={seat?.parentSeatId && leaderSessionId ? true : undefined}
     >
       <div className="rt-transcript">
         {(!mobile || hasViews || toolbarActions) && <div className="rt-session-bar">

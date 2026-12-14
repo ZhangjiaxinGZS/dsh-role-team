@@ -131,7 +131,7 @@ export function registerPreviewWorkspace(ctx: Context, Main: ComponentType<Works
         if (!id) return
         void teamForRoot(id).then(runId => {
           if (disposed || !runId || candidate() !== id) return
-          openWorkspaceTeam(runId)
+          openWorkspaceTeam(runId, id)
           layout.selectPanel(rolePanel)
         }).catch(error => ctx.logger.warn('Could not open workspace team: ' + String(error)))
       })

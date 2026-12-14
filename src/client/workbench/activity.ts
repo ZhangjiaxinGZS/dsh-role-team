@@ -27,6 +27,22 @@ function activity(store: StatusStore | undefined, id: string) {
   return 'seatIdle'
 }
 
+const emptySubscribe = () => () => {}
+const emptySnapshot = () => undefined
+
+export function useActivitySummary(ids: readonly string[]) {
+  const { sessionStatus } = useUi()
+  const store = ids.length ? sessionStatus : undefined
+  const snapshot = useSyncExternalStore(store?.subscribe ?? emptySubscribe, store?.getSnapshot ?? emptySnapshot)
+  let working = 0, approval = 0
+  for (const id of ids) {
+    const status = snapshot?.get(id as SessionId)
+    if (status?.pendingInteraction?.kind === 'approval') approval++
+    else if (status?.running) working++
+  }
+  return { working, approval }
+}
+
 export function useActivity(ids: readonly string[], leader: string, aggregate: boolean) {
   const { sessionStatus: store } = useUi()
   return useSyncExternalStore(listener => {
