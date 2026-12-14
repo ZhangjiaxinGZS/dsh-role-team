@@ -76,7 +76,7 @@ const toolSpecs = {
   })),
   list_agents: toolSpec('non-work', z.strictObject({}), true),
   interrupt_agent: toolSpec('work', z.strictObject({ agent: id, expectedTurn: z.int().positive(), expectedGeneration: revision })),
-  wait_agent: toolSpec('non-work', z.strictObject({ timeout_ms: z.int().positive().max(2_147_483_647).optional() })),
+  wait_agent: toolSpec('non-work', z.strictObject({})),
   team_task_create: toolSpec('non-work', z.strictObject({
     title: id, description: id.optional(), owner: id.optional(), blockedBy: z.array(id).optional(), expectedRevision: revision.optional(),
     writeScopes: z.array(id).optional(),
@@ -122,9 +122,7 @@ const scheduleTool = (name: string) => /^schedule[_-]/.test(name)
 function isWakingInboxMessage({ source }: UserMessage, hasOpenDelegations: boolean): boolean {
   if (isDirectNoticeSource(source)) return false
   if (source.kind !== 'agent-message' || !('deliveryKind' in source)) return true
-  // A peer followup belongs to the next turn, even when its insertion is observed now.
-  if (source.deliveryKind === 'direct' && 'relation' in source && source.relation === 'sibling' &&
-    'deliveryMode' in source && source.deliveryMode === 'followup') return false
+  if (source.deliveryKind === 'direct' && 'relation' in source && source.relation === 'sibling') return false
   if (source.deliveryKind !== 'settlement') return true
   if (!hasOpenDelegations && (!('deliveryMode' in source) || source.deliveryMode !== 'inject')) return true
   return ('intent' in source && source.intent === 'question') ||
@@ -134,10 +132,10 @@ function isWakingInboxMessage({ source }: UserMessage, hasOpenDelegations: boole
 }
 
 type WaitResult = {
-  timedOut: boolean
+  timedOut: false
   allSettled: boolean
   activeDelegations: string[]
-  reason: 'all_settled' | 'input_arrived' | 'timeout' | 'delegations_idle'
+  reason: 'all_settled' | 'input_arrived' | 'delegations_idle'
   idleDelegations?: string[]
 }
 
@@ -160,9 +158,9 @@ function sameQuiescence(a: QuiescenceSnapshot, b: QuiescenceSnapshot) {
 }
 
 function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServices, parent: RootBinding,
-  hasNativeSubagents: (signal: AbortSignal) => Promise<boolean>, seen: Set<MessageId>, timeoutMs: number | undefined, signal: AbortSignal) {
+  hasNativeSubagents: (signal: AbortSignal) => Promise<boolean>, seen: Set<MessageId>, signal: AbortSignal) {
   const activeOf = async () => (await services.delegations?.activeOf(parent)) ?? []
-  const quiescence = timeoutMs === undefined ? services.quiescence : undefined
+  const { quiescence } = services
   return new Promise<WaitResult>((resolve, reject) => {
     let done = false
     let checking = 0
@@ -177,7 +175,6 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
     const finish = (settle: () => void) => {
       if (done) return
       done = true
-      clearTimeout(timer)
       offDelegations?.()
       offInbox()
       offDisposed()
@@ -196,7 +193,7 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
         if (!seats.has(toSeatId)) seats.set(toSeatId, toDisplayName)
       }
       const activeDelegations = [...seats.values()]
-      resolve({ timedOut: reason === 'timeout', allSettled: active.length === 0, activeDelegations, reason,
+      resolve({ timedOut: false, allSettled: active.length === 0, activeDelegations, reason,
         ...(reason === 'delegations_idle' ? { idleDelegations: activeDelegations } : {}) })
     })
     const wakingInputs = (hasOpenDelegations: boolean) => [...(agent.inbox?.nextStep ?? []), ...inserted.values()]
@@ -218,7 +215,8 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
     const offActivity = quiescence?.onActivity((id, recheck) => {
       if (!watched.has(id) || done) return
       invalidate()
-      if (recheck) checkQuiescence()
+      // A non-interrupting steer still advances the caller's session sequence.
+      if (recheck || id === parent.sessionId) checkQuiescence()
     })
     const refresh = async () => {
       const revision = ++checking
@@ -242,10 +240,12 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
     const offInbox = scope.on('agent/inbox/inserted', ({ agent: recipient, message }) => {
       if (recipient !== agent || done || seen.has(message.id)) return
       if (isDirectNoticeSource(message.source)) return
-      invalidate()
       // Buffered settlements are still available in nextStep. Keep other live
       // insertions too, including user messages queued for a later turn.
-      if (isWakingInboxMessage(message, true)) inserted.set(message.id, message)
+      if (isWakingInboxMessage(message, true)) {
+        invalidate()
+        inserted.set(message.id, message)
+      }
       void refresh().catch(fail)
     })
     // Invalidate any pending snapshot on admission. The end follows parent
@@ -278,8 +278,6 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
       }
       void refresh().catch(fail)
     })
-    const timer = timeoutMs === undefined ? undefined
-      : setTimeout(() => { void activeOf().then(active => complete('timeout', active), fail) }, timeoutMs)
     signal.addEventListener('abort', onAbort, { once: true })
     // Subscribe before taking the ledger and inbox snapshots.
     if (signal.aborted) onAbort()
@@ -458,11 +456,11 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     return turn.openTurnStartSeq === null ? null : { live, turn: turn.lastTurn }
   }
 
-  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice for acknowledgments, FYIs or progress updates that require no action and do not wake the recipient. Omitted intent defaults to assign for direct reports and question for other neighbors. Other peer messages are queued for the recipient’s next turn.',
+  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice for acknowledgments, FYIs or progress updates that require no action and do not wake the recipient. Omitted intent defaults to assign for direct reports and question for other neighbors.',
     async (args, { seats, self }, exec) => {
       const { parent, siblings, children } = projectNeighborhood(seats, seatId)
       const toSeatId = resolveAddress(args.agent, parent ? [parent, ...siblings, ...children] : children)
-      const mode = args.intent === 'notice' ? 'inject' : siblings.some(seat => seat.seatId === toSeatId) ? 'followup' : 'steer'
+      const mode = args.intent === 'notice' ? 'inject' : 'steer'
       let receipt
       try {
         if (args.intent === 'report' && parent?.seatId === toSeatId && sends.some(call => call.id === exec.callId) &&
@@ -473,7 +471,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
               return other.intent !== 'notice' && children.some(child => child.seatId === resolveAddress(other.agent, [parent, ...siblings, ...children]))
             } catch { return false }
           })) throw new ReportNotReady()
-        receipt = await services.send({ from: rootBinding(self), toSeatId, text: args.message, mode,
+        receipt = await services.send({ from: rootBinding(self), toSeatId, text: args.message, mode, locale: language,
           turn: scope.agents.turnBoundaryOf(agent.session).lastTurn, senderSeq: agent.session.seq - 1,
           deliveryId: exec.callId, ...(args.intent ? { intent: args.intent } : {}) }, exec.signal)
       } catch (error) {
@@ -516,13 +514,13 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       return { accepted: true }
     })
   tool('wait_agent', language === 'zh'
-    ? '仅等待直属下属和私有子代理完成工作，不等待上级或同级的答复。向上级或同级提问后，直接结束本轮等待来信，不要调用 wait_agent。省略 timeout_ms 时，全部结单即返回。下属请示、异常回报或用户插话会立即唤醒，其他委派未完成时普通回报会缓冲。无超时等待返回 delegations_idle 表示仍有未结委派但全员停工，可向列出的直属下属确认阻塞。仅定时查看进展时传 timeout_ms（毫秒）。'
-    : 'Wait only for direct reports and private subagents to finish. This tool does not wait for replies from your supervisor or peers. After asking them a question, end the turn and await their reply without calling wait_agent. Omit timeout_ms to return when all work settles. Blocking questions, urgent failures and user input interrupt the wait immediately. Ordinary reports stay buffered while other delegations run. If an untimed wait returns delegations_idle, work is open but stalled. Check with the listed direct reports. Set timeout_ms only for a timed progress check.',
-    async ({ timeout_ms }, { self }, exec) => {
+    ? '仅等待直属下属和私有子代理完成工作，不等待上级或同级的答复。向上级或同级提问后，直接结束本轮等待来信，不要调用 wait_agent。全部结单即返回。上级指令、下属请示、异常或用户插话会打断等待。delegations_idle 表示仍有委派但全员停工，请向列出的下属确认阻塞。'
+    : 'Wait only for direct reports and private subagents to finish. This tool does not wait for replies from your supervisor or peers. After asking them a question, end the turn and await their reply without calling wait_agent. Returns when all work settles. Supervisor instructions, child questions, failures and user input interrupt the wait. On delegations_idle, check blockers with the listed reports.',
+    async (_, { self }, exec) => {
       if (!reportedInput || reportedInput.rootCallId !== exec.rootCallId)
         reportedInput = { rootCallId: exec.rootCallId, ids: new Set() }
       return waitForAgent(scope, agent, services, rootBinding(self), hasNativeSubagents,
-        reportedInput.ids, timeout_ms, AbortSignal.any([exec.signal, lifetime.signal]))
+        reportedInput.ids, AbortSignal.any([exec.signal, lifetime.signal]))
     })
   tool('team_task_create', 'Create a pending task with optional description, visible dependencies, and writeScopes listing files or directories this task owns. Address the owner by seat ID or unique display name. The board revision is optional.',
     async (args, { seats }) => {

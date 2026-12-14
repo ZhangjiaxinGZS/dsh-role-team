@@ -236,19 +236,21 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
       parent: seatId === parent.seatId || sessionId === parent.sessionId,
       child: 'relation' in source ? source.relation === 'parent' : sender?.parentSeatId === turn.from.seatId,
       sibling,
-      // The recipient can finish before the sender's turn seals the transfer.
+      // The edge belongs to the sender until transfer, then carries the handoff delivery ID.
       inboundHandoff: sibling && sender && sender.currentSessionId === sessionId &&
         'deliveryId' in source && (!('intent' in source) || source.intent === 'handoff') &&
-        edges.some(edge => matchesDelegation(edge, parent, rootBinding(sender))),
+        edges.some(edge => matchesDelegation(edge, parent, rootBinding(sender)) ||
+          (edge.id === source.deliveryId && matchesDelegation(edge, parent, turn.from))),
       notice: 'causality' in source && source.causality === 'notice',
     }
   })
-  const owesParent = relaySenders.some(sender => (sender.parent && !sender.notice) || sender.inboundHandoff) ||
+  const owesParent = relaySenders.some(sender => sender.parent && !sender.notice) ||
     edges.some(edge => matchesDelegation(edge, parent, turn.from))
   const fromChildOnly = !human && relay && relaySenders.every(sender => sender.child && !sender.parent)
   const fromSiblingOnly = !human && relay && relaySenders.every(sender => sender.sibling && !sender.parent && !sender.child)
   if (human && !relay) return wake('notice', !hasOpenChildren)
-  if (((fromChildOnly || fromSiblingOnly) && !owesParent) || hasOpenChildren) return silent
+  if (fromSiblingOnly && !relaySenders.some(sender => sender.inboundHandoff)) return silent
+  if ((fromChildOnly && !owesParent) || hasOpenChildren) return silent
 
   if (!human && sent.length && sent.every(r => r.relation === 'sibling')) {
     const handoff = candidates.find(r => (r.intent === 'handoff' || r.intent === undefined) &&

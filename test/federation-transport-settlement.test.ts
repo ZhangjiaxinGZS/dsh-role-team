@@ -96,6 +96,16 @@ it.each(['steer', 'followup', 'inject'] as const)('delivers %s with durable agen
   expect(await bus.directReceipts(binding('x'), 2)).toEqual([])
 })
 
+it.each(['en', 'zh'] as const)('adds a %s peer reply hint without changing the original delivery hash', async locale => {
+  const peer = message('y', { text: 'Original question', locale })
+  expect(await bus.send(peer)).toMatchObject({ textHash: federationDigest(peer.text) })
+  const [body] = messages()
+  expect(body).toContain(locale === 'zh' ? '纯文字不会发回同级' : 'Plain text is not sent back')
+  expect(body).toContain('send_message')
+  expect(body).toContain('intent: "notice"')
+  expect(body).toMatch(/\nOriginal question$/)
+})
+
 it('parks direct notices idempotently and keeps them out of live and cold delegation accounting', async () => {
   const parent = binding('a')
   const open = () => settlement.activeDelegationsOf(run.runId, parent)

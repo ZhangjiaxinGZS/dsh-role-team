@@ -186,6 +186,22 @@ it('delivers an upward question immediately, then includes the later result in f
   expect(await settlement.activeDelegationsOf(run.runId, binding('parent'))).toEqual([])
 })
 
+it('keeps the original assignment open when a peer asks a question during an upward clarification (B02)', async () => {
+  await send('parent', 'a', 'record-contract')
+  await send('a', 'parent', 'blocked', 'Which fingerprint is valid?', 'question')
+  expect(await settle('a', 'completed', 'Awaiting a decision.')).toMatchObject({ action: 'silent' })
+  await send('peer', 'a', 'peer-question', 'Does the fixture match?', 'question')
+  expect(await settle('a', 'completed', 'Confirmed, signature still pending.', 2))
+    .toMatchObject({ action: 'silent', status: 'confirmed', text: '' })
+  expect(parentModes()).toEqual(['steer'])
+  expect(await settlement.activeDelegationsOf(run.runId, binding('parent')))
+    .toMatchObject([{ id: 'record-contract' }])
+  await send('parent', 'a', 'advice', 'Use the short fingerprint.', 'question')
+  expect(await settle('a', 'completed', 'Contract signed.', 3))
+    .toMatchObject({ action: 'wake', closedDelegations: ['record-contract', 'advice'] })
+  expect(parentModes()).toEqual(['steer', 'followup'])
+})
+
 it('opens downward questions and handoffs live and after replay, keeping the sender waiting for its child', async () => {
   seats.push(seat('lead', null))
   seats.find(row => row.seatId === 'parent')!.parentSeatId = 'lead'

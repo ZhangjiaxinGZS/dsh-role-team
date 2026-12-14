@@ -179,7 +179,7 @@ it('shows wait_agent for a leaf with a running private continuable subagent and 
   expect(await visible('wait_agent')).toBe(false)
   children.set(child, { status: 'running' })
   expect(await visible('wait_agent')).toBe(true)
-  const result = call('wait_agent', { timeout_ms: 1000 })
+  const result = call('wait_agent', {})
   const finished = observe(result)
   await flush()
   expect(finished()).toBe(false)
@@ -253,7 +253,7 @@ it('keeps ordinary reports behind the Fan-In barrier until final delivery comple
   services.waitForDeliveries = vi.fn(() => barrier.promise)
   setActive([delegation('a'), delegation('b')])
   const { call, deliver, handlers } = testScope(services)
-  const result = call('wait_agent', { timeout_ms: 1000 })
+  const result = call('wait_agent', {})
   const finished = observe(result)
   await flush()
   setActive([delegation('b')])
@@ -285,7 +285,6 @@ it.each([
   ['upward report', () => report({ deliveryKind: 'direct', relation: 'parent', deliveryMode: 'steer', intent: 'report' })],
   ['urgent settlement', () => report({ urgent: true })],
   ['abnormal settlement', () => report({ reason: 'failed' })],
-  ['peer steer', () => report({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'steer' })],
   ['native subagent message', () => inbox({ kind: 'subagent-settled' })],
 ] as const)('wakes immediately for %s during an open Fan-In', async (_, input) => {
   const { services, setActive, ledgerListeners } = fixture()
@@ -304,13 +303,13 @@ it.each([
 it.each([
   ['human followup', () => inbox({ kind: 'user' }), false],
   ['child question', () => report({ deliveryKind: 'direct', relation: 'parent', deliveryMode: 'steer', intent: 'question' }), true],
-] as const)('keeps a queued peer followup out of the wait result until %s arrives', async (_, interrupt, nextStep) => {
+] as const)('keeps a peer steer pending in nextStep until %s arrives', async (_, interrupt, nextStep) => {
   const { services, setActive } = fixture()
   setActive([delegation('a')])
   const { call, deliver } = testScope(services)
   const result = call('wait_agent', {})
   const finished = observe(result)
-  deliver(report({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'followup', intent: 'question' }), false)
+  deliver(report({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'steer', intent: 'question' }))
   await flush()
   expect(finished()).toBe(false)
   deliver(interrupt(), nextStep)
@@ -325,31 +324,13 @@ it('reports pending input once per root call, including repeated PTC waits', asy
   const { call, deliver } = testScope(services)
   deliver(inbox({ kind: 'user' }))
   await expect(call('wait_agent', {})).resolves.toMatchObject({ reason: 'input_arrived' })
-  const again = call('wait_agent', { timeout_ms: 1000 })
+  const again = call('wait_agent', {})
   const finished = observe(again)
   await flush()
   expect(finished()).toBe(false)
   deliver(inbox({ kind: 'user' }))
   await expect(again).resolves.toMatchObject({ reason: 'input_arrived' })
   await expect(call('wait_agent', {}, undefined, 'root-2')).resolves.toMatchObject({ reason: 'input_arrived' })
-})
-
-it('refreshes the delegation snapshot on timeout', async () => {
-  vi.useFakeTimers()
-  try {
-    const { services, setActive, ledgerListeners } = fixture()
-    setActive([delegation('a'), delegation('b')])
-    const { call } = testScope(services)
-    const result = call('wait_agent', { timeout_ms: 25 })
-    await vi.advanceTimersByTimeAsync(10)
-    setActive([delegation('a')])
-    await vi.advanceTimersByTimeAsync(15)
-    await expect(result).resolves.toEqual({
-      timedOut: true, allSettled: false, activeDelegations: ['WorkerA'], reason: 'timeout',
-    })
-    expect(ledgerListeners.size).toBe(0)
-    expect(vi.getTimerCount()).toBe(0)
-  } finally { vi.useRealTimers() }
 })
 
 it.each(['abort', 'dispose'] as const)('removes wait resources on %s', async stop => {
@@ -369,9 +350,9 @@ it.each(['abort', 'dispose'] as const)('removes wait resources on %s', async sto
   expect(handlers.get('agent/disposed')?.size).toBe(0)
 })
 
-it.each([0, -1, NaN, Infinity, 1.5, 2_147_483_648])('rejects an invalid timeout (%s)', async timeout_ms => {
+it('rejects even a previously valid timeout_ms instead of polling', async () => {
   const { call } = testScope(fixture().services)
-  await expect(call('wait_agent', { timeout_ms })).rejects.toThrow()
+  await expect(call('wait_agent', { timeout_ms: 20_000 })).rejects.toThrow()
 })
 
 it.each(['update_team_charter', 'update_scoped_brief'] as const)('persists %s before a concurrent assignment', async tool => {
@@ -428,13 +409,13 @@ it('parks notices in every direction and only acknowledges confirmed parking', a
   expect(result).not.toHaveProperty('parked')
 })
 
-it('routes peers to the next turn and keeps parent and child messages on steer', async () => {
+it('steers peers, parents and children alike', async () => {
   const { services, send } = fixture()
   await testScope(services, 'a').call('send_message', { agent: 'WorkerB', message: 'Peer question' })
   await testScope(services, 'a').call('send_message', { agent: 'Manager', message: 'Upward report', intent: 'report' })
   await testScope(services).call('send_message', { agent: 'WorkerA', message: 'Assignment' })
   expect(send.mock.calls.map(([message]) => [message.toSeatId, message.mode])).toEqual([
-    ['b', 'followup'], ['manager', 'steer'], ['a', 'steer'],
+    ['b', 'steer'], ['manager', 'steer'], ['a', 'steer'],
   ])
 })
 
@@ -524,17 +505,19 @@ it.each(['edge IDs', 'session seq', 'running event'] as const)('rejects a pendin
   } finally { cancellation.abort(); vi.useRealTimers() }
 })
 
-it('does not start idle detection when a caller asks for a timed progress check', async () => {
+it('rechecks idle delegations when a peer steer changes the waiting session sequence', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
     const { services, setActive } = fixture()
-    const { snapshot, direct } = idleSubtree(services)
+    const { direct, listeners } = idleSubtree(services)
     setActive(direct)
-    const { call } = testScope(services)
-    const result = call('wait_agent', { timeout_ms: 500 })
+    const { call, deliver } = testScope(services)
+    const result = call('wait_agent', {})
+    await flush()
+    for (const listener of listeners) listener(sid('manager'), false)
+    deliver(report({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'steer', intent: 'question' }))
     await vi.advanceTimersByTimeAsync(500)
-    await expect(result).resolves.toMatchObject({ reason: 'timeout' })
-    expect(snapshot).not.toHaveBeenCalled()
+    await expect(result).resolves.toMatchObject({ reason: 'delegations_idle', idleDelegations: ['WorkerA'] })
   } finally { vi.useRealTimers() }
 })
 

@@ -1588,7 +1588,7 @@ it('short-circuits an empty wait and holds a fresh wait until the final settleme
   }
 }, 15_000)
 
-it('wakes an idle peer immediately for a followup and keeps its acknowledgement local', async () => {
+it('wakes an idle peer immediately for a steer and keeps its acknowledgement local', async () => {
   const team = await org()
   const manager = hostAgent(team, 'manager'), a = hostAgent(team, 'worker'), b = hostAgent(team, 'sibling')
   const { settlement } = federationRuntime()
@@ -1609,72 +1609,56 @@ it('wakes an idle peer immediately for a followup and keeps its acknowledgement 
   await settlement.flush()
   expect(hostContext(a)).toContain('Did the check pass?')
   expect(a.session.ownEvents().filter(event => event.type === 'agent/inbox/spliced').map(event => event.data))
-    .toContainEqual(expect.objectContaining({ target: 'next-turn', inserted: [expect.objectContaining({
-      source: expect.objectContaining({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'followup' }),
+    .toContainEqual(expect.objectContaining({ target: 'next-step', inserted: [expect.objectContaining({
+      source: expect.objectContaining({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'steer' }),
     })] }))
   expect(a.session.ownEvents().filter(event => event.type === 'turn/end')).toHaveLength(2)
   expect(hostReports(manager)).toHaveLength(1)
 })
 
-it('finishes the parent assignment before handling the queued sibling followup in a separate turn', async () => {
+it('delivers a busy peer’s question in the same turn and sends just one final assignment result', async () => {
   const team = await wavePair()
   const chief = hostAgent(team, 'chief'), a = hostAgent(team, 'operator-a'), b = hostAgent(team, 'operator-b')
   const { settlement } = federationRuntime()
-  const releaseAssignment = Promise.withResolvers<void>(), finishPeerTurn = Promise.withResolvers<void>()
-  const assignmentStarted = Promise.withResolvers<void>(), peerTurnStarted = Promise.withResolvers<void>()
-  const parent = rootBinding(team.seats.find(seat => seat.seatId === 'chief')!)
-  const peerMessage = 'Please confirm this separately after your delivery.'
+  const release = Promise.withResolvers<void>(), started = Promise.withResolvers<void>()
+  const peerMessage = 'Which format are you using?'
   const completed = 'The complete assignment result for Chief.'
-  let turns = 0
+  let steps = 0
   model.script = async request => {
     if (request.sessionId !== a.id) return { text: 'Chief acknowledged the result.' }
-    if (turns++ === 0) {
-      assignmentStarted.resolve()
-      await releaseAssignment.promise
-      return { text: completed }
+    if (steps++ === 0) {
+      started.resolve()
+      await release.promise
+      return { text: 'Initial result.' }
     }
-    peerTurnStarted.resolve()
-    await finishPeerTurn.promise
-    return { text: 'Confirmed for my teammate.' }
+    return { text: completed }
   }
 
   try {
     expect((await hostTool(chief, hostMessage('Operator A', 'Complete the assigned work.', 'assign'))).isError).toBeFalsy()
-    await assignmentStarted.promise
+    await started.promise
     expect((await hostTool(b, hostMessage('Operator A', peerMessage, 'question'))).isError).toBeFalsy()
-    expect(a.inbox.nextTurn).toContainEqual(expect.objectContaining({
-      content: [{ type: 'text', text: peerMessage }],
-      source: expect.objectContaining({ relation: 'sibling', deliveryMode: 'followup' }),
+    expect(a.inbox.nextTurn).toHaveLength(0)
+    expect(a.inbox.nextStep).toContainEqual(expect.objectContaining({
+      source: expect.objectContaining({ relation: 'sibling', deliveryMode: 'steer' }),
     }))
-    expect(a.inbox.nextStep.some(message => hostText(message.content) === peerMessage)).toBe(false)
-    expect(turns).toBe(1)
-    expect(hostReports(chief)).toHaveLength(0)
-
-    releaseAssignment.resolve()
-    await peerTurnStarted.promise
-    await settlement.flush()
-    await chief.whenIdle()
-    expect(await settlement.activeDelegationsOf(team.run.runId, parent)).toEqual([])
-    expect(hostReports(chief).map(report => hostText(report.content).split('\n').slice(1).join('\n'))).toEqual([completed])
-    const firstEnd = a.session.ownEvents().find(event => event.type === 'turn/end')
-    const peer = a.session.ownEvents().find(event => event.type === 'user/message' && hostText(event.data.content) === peerMessage)
-    expect(firstEnd?.data).toMatchObject({ turn: 1, reason: { kind: 'completed' } })
-    expect(peer?.seq).toBeGreaterThan(firstEnd!.seq)
-
-    finishPeerTurn.resolve()
+    release.resolve()
     await a.whenIdle()
     await settlement.flush()
-    expect(a.session.ownEvents().filter(event => event.type === 'turn/end').map(event => event.data.turn)).toEqual([1, 2])
-    expect(hostReports(chief)).toHaveLength(1)
+    await chief.whenIdle()
+    expect(steps).toBe(2)
+    expect(hostContext(a)).toContain(peerMessage)
+    expect(a.session.ownEvents().filter(event => event.type === 'turn/end').map(event => event.data.turn)).toEqual([1])
+    expect(await settlement.activeDelegationsOf(team.run.runId, rootBinding(team.seats.find(seat => seat.seatId === 'chief')!))).toEqual([])
+    expect(hostReports(chief).map(report => hostText(report.content).split('\n').slice(1).join('\n'))).toEqual([completed])
   } finally {
-    releaseAssignment.resolve()
-    finishPeerTurn.resolve()
+    release.resolve()
     await a.whenIdle()
     await settlement.flush()
   }
 })
 
-it.each(['human followup', 'child question'] as const)('keeps a real wait open for a sibling followup and releases it for %s', async interrupt => {
+it.each(['human followup', 'child question'] as const)('keeps a real wait open for a sibling steer and releases it for %s', async interrupt => {
   const team = await wavePair('operator-a', true)
   const a = hostAgent(team, 'operator-a'), b = hostAgent(team, 'operator-b'), delegate = hostAgent(team, 'delegate')
   const { settlement } = federationRuntime()
@@ -1699,10 +1683,10 @@ it.each(['human followup', 'child question'] as const)('keeps a real wait open f
   try {
     await vi.waitFor(() => expect(activeLookup).toHaveBeenCalled())
     const lookupsBeforePeer = activeLookup.mock.calls.length
-    const sent = await hostTool(b, hostMessage('Operator A', 'An unrelated note for your next turn.', 'question'))
+    const sent = await hostTool(b, hostMessage('Operator A', 'A question for your next step.', 'question'))
     expect(sent.isError, hostText(sent.content)).toBeFalsy()
-    expect(a.inbox.nextTurn).toContainEqual(expect.objectContaining({
-      source: expect.objectContaining({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'followup' }),
+    expect(a.inbox.nextStep).toContainEqual(expect.objectContaining({
+      source: expect.objectContaining({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'steer' }),
     }))
     await vi.waitFor(() => expect(activeLookup.mock.calls.length).toBeGreaterThan(lookupsBeforePeer))
     await activeLookup.mock.results.at(-1)?.value
@@ -1763,7 +1747,7 @@ it.each(['empty', 'reasoning'] as const)('reports the earlier published result a
       [{ type: 'text', text: published }],
       tail === 'reasoning' ? [{ type: 'reasoning', text: 'Private reflection.' }] : [],
     ])
-    const peer = events.find(event => event.type === 'user/message' && hostText(event.data.content) === peerMessage)
+    const peer = events.find(event => event.type === 'user/message' && hostText(event.data.content).endsWith(peerMessage))
     expect(peer?.seq).toBeGreaterThan(output[0].seq)
     expect(peer?.seq).toBeLessThan(output[1].seq)
     expect(hostReports(chief).map(report => hostText(report.content).split('\n').slice(1).join('\n'))).toEqual([published])

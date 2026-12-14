@@ -46,6 +46,7 @@ export interface FederationMessage {
   toSeatId: string
   deliveryId: string
   text: string
+  locale?: 'zh' | 'en'
   mode: DeliveryMode
   causality?: DeliveryCausality
   intent?: MessageIntent
@@ -292,7 +293,11 @@ export class FederationTransport {
           deliveryMode: mode, ...(urgent ? { urgent: true } : {}),
           causality: m.causality ?? (kind === 'settlement' || r.relation === 'parent' ? 'report' :
             r.relation === 'child' ? 'delegation' : 'peer') } as const
-        agent.enqueue(mode, createUserMessage({ source, content: [{ type: 'text', text: m.text }] }))
+        const text = r.relation !== 'sibling' ? m.text : (m.locale === 'zh'
+          ? '[同级来信] 纯文字不会发回同级。需回复请用 send_message，确认收到可用 intent: "notice"。'
+          : '[Peer message] Plain text is not sent back. Reply via send_message if needed. Use intent: "notice" for acknowledgments.'
+        ) + '\n' + m.text
+        agent.enqueue(mode, createUserMessage({ source, content: [{ type: 'text', text }] }))
       }
       let durable = false
       try { durable = await agent.flush() } catch { /* Ambiguous acceptance. Reconcile against the target log on retry. */ }

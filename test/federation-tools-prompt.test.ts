@@ -813,7 +813,11 @@ it.each(['zh', 'en'] as const)('limits %s wait_agent guidance to downward work, 
   const create = await host()
   const supervisor = await create('B')
   installFederatedTools(supervisor, runId, 'B', { topology, briefs, tasks, send, schedules: scheduleServices(), locale })
-  const description = ctx.tools.getAll(supervisor).find(tool => tool.name === 'wait_agent')?.description
+  const wait = ctx.tools.getAll(supervisor).find(tool => tool.name === 'wait_agent')
+  expect(wait?.parameters).toMatchObject({ properties: {}, additionalProperties: false })
+  expect(wait?.parameters).not.toHaveProperty('properties.timeout_ms')
+  const description = wait?.description
+  expect(description).not.toMatch(/timeout|超时/i)
   const clauses = locale === 'zh'
     ? ['仅等待直属下属和私有子代理', '不等待上级或同级的答复', '向上级或同级提问后，直接结束本轮等待来信，不要调用 wait_agent']
     : ['Wait only for direct reports and private subagents', 'does not wait for replies from your supervisor or peers',
@@ -829,14 +833,14 @@ it.each(['zh', 'en'] as const)('describes automatic final delivery and waiting i
     final: '用完整终稿结束本轮，宿主会自动送达直属上级，无需重复发送。',
     action: '向上的消息默认是请示，不关闭委派。',
     wait: '总队长可用 wait_agent 在同一轮收齐结果，也可结束本轮并等待宿主异步汇合。',
-    leader: ['并行派发短、中程任务后', '用 wait_agent 在同一轮收齐结果', '只向用户交付一次最终答复', '简要告知进展并结束本轮'],
+    leader: ['并行派发短、中程任务后', '用 wait_agent 在同一轮收齐结果', '只向用户交付一次最终答复', '长程任务可直接结束本轮'],
     list: '直属下属的完成回报由宿主自动送达，无需轮询 list_agents。',
   } : {
     final: 'End the turn with your complete final report. The host delivers it to your direct supervisor automatically, so do not send it again.',
     action: 'Upward messages default to questions and leave the delegation open.',
     wait: 'The team lead may use wait_agent to gather results in the same turn or end the turn for asynchronous Fan-In.',
     leader: ['For short or medium tasks delegated in parallel', 'prefer wait_agent to collect results in the same turn',
-      'Give the user one final answer', 'On timeout with work pending, briefly share progress and end the turn for host Fan-In'],
+      'Give the user one final answer', 'For long work, end the turn directly'],
     list: 'Completion reports from direct reports arrive automatically. Do not poll list_agents.',
   }
   for (const seatId of ['A', 'B', 'E']) {
@@ -847,6 +851,7 @@ it.each(['zh', 'en'] as const)('describes automatic final delivery and waiting i
   for (const policy of [{ mode: 'delegate' }, { mode: 'balanced' }, { mode: 'custom', customText: 'shared rule' }] as const) {
     const leader = federatedPolicyRules(policy, locale, 'leader').text
     for (const clause of expected.leader) expect(leader).toContain(clause)
+    expect(leader).not.toMatch(/On timeout with work pending|超时且仍有人执行/)
     expect(federatedPolicyRules(policy, locale, 'supervisor').text).not.toContain('wait_agent')
   }
   expect(delegationTemplate[locale]).not.toMatch(/wait_agent|Fan-In|intent:/)

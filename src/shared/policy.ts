@@ -110,8 +110,8 @@ const leadBriefRules = {
 }
 
 const leadWaiting = {
-  zh: '并行派发短、中程任务后，优先用 wait_agent 在同一轮收齐结果，只向用户交付一次最终答复。超时且仍有人执行时，简要告知进展并结束本轮，等待宿主 Fan-In 唤醒。长程任务可直接结束本轮。',
-  en: 'For short or medium tasks delegated in parallel, prefer wait_agent to collect results in the same turn. Give the user one final answer. On timeout with work pending, briefly share progress and end the turn for host Fan-In. For long work, end the turn directly.',
+  zh: '并行派发短、中程任务后，优先用 wait_agent 在同一轮收齐结果，只向用户交付一次最终答复。长程任务可直接结束本轮。',
+  en: 'For short or medium tasks delegated in parallel, prefer wait_agent to collect results in the same turn. Give the user one final answer. For long work, end the turn directly.',
 }
 
 const balancedRules = {
