@@ -1,0 +1,647 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { MessageId, ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
+import { scopeParentOf } from '@deepseek-ai/dsh-scope'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-subagent'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { z } from 'zod'
+import { charterWritingGuide, groupBriefWritingGuide } from '../../shared/federation-briefs.js'
+import { FederationError, type FederatedSeat } from '../../shared/federation.js'
+import { federationTask } from '../../shared/federation-tasks.js'
+import { isDirectNoticeSource, type ToolWorkEffect } from '../../shared/message-taxonomy.js'
+import { inferScheduleScope, scheduleChange, scheduleDraft, scheduleScope } from '../../shared/schedules.js'
+import type { Input } from '../../shared/runtime.js'
+import { readToolRegistry, registerSeatTool } from '../isolation/index.js'
+import { scheduleTiming, timingFields, toolTiming } from '../team-runtime/schedules.js'
+import type { ActiveDelegation } from './settlement.js'
+import type { FederationStore } from './store.js'
+import { mayManageTask, type TeamTaskStore } from './tasks.js'
+import type { ScopedBriefStore } from './briefs.js'
+import { messageIntent, ReportNotReady, rootBinding, type FederationMessage, type DeliveryReceipt, type RootBinding } from './transport.js'
+import { isDescendantOf, projectNeighborhood } from './topology.js'
+
+type ScheduleEdit = Omit<Input<'changeTeamSchedule'>, 'runId' | 'expectedUpdatedAt'> & { expectedUpdatedAt?: string | null }
+
+type QuiescenceSnapshot = {
+  direct: readonly ActiveDelegation[]
+  edgeIds: ReadonlySet<string>
+  versions: ReadonlyMap<string, number | null>
+}
+
+export interface FederatedToolServices {
+  topology: Pick<FederationStore, 'read' | 'transact'>
+  tasks: TeamTaskStore
+  briefs: ScopedBriefStore
+  schedules: {
+    list(): Promise<unknown>
+    create(input: Omit<Input<'createTeamSchedule'>, 'runId' | 'ownerSeatId'>): Promise<unknown>
+    change(input: ScheduleEdit): Promise<boolean>
+  }
+  locale?: 'zh' | 'en'
+  onBriefChanged?: () => void
+  onTasksChanged?: () => void
+  dutyOf?: (seat: FederatedSeat) => string
+  delegations?: {
+    activeOf(parent: RootBinding): Promise<ActiveDelegation[]>
+    onChanged(listener: (event: { runId: string; parentSessionId: string; remaining: number }) => void): () => void
+  }
+  waitForDeliveries?: (sessionId: string) => Promise<void>
+  quiescence?: {
+    snapshot(parent: RootBinding, signal: AbortSignal, watch: (sessionId: string) => void): Promise<QuiescenceSnapshot | undefined>
+    onActivity(listener: (sessionId: string, recheck: boolean) => void): () => void
+  }
+  hasActiveNativeSubagents?: (agent: Agent) => Promise<boolean> | boolean
+  send(input: FederationMessage, signal: AbortSignal): Promise<Pick<DeliveryReceipt, 'status'>>
+}
+
+// Keep the tool result and the prompt on the same visibility boundary.
+export function neighborhoodWithDuties(seats: readonly FederatedSeat[], self: FederatedSeat, dutyOf?: FederatedToolServices['dutyOf']) {
+  const active = seats.filter(s => s.runId === self.runId && s.status === 'active')
+  const byId = new Map(active.map(s => [s.seatId, s]))
+  const { parent, siblings, children } = projectNeighborhood(active, self.seatId)
+  const withDuty = (address: (typeof children)[number]) => ({ ...address, duty: dutyOf?.(byId.get(address.seatId)!) ?? '' })
+  return { parent: parent && withDuty(parent), siblings: siblings.map(withDuty), children: children.map(withDuty) }
+}
+
+const id = z.string().trim().min(1)
+const revision = z.int().nonnegative()
+function toolSpec<S extends z.ZodObject>(effect: ToolWorkEffect, schema: S, readOnly = false) {
+  return { effect, schema, isConcurrencySafe: readOnly ? () => true : undefined }
+}
+
+const toolSpecs = {
+  send_message: toolSpec('work', z.strictObject({
+    agent: id, message: id, intent: messageIntent.optional(),
+  })),
+  list_agents: toolSpec('non-work', z.strictObject({}), true),
+  interrupt_agent: toolSpec('work', z.strictObject({ agent: id, expectedTurn: z.int().positive(), expectedGeneration: revision })),
+  wait_agent: toolSpec('non-work', z.strictObject({ timeout_ms: z.int().positive().max(2_147_483_647).optional() })),
+  team_task_create: toolSpec('non-work', z.strictObject({
+    title: id, description: id.optional(), owner: id.optional(), blockedBy: z.array(id).optional(), expectedRevision: revision.optional(),
+    writeScopes: z.array(id).optional(),
+  })),
+  team_task_list: toolSpec('non-work', z.strictObject({
+    status: federationTask.shape.status.optional(), owner: id.optional(), ready: z.boolean().optional(),
+  }), true),
+  team_task_get: toolSpec('non-work', z.strictObject({ taskId: id }), true),
+  team_task_update: toolSpec('non-work', z.strictObject({
+    taskId: id, action: z.enum(['claim', 'complete', 'release', 'reassign', 'edit', 'set_dependencies', 'reopen', 'delete']),
+    owner: id.optional(), title: id.optional(), description: id.optional(), blockedBy: z.array(id).optional(),
+    writeScopes: z.array(id).optional(), expectedRevision: revision.optional(),
+  })),
+  update_scoped_brief: toolSpec('non-work', z.strictObject({ text: id, expectedHash: id.optional(), expectedBindingRevision: revision.optional() })),
+  update_team_charter: toolSpec('non-work', z.strictObject({ text: id, expectedHash: id.nullish() })),
+  team_schedule_list: toolSpec('non-work', z.strictObject({}), true),
+  team_schedule_create: toolSpec('non-work', scheduleDraft.omit({ timing: true }).extend({ ...timingFields, scope: scheduleScope.optional() })),
+  team_schedule_change: toolSpec('non-work', scheduleChange.omit({ timing: true }).extend({
+    ...toolTiming.partial().shape, expectedUpdatedAt: scheduleChange.shape.expectedUpdatedAt.optional(),
+  })),
+}
+
+type FederatedToolName = keyof typeof toolSpecs
+type FederatedToolInput<N extends FederatedToolName> = z.output<(typeof toolSpecs)[N]['schema']>
+
+export function federatedToolEffect(name: string): ToolWorkEffect | undefined {
+  return Object.hasOwn(toolSpecs, name) ? toolSpecs[name as FederatedToolName].effect : undefined
+}
+
+const unavailable = (reason?: string): never => {
+  throw new FederationError('ADDRESS_UNAVAILABLE', reason && 'ADDRESS_UNAVAILABLE: ' + reason)
+}
+function resolveAddress(value: string, candidates: readonly Pick<FederatedSeat, 'seatId' | 'displayName'>[]): string {
+  if (candidates.some(seat => seat.seatId === value)) return value
+  const matches = candidates.filter(seat => seat.displayName === value)
+  if (matches.length > 1)
+    return unavailable(`Ambiguous seat name ${JSON.stringify(value)}. Use one of these seat IDs: ${matches.map(seat => seat.seatId).sort().join(', ')}`)
+  return matches[0]?.seatId ?? unavailable()
+}
+type ToolState = { leaderSeatId: string; seats: FederatedSeat[]; self: FederatedSeat }
+const scheduleTool = (name: string) => /^schedule[_-]/.test(name)
+
+function isWakingInboxMessage({ source }: UserMessage, hasOpenDelegations: boolean): boolean {
+  if (isDirectNoticeSource(source)) return false
+  if (source.kind !== 'agent-message' || !('deliveryKind' in source)) return true
+  // A peer followup belongs to the next turn, even when its insertion is observed now.
+  if (source.deliveryKind === 'direct' && 'relation' in source && source.relation === 'sibling' &&
+    'deliveryMode' in source && source.deliveryMode === 'followup') return false
+  if (source.deliveryKind !== 'settlement') return true
+  if (!hasOpenDelegations && (!('deliveryMode' in source) || source.deliveryMode !== 'inject')) return true
+  return ('intent' in source && source.intent === 'question') ||
+    ('urgent' in source && source.urgent === true) ||
+    ('abnormal' in source && source.abnormal === true) ||
+    ('reason' in source && typeof source.reason === 'string' && source.reason !== 'completed')
+}
+
+type WaitResult = {
+  timedOut: boolean
+  allSettled: boolean
+  activeDelegations: string[]
+  reason: 'all_settled' | 'input_arrived' | 'timeout' | 'delegations_idle'
+  idleDelegations?: string[]
+}
+
+const QUIESCENCE_WINDOW_MS = 200
+function waitForStability(signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise(resolve => {
+    const cancel = () => { clearTimeout(timer); resolve(false) }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', cancel)
+      resolve(true)
+    }, QUIESCENCE_WINDOW_MS)
+    signal.addEventListener('abort', cancel, { once: true })
+  })
+}
+
+function sameQuiescence(a: QuiescenceSnapshot, b: QuiescenceSnapshot) {
+  return a.edgeIds.size === b.edgeIds.size && [...a.edgeIds].every(id => b.edgeIds.has(id)) &&
+    a.versions.size === b.versions.size && [...a.versions].every(([id, seq]) => b.versions.get(id) === seq)
+}
+
+function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServices, parent: RootBinding,
+  hasNativeSubagents: (signal: AbortSignal) => Promise<boolean>, seen: Set<MessageId>, timeoutMs: number | undefined, signal: AbortSignal) {
+  const activeOf = async () => (await services.delegations?.activeOf(parent)) ?? []
+  const quiescence = timeoutMs === undefined ? services.quiescence : undefined
+  return new Promise<WaitResult>((resolve, reject) => {
+    let done = false
+    let checking = 0
+    let fanIn: { delivered: boolean } | undefined
+    const inserted = new Map<MessageId, UserMessage>()
+    const watched = new Set([parent.sessionId])
+    let candidate: AbortController | undefined
+    const invalidate = () => {
+      candidate?.abort()
+      candidate = undefined
+    }
+    const finish = (settle: () => void) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      offDelegations?.()
+      offInbox()
+      offDisposed()
+      offNativeStart()
+      offNativeEnd()
+      offActivity?.()
+      invalidate()
+      signal.removeEventListener('abort', onAbort)
+      settle()
+    }
+    const fail = (error: unknown) => finish(() => reject(error))
+    const onAbort = () => fail(signal.reason)
+    const complete = (reason: WaitResult['reason'], active: readonly ActiveDelegation[]) => finish(() => {
+      const seats = new Map<string, string>()
+      for (const { toSeatId, toDisplayName } of active) {
+        if (!seats.has(toSeatId)) seats.set(toSeatId, toDisplayName)
+      }
+      const activeDelegations = [...seats.values()]
+      resolve({ timedOut: reason === 'timeout', allSettled: active.length === 0, activeDelegations, reason,
+        ...(reason === 'delegations_idle' ? { idleDelegations: activeDelegations } : {}) })
+    })
+    const wakingInputs = (hasOpenDelegations: boolean) => [...(agent.inbox?.nextStep ?? []), ...inserted.values()]
+      .filter(message => !seen.has(message.id) && isWakingInboxMessage(message, hasOpenDelegations || fanIn !== undefined))
+    const checkQuiescence = () => {
+      if (!quiescence || done || candidate) return
+      const check = new AbortController()
+      candidate = check
+      const watch = (id: string) => { if (!check.signal.aborted) watched.add(id) }
+      void (async () => {
+        const first = await quiescence.snapshot(parent, check.signal, watch)
+        if (!first?.direct.length || wakingInputs(true).length || !await waitForStability(check.signal)) return
+        const second = await quiescence.snapshot(parent, check.signal, watch)
+        if (!check.signal.aborted && second?.direct.length && sameQuiescence(first, second) && !wakingInputs(true).length)
+          complete('delegations_idle', second.direct)
+      })().catch(() => { /* An unavailable snapshot cannot establish idleness. */ })
+        .finally(() => { if (candidate === check) candidate = undefined })
+    }
+    const offActivity = quiescence?.onActivity((id, recheck) => {
+      if (!watched.has(id) || done) return
+      invalidate()
+      if (recheck) checkQuiescence()
+    })
+    const refresh = async () => {
+      const revision = ++checking
+      let active = await activeOf()
+      if (done || revision !== checking) return
+      let waking = wakingInputs(active.length > 0)
+      if (!waking.length && !active.length && !fanIn && services.waitForDeliveries) {
+        // The ledger can reach zero before the final report is put in the inbox.
+        await services.waitForDeliveries(agent.id)
+        active = await activeOf()
+        if (done || revision !== checking) return
+        waking = wakingInputs(active.length > 0)
+      }
+      if (!waking.length && (active.length || fanIn?.delivered === false)) return
+      const hasNative = active.length === 0 && await hasNativeSubagents(signal)
+      if (done || revision !== checking) return
+      for (const message of waking) seen.add(message.id)
+      if (!active.length && !hasNative) complete('all_settled', active)
+      else if (waking.length) complete('input_arrived', active)
+    }
+    const offInbox = scope.on('agent/inbox/inserted', ({ agent: recipient, message }) => {
+      if (recipient !== agent || done || seen.has(message.id)) return
+      if (isDirectNoticeSource(message.source)) return
+      invalidate()
+      // Buffered settlements are still available in nextStep. Keep other live
+      // insertions too, including user messages queued for a later turn.
+      if (isWakingInboxMessage(message, true)) inserted.set(message.id, message)
+      void refresh().catch(fail)
+    })
+    // Invalidate any pending snapshot on admission. The end follows parent
+    // notification and also covers native exits without an inbox message.
+    const onNativeChange = ({ local }: { local: boolean }) => {
+      if (local && !done) void refresh().catch(fail)
+    }
+    const offNativeStart = scope.on('subagent/start', onNativeChange)
+    const offNativeEnd = scope.on('subagent/end', onNativeChange)
+    const offDisposed = scope.on('agent/disposed', ({ agent: disposed }) => {
+      if (disposed === agent) fail(new FederationError('ADDRESS_UNAVAILABLE', 'wait_agent caller was disposed'))
+    })
+    const offDelegations = services.delegations?.onChanged(event => {
+      if (done || event.runId !== parent.runId) return
+      if (watched.has(event.parentSessionId)) {
+        invalidate()
+        checkQuiescence()
+      }
+      if (event.parentSessionId !== agent.id) return
+      if (event.remaining > 0) {
+        fanIn = undefined
+      } else {
+        const final = { delivered: false }
+        fanIn = final
+        void Promise.resolve().then(() => services.waitForDeliveries?.(agent.id)).then(() => {
+          if (done || fanIn !== final) return
+          final.delivered = true
+          return refresh()
+        }).catch(fail)
+      }
+      void refresh().catch(fail)
+    })
+    const timer = timeoutMs === undefined ? undefined
+      : setTimeout(() => { void activeOf().then(active => complete('timeout', active), fail) }, timeoutMs)
+    signal.addEventListener('abort', onAbort, { once: true })
+    // Subscribe before taking the ledger and inbox snapshots.
+    if (signal.aborted) onAbort()
+    else {
+      void refresh().catch(fail)
+      checkQuiescence()
+    }
+  })
+}
+
+/** Install once in the seat's agent scope (or its disposable child fiber). */
+export function installFederatedTools(agent: Agent, runId: string, seatId: string, services: FederatedToolServices,
+  scope: Context = agent.ctx) {
+  const { topology, tasks, briefs } = services
+  const language = services.locale ?? 'en'
+  const activeState = (): ToolState | undefined => {
+    const { run, seats } = topology.read(runId)
+    const self = seats.find(s => s.runId === runId && s.seatId === seatId && s.status === 'active' && s.currentSessionId === agent.id)
+    if (!run || !self) return
+    return { seats, self, leaderSeatId: run.leaderSeatId }
+  }
+  const state = () => activeState() ?? unavailable()
+  const hasReports = (seats: FederatedSeat[]) => seats.some(s =>
+    s.runId === runId && s.status === 'active' && s.parentSeatId === seatId)
+  // RC captures ToolStep before pre-step. Start/end are scoped to this tree's root;
+  // subscribe before seeding from resident agents so a hot attach cannot miss work.
+  const privateRuns = new Map<SessionId, string | undefined>()
+  // Optional host probes may be asynchronous. Never put a Promise in get/getAll
+  // or let a slow warm-up overwrite a newer lifecycle event.
+  let probeVersion = 0, probeActive = false
+  const refreshProbe = async () => {
+    const version = ++probeVersion
+    const check = services.hasActiveNativeSubagents
+    if (!check) return
+    try {
+      const result = check(agent)
+      const active = typeof result === 'boolean' ? result : await result
+      if (version === probeVersion) probeActive = active
+    } catch { if (version === probeVersion) probeActive = false }
+  }
+  scope.on('subagent/start', info => {
+    if (!info.local) return
+    privateRuns.set(info.id, info.runId)
+    void refreshProbe()
+  })
+  scope.on('subagent/end', info => {
+    const current = privateRuns.get(info.id)
+    if (!info.local || (current !== undefined && current !== info.runId)) return
+    privateRuns.delete(info.id)
+    void refreshProbe()
+  })
+  const native = scope.get?.('subagents')
+  if (native) for (const child of scope.agents.list()) {
+    if (child.session.header.origin !== 'subagent') continue
+    try {
+      if (native.rootOf(child) === agent) privateRuns.set(child.id, undefined)
+    } catch { /* An agent being created or torn down has no live root yet. */ }
+  }
+  const ready = refreshProbe()
+  const nativeRunning = () => {
+    if (probeActive) return true
+    for (const id of privateRuns.keys()) if (scope.agents.get(id)?.status === 'running') return true
+    return false
+  }
+  const hasNativeSubagents = async (signal: AbortSignal) => {
+    if (services.hasActiveNativeSubagents) await refreshProbe()
+    const running = nativeRunning()
+    if (running || !native || services.hasActiveNativeSubagents) return running
+    // Recheck cold descendants without making a catalog read a prerequisite for waiting.
+    try {
+      const rows = await native.listDescendants(agent.id, signal)
+      return nativeRunning() || rows.some(row => row.kind === 'child' && row.mode === 'continuable' &&
+        row.activity === 'running' && scope.agents.get(row.id)?.status === 'running')
+    } catch {
+      signal.throwIfAborted()
+      return nativeRunning()
+    }
+  }
+  function available(name: string) {
+    const current = activeState()
+    if (!current) return false
+    switch (name) {
+      case 'update_team_charter': return current.leaderSeatId === seatId && hasReports(current.seats)
+      case 'update_scoped_brief':
+      case 'interrupt_agent': return hasReports(current.seats)
+      case 'wait_agent': return hasReports(current.seats) || nativeRunning()
+      default: return true
+    }
+  }
+  const pendingBriefWrites = new Set<Promise<unknown>>()
+  // DSH may execute exclusive calls in declaration order. A final placed first in
+  // the same assistant output as a delegation cannot have incorporated its result.
+  let sends: { id: ToolCallId; arguments: string }[] = []
+  scope.on('session/event', (source, event) => {
+    if (source !== agent.session) return
+    if (event.type === 'turn/end') sends = []
+    if (event.type === 'assistant/message') sends = event.data.message.content.flatMap(block =>
+      block.type === 'tool-call' && block.name === 'send_message' ? [block] : [])
+  })
+  const lifetime = new AbortController()
+  scope.effect?.(() => () => {
+    ++probeVersion
+    privateRuns.clear()
+    lifetime.abort(new FederationError('ADDRESS_UNAVAILABLE', 'wait_agent scope was disposed'))
+  }, 'federation.wait_agent')
+  let reportedInput: { rootCallId: ToolCallId; ids: Set<MessageId> } | undefined
+  // PTC's root enumerates only run_code. Mask inherited bindings even before
+  // their provider loads. Local inclusions remain eligible in this scope.
+  const masked = new Set([...Object.keys(toolSpecs), 'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view']
+    .flatMap(name => [name, name.replaceAll('_', '-')]))
+  scope.tools.restrict({ deny: [...masked] })
+  const registered = new Map<string, ToolDefinition>()
+  function tool<N extends FederatedToolName>(name: N, description: string,
+    execute: (input: FederatedToolInput<N>, state: ToolState, exec: Parameters<ToolDefinition['execute']>[1]) => Promise<unknown>) {
+    const { schema, isConcurrencySafe } = toolSpecs[name]
+    const definition: ToolDefinition = {
+      name, description, parameters: { ...z.toJSONSchema(schema) }, isConcurrencySafe,
+      output: { schema: { type: 'object' }, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+      execute: async (args, exec) => {
+        if (exec.agent !== agent) return unavailable()
+        const input = schema.parse(args) as FederatedToolInput<N>
+        const invoke = () => { exec.signal.throwIfAborted(); return execute(input, state(), exec) }
+        if (name === 'send_message') {
+          while (pendingBriefWrites.size) await Promise.allSettled([...pendingBriefWrites])
+          return invoke()
+        }
+        // Never hold the topology transaction for a wait or a scheduler call.
+        if (name === 'wait_agent' || name.startsWith('team_schedule_')) return invoke()
+        const result = topology.transact(invoke)
+        if (name !== 'update_team_charter' && name !== 'update_scoped_brief') return result
+        pendingBriefWrites.add(result)
+        return result.finally(() => pendingBriefWrites.delete(result))
+      },
+    }
+    registerSeatTool(scope, agent, definition, () => available(name))
+    registered.set(name, definition)
+  }
+
+  const visibleSeatIds = (seats: FederatedSeat[]) => {
+    const n = projectNeighborhood(seats, seatId)
+    const ids = new Set([seatId, ...n.siblings.map(s => s.seatId), ...n.children.map(s => s.seatId)])
+    if (n.parent) ids.add(n.parent.seatId)
+    return ids
+  }
+  const assignable = (seats: FederatedSeat[]) => seats.filter(s => s.seatId === seatId || isDescendantOf(seats, s.seatId, seatId))
+  const subtreeOf = (seats: FederatedSeat[]) => new Set(assignable(seats).filter(s => s.seatId !== seatId).map(s => s.seatId))
+  const visibleTasks = (seats: FederatedSeat[], ids = visibleSeatIds(seats)) =>
+    tasks.projectTasksForSeat(runId, seatId, ids, subtreeOf(seats))
+  const projected = async (seats: FederatedSeat[], filters: FederatedToolInput<'team_task_list'> = {}) => {
+    const ids = visibleSeatIds(seats)
+    const page = await visibleTasks(seats, ids)
+    for (const task of page.tasks) ids.add(task.ownerSeatId)
+    const visibleSeats = seats.filter(s => ids.has(s.seatId))
+    const names = new Map(visibleSeats.map(s => [s.seatId, s.displayName]))
+    const nameCounts = new Map<string, number>()
+    for (const name of names.values()) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
+    const { owner, status, ready } = filters
+    const ownerId = owner === undefined || ids.has(owner) ? owner : resolveAddress(owner, visibleSeats)
+    const matching = page.tasks.filter(t =>
+      (status === undefined || t.status === status) &&
+      (ownerId === undefined || t.ownerSeatId === ownerId) &&
+      (ready === undefined || t.ready === ready))
+    return { revision: page.revision, tasks: matching.map(({ ownerSeatId, ...task }) => {
+      const name = names.get(ownerSeatId)
+      const ownerName = name || ownerSeatId
+      return {
+        ...task, ownerName, owner: ownerName,
+        ...(!name || nameCounts.get(name) !== 1 ? { ownerSeatId } : {}),
+      }
+    }) }
+  }
+  function liveTurn(seat: FederatedSeat) {
+    const live = scope.agents.get(seat.currentSessionId as SessionId)
+    if (live?.status !== 'running') return null
+    const turn = scope.agents.turnBoundaryOf(live.session)
+    return turn.openTurnStartSeq === null ? null : { live, turn: turn.lastTurn }
+  }
+
+  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice for acknowledgments, FYIs or progress updates that require no action and do not wake the recipient. Omitted intent defaults to assign for direct reports and question for other neighbors. Other peer messages are queued for the recipient’s next turn.',
+    async (args, { seats, self }, exec) => {
+      const { parent, siblings, children } = projectNeighborhood(seats, seatId)
+      const toSeatId = resolveAddress(args.agent, parent ? [parent, ...siblings, ...children] : children)
+      const mode = args.intent === 'notice' ? 'inject' : siblings.some(seat => seat.seatId === toSeatId) ? 'followup' : 'steer'
+      let receipt
+      try {
+        if (args.intent === 'report' && parent?.seatId === toSeatId && sends.some(call => call.id === exec.callId) &&
+          sends.some(call => {
+            if (call.id === exec.callId) return false
+            try {
+              const other = toolSpecs.send_message.schema.parse(JSON.parse(call.arguments))
+              return other.intent !== 'notice' && children.some(child => child.seatId === resolveAddress(other.agent, [parent, ...siblings, ...children]))
+            } catch { return false }
+          })) throw new ReportNotReady()
+        receipt = await services.send({ from: rootBinding(self), toSeatId, text: args.message, mode,
+          turn: scope.agents.turnBoundaryOf(agent.session).lastTurn, senderSeq: agent.session.seq - 1,
+          deliveryId: exec.callId, ...(args.intent ? { intent: args.intent } : {}) }, exec.signal)
+      } catch (error) {
+        if (!(error instanceof ReportNotReady)) throw error
+        return { accepted: false, status: 'not_sent', reason: 'delegations_pending',
+          guidance: 'Do not retry now. Wait for and review child results, then deliver one consolidated final. Use question for blockers or notice for progress.' }
+      }
+      const accepted = receipt.status === 'confirmed'
+      return { deliveryId: exec.callId, status: receipt.status, accepted,
+        ...(args.intent === 'notice' && accepted && { parked: true, recipientWoken: false }) }
+    })
+  tool('list_agents', language === 'zh'
+    ? '查看当前邻域地址和用于打断的运行标记。直属下属的完成回报由宿主自动送达，无需轮询 list_agents。可用 wait_agent 等待（若可用），或结束本轮等待回报。'
+    : 'Read current local addresses and interrupt stamps for active work. Completion reports from direct reports arrive automatically. Do not poll list_agents. Use wait_agent if available, or end the turn and wait for delivery.',
+    async (_, { seats, self }) => {
+      const n = neighborhoodWithDuties(seats, self, services.dutyOf)
+      const byId = new Map(seats.map(s => [s.seatId, s]))
+      const withStatus = (node: (typeof n.children)[number]) => ({
+        ...node, status: scope.agents.get(byId.get(node.seatId)!.currentSessionId as SessionId)?.status === 'running' ? 'running' : 'inactive',
+      })
+      return {
+        parent: n.parent && withStatus(n.parent),
+        siblings: n.siblings.map(withStatus),
+        children: n.children.map(child => {
+          const seat = byId.get(child.seatId)!
+          return { ...withStatus(child), generation: seat.currentGeneration, turn: liveTurn(seat)?.turn ?? null }
+        }),
+      }
+    })
+  tool('interrupt_agent', 'Request a targeted stop for one affected direct report using the stamps from list_agents.',
+    async (args, { seats }) => {
+      const { children } = projectNeighborhood(seats, seatId)
+      if (!children.length) return unavailable('interrupt_agent requires a current direct report.')
+      const targetId = resolveAddress(args.agent, children)
+      const target = seats.find(s => s.seatId === targetId)!
+      const current = liveTurn(target)
+      if (target.currentGeneration !== args.expectedGeneration || current?.turn !== args.expectedTurn)
+        throw new Error('TURN_OR_GENERATION_CHANGED')
+      current.live.cancel({ kind: 'parent' }, { keepInbox: true })
+      return { accepted: true }
+    })
+  tool('wait_agent', language === 'zh'
+    ? '仅等待直属下属和私有子代理完成工作，不等待上级或同级的答复。向上级或同级提问后，直接结束本轮等待来信，不要调用 wait_agent。省略 timeout_ms 时，全部结单即返回。下属请示、异常回报或用户插话会立即唤醒，其他委派未完成时普通回报会缓冲。无超时等待返回 delegations_idle 表示仍有未结委派但全员停工，可向列出的直属下属确认阻塞。仅定时查看进展时传 timeout_ms（毫秒）。'
+    : 'Wait only for direct reports and private subagents to finish. This tool does not wait for replies from your supervisor or peers. After asking them a question, end the turn and await their reply without calling wait_agent. Omit timeout_ms to return when all work settles. Blocking questions, urgent failures and user input interrupt the wait immediately. Ordinary reports stay buffered while other delegations run. If an untimed wait returns delegations_idle, work is open but stalled. Check with the listed direct reports. Set timeout_ms only for a timed progress check.',
+    async ({ timeout_ms }, { self }, exec) => {
+      if (!reportedInput || reportedInput.rootCallId !== exec.rootCallId)
+        reportedInput = { rootCallId: exec.rootCallId, ids: new Set() }
+      return waitForAgent(scope, agent, services, rootBinding(self), hasNativeSubagents,
+        reportedInput.ids, timeout_ms, AbortSignal.any([exec.signal, lifetime.signal]))
+    })
+  tool('team_task_create', 'Create a pending task with optional description, visible dependencies, and writeScopes listing files or directories this task owns. Address the owner by seat ID or unique display name. The board revision is optional.',
+    async (args, { seats }) => {
+      const owner = args.owner === undefined ? seatId : resolveAddress(args.owner, assignable(seats))
+      if (args.blockedBy?.length) {
+        const page = await visibleTasks(seats)
+        if (args.blockedBy.some(dep => !page.tasks.some(t => t.taskId === dep))) return unavailable()
+      }
+      const created = await tasks.createAllocatedTask(runId, { title: args.title, description: args.description, ownerSeatId: owner,
+        assignedBySeatId: seatId, blockedBy: args.blockedBy, writeScopes: args.writeScopes }, args.expectedRevision)
+      services.onTasksChanged?.()
+      return created
+    })
+  tool('team_task_list', 'Read local tasks and readiness computed on the complete dependency graph. Filter by status, owner seat ID or unique name, and readiness.',
+    (args, { seats }) => projected(seats, args))
+  tool('team_task_get', 'Read one visible task and the board revision.', async (args, { seats }) => {
+    const page = await projected(seats)
+    const task = page.tasks.find(t => t.taskId === args.taskId) ?? unavailable()
+    return { task, revision: page.revision }
+  })
+  tool('team_task_update', 'Claim, complete, release, reassign, edit, set dependencies, reopen or delete a task. Pass title, description or writeScopes to edit, blockedBy to set_dependencies, or an owner seat ID or unique name to reassign. The board revision is optional.',
+    async (args, { seats }) => {
+      const { taskId, action, expectedRevision } = args
+      const updated = async (write: Promise<number>) => {
+        const revision = await write
+        services.onTasksChanged?.()
+        return { revision }
+      }
+      if (args.owner !== undefined && action !== 'reassign') throw new Error('owner requires reassign')
+      if ((args.title !== undefined || args.description !== undefined) && action !== 'edit') throw new Error('title and description require edit')
+      if (args.writeScopes !== undefined && action !== 'edit') throw new Error('writeScopes requires edit')
+      if (args.blockedBy !== undefined && action !== 'set_dependencies') throw new Error('blockedBy requires set_dependencies')
+      const subtree = subtreeOf(seats)
+      const authority = { callerSeatId: seatId, callerSubtreeSeatIds: subtree }
+      if (args.action === 'reassign') {
+        if (!subtree.size) return unavailable('Reassigning a task requires a managed subtree.')
+        if (!args.owner) return unavailable('Reassigning a task requires an owner seat ID or display name.')
+        const owner = resolveAddress(args.owner, assignable(seats))
+        const task = (await tasks.read(runId)).tasks.find(t => t.taskId === taskId)
+        if (!task || !mayManageTask(task, authority, true)) return unavailable()
+        return updated(tasks.reassign(runId, taskId, owner, authority, expectedRevision))
+      }
+      const task = (await tasks.read(runId)).tasks.find(t => t.taskId === taskId) ?? unavailable()
+      const status = { claim: 'in_progress', complete: 'completed', release: 'pending' } as const
+      if (action === 'claim' || action === 'complete' || action === 'release') {
+        if (!(task.ownerSeatId === seatId || action === 'release' && task.needsHandoff && task.assignedBySeatId === seatId)) return unavailable()
+        return updated(tasks.transition(runId, taskId, seatId, status[action], expectedRevision, visibleSeatIds(seats)))
+      }
+      if (!mayManageTask(task, authority, action === 'edit')) return unavailable()
+      switch (action) {
+        case 'edit': return updated(tasks.editTask(runId, taskId, seatId, subtree, {
+          title: args.title, description: args.description, writeScopes: args.writeScopes,
+        }, expectedRevision))
+        case 'reopen': return updated(tasks.reopenTask(runId, taskId, seatId, subtree, expectedRevision))
+        case 'delete': return updated(tasks.deleteTask(runId, taskId, seatId, subtree, expectedRevision))
+        case 'set_dependencies': {
+          if (!args.blockedBy) throw new Error('set_dependencies requires blockedBy')
+          const ids = visibleSeatIds(seats)
+          const page = await visibleTasks(seats, ids)
+          const visible = new Set(page.tasks.map(t => t.taskId))
+          const blockers = args.blockedBy
+          if (blockers.some(id => !visible.has(id))) return unavailable()
+          return updated(tasks.setBlockers(runId, taskId, blockers, expectedRevision, { ...authority, visibleSeatIds: ids }))
+        }
+      }
+    })
+  tool('update_scoped_brief', groupBriefWritingGuide[language],
+    async (args, { seats, leaderSeatId }) => {
+      if (!projectNeighborhood(seats, seatId).children.length)
+        throw new Error('BRIEF_TARGET_MUST_HAVE_REPORTS: update_scoped_brief requires a current direct report.')
+      const saved = await briefs.writeSupervisorBrief({
+        ...args, runId, ownerSeatId: seatId, updatedByRole: seatId === leaderSeatId ? 'leader' : 'supervisor',
+      })
+      services.onBriefChanged?.()
+      return { briefId: saved.briefId, hash: saved.hash, bindingRevision: saved.bindingRevision }
+    })
+
+  tool('update_team_charter', charterWritingGuide[language],
+    async (args, { seats, leaderSeatId }) => {
+      if (leaderSeatId !== seatId || !projectNeighborhood(seats, seatId).children.length) return unavailable()
+      const expectedHash = args.expectedHash === undefined ? (await briefs.readCharter(runId))?.hash ?? null : args.expectedHash
+      const saved = await briefs.saveCharter({
+        runId, text: args.text, expectedHash, updatedBy: 'leader', updatedBySeatId: seatId, updatedByRole: 'leader',
+      })
+      services.onBriefChanged?.()
+      return { hash: saved!.hash, revision: saved!.revision }
+    })
+
+  tool('team_schedule_list', 'List schedules owned by this seat, including their IDs and edit revisions.',
+    async () => ({ schedules: await services.schedules.list() }))
+  tool('team_schedule_create', 'Schedule a prompt for this seat at the requested time or frequency. Only the current team leader may create team-wide schedules.',
+    async ({ title, prompt, scope, ...fields }, { leaderSeatId }) => {
+      if (scope === 'team' && seatId !== leaderSeatId) throw new Error('Only the team leader may create team-wide schedules')
+      const draft = scheduleDraft.parse({ title, prompt, timing: scheduleTiming(fields) })
+      return services.schedules.create({ ...draft, scope: scope ?? inferScheduleScope({ title, prompt, ownerSeatId: seatId, leaderSeatId }) })
+    })
+  tool('team_schedule_change', 'Pause, resume, update, run or delete a schedule owned by this seat. Pass its latest updatedAt from team_schedule_list to guard against concurrent edits.',
+    async ({ id, action, title, prompt, expectedUpdatedAt, ...fields }) => {
+      const timing = scheduleChange.shape.timing.parse(scheduleTiming(fields))
+      return { ok: await services.schedules.change({ id, action, title, prompt, timing, expectedUpdatedAt }) }
+    })
+
+  const maskInherited = () => {
+    // Hiding inherited copies also keeps the tool names in local registration order regardless of preset load order.
+    const inherited = readToolRegistry(() => scope.tools.getAll(scopeParentOf(agent)))
+    if (!inherited) return
+    const names = inherited.map(t => t.name)
+      .filter(n => (scheduleTool(n) || registered.has(n)) && !masked.has(n))
+    if (!names.length) return
+    for (const n of names) masked.add(n)
+    scope.tools.restrict({ deny: names })
+  }
+  maskInherited()
+  scope.on('tools/change', maskInherited)
+  scope.tools.guard(exec => {
+    if (exec.agent !== agent) return
+    const definition = registered.get(exec.name)
+    if (scheduleTool(exec.name) || definition && (exec.definition !== definition || !available(exec.name)))
+      return 'ADDRESS_UNAVAILABLE'
+  })
+  return ready
+}

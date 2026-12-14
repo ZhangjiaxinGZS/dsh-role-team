@@ -1,3 +1,5 @@
+export const CHARTER_UNIT_LIMIT = 500
+export const GROUP_BRIEF_UNIT_LIMIT = 800
 export const BRIEF_UNIT_LIMIT = 1000
 export const BRIEF_RAW_LIMIT = 12000
 

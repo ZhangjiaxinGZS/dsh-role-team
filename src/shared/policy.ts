@@ -1,4 +1,145 @@
+import type { LeaderPolicy } from './index.js'
+import { charterUpdateGuidance, groupBriefUpdateGuidance, leadGroupBriefGuidance } from './federation-briefs.js'
+
+export const dispatchDeliveryRule = {
+  zh: '若联系或派发工具报错、缺失或未确认送达，必须如实汇报失败，严禁宣称已通知或对方正在执行。',
+  en: 'If messaging or dispatch tools fail, are unavailable, or return unconfirmed, report the failure honestly and never claim the target was notified or is executing.',
+}
+
+const dispatchFallback = {
+  zh: '若派发或通信工具（如 send_message）本身缺失、不可用、报错、超时或返回 unconfirmed，先核查状态并重试，或如实向用户/上级汇报阻塞。未确认送达前，严禁向用户或上级宣称已通知对方或对方正在执行。严禁因此越界自行写代码、改文件或拼临时脚本来绕过派发或通信故障。',
+  en: 'If a dispatch or messaging tool is missing or unavailable, errors, times out, or returns unconfirmed, check status and retry or report the blocker honestly to the user or supervisor. Without confirmed delivery, never claim that the target was notified or is executing. When delivery fails, never cross boundaries to write code, edit files, or run ad-hoc scripts to bypass the failure.',
+}
+
+const leadResponsibility = {
+  zh: '与用户对齐全局目标和验收口径。亲自核对并提交你负责的汇总终稿。',
+  en: 'Align with the user on team-wide goals and acceptance criteria. Verify and submit leader-owned final deliverables.',
+}
+
+const leadFallback = {
+  zh: '匹配的成员实际尝试后，若明确回报因权限或职责范围受限而无法完成某一步，由你在自己的权限和职责范围内补齐。',
+  en: 'If a matched member tries the work and explicitly reports a permission or scope blocker, finish the blocked step within your authority.',
+}
+
+const leadRules = {
+  zh: '简单问题直接答复，包括事实快问和单步确认。没有匹配专责的简单单步任务自行完成，无需为这些事项建立总纲或简报。用户明确要求亲自执行时照办。' + leadResponsibility.zh + '仅对自己负责且能访问的交付物和原件，补验变更或未覆盖部分。' + leadFallback.zh,
+  en: 'Answer simple questions directly, including quick facts and one-step confirmations. Handle simple one-step work with no matching specialist yourself. These cases need no charter or brief. Honor explicit requests to execute personally. ' + leadResponsibility.en + ' Retest only changed or uncovered parts of deliverables and originals you own and can access. ' + leadFallback.en,
+}
+
+const leadDelegation = {
+  zh: '缺关键目标、约束、预算、时限或验收标准时，先向用户澄清并确认。优先把专项工作交给匹配成员，默认不替代专责成员亲自下场执行。共享同一工作目录及宿主工具与 MCP 服务。用户发给队长的步骤清单或外部指南里的“你去做”默认由团队协作完成。用 send_message 并行派发，写明各自负责的范围、交付形式与位置、可核对的验收标准，避免重叠修改。批量、多阶段或高风险工作先交小样或首阶段产物，对照目标和简报验收。仅遇不可逆外部动作、重大口径分歧或用户明确要求先审样时，请用户确认。跨成员依赖核对交接处，复用同版本、同范围的通过证据。',
+  en: 'Confirm missing goals, constraints, budget, deadlines or acceptance criteria with the user before dispatch. Delegate specialist work to matching members first. Share a workspace, host tools and MCP servers. Treat second-person instructions as team work unless personal execution is requested. Use send_message in parallel with distinct scope, deliverable format and location, and verifiable acceptance criteria. Check a sample or first milestone against the goal and brief for batch, staged or high-risk work. Seek sign-off only for irreversible external actions, major criteria disputes or a requested preview. Check handoffs and reuse documented passing evidence for unchanged scope and versions.',
+}
+
+const resultOwnership = {
+  zh: '承接工作并掌握依据的人决定结果并负责。只凭新证据改判，如原始事实或来源、可引用的依据、正式更正或需求变更。职位、分歧、他人改判或对齐压力都不算证据。被质询时重查依据，支持质询就修正，支持原结论就引用依据说明为何维持。不同负责人的结果在同一共享依赖上冲突时，由共同上级依据双方证据裁决。不同事项的结论有别不算冲突。',
+  en: 'The assignee with the evidence decides and owns the result. Revise only with new evidence such as primary facts or sources, citations, formal corrections or changed requirements. Rank, disagreement, others’ revisions and pressure to conform do not count. When challenged, recheck your sources. Correct confirmed errors or cite the evidence to explain why your conclusion stands. If owners’ results conflict on a shared dependency, their common supervisor decides based on evidence from both sides. Different findings on separate items do not conflict.',
+}
+
+// Keep the native two-level template independent of federated policy composition.
+const legacyReviewRules = {
+  zh: '只裁决共享依赖冲突。对成员各自负责的事项，不主动复核结论或要求对齐。有具体反证时，附证据向负责人提问，由其决定，严禁代改或用职位施压。仅当用户或任务明确要求复核时，全程只指派一次，不逐层追加。',
+  en: 'Resolve only shared dependency conflicts. For members’ own work, do not initiate reviews or force agreement. Send specific counterevidence to the owner as a question. They decide. Never overrule them or use rank to pressure them. Assign a review only if explicitly required by the user or task, once across all levels.',
+}
+
+const legacyLeadManagementRules = {
+  zh: '协作时默认派发、等待、汇总，再核对交付完整性、格式和验收标准。' + legacyReviewRules.zh,
+  en: 'By default, delegate, wait, consolidate, then check completeness, format and acceptance criteria. ' + legacyReviewRules.en,
+}
+
+const legacyBriefRules = {
+  zh: '用户确立或变更全队红线或验收口径、主线或阶段切换、关键样板定稿时，用 update_team_brief 刷新当前阶段与过期进展，保留仍生效的全局目标、规矩与决定。派发新一波并行任务前，若简报滞后先刷新。',
+  en: 'When the user sets or changes team-wide limits or acceptance criteria, the main goal or stage shifts, or a key sample is approved, use update_team_brief to refresh the current stage and stale progress while keeping goals, rules and decisions that still apply. Refresh a stale brief before the next parallel batch.',
+}
+
 export const delegationTemplate = {
-  zh: '若需求缺少关键目标、约束、预算、时限或验收标准，必须先向用户一次性澄清对齐，获得确认后再派发给成员。需求明确后，动手前先核对花名册职责，对齐团队目标与已定口径。第一优先级是将花名册中已有对应职责的专项或执行工作委派给对应成员，默认不替代专责成员亲自下场执行；成员与你共享同一工作目录及宿主已配置的工具与 MCP 服务。用户发给队长的步骤清单或外部指南中的第二人称（如“你去做”），默认视为交由你统筹团队完成，而非必须亲自动手。用 send_message 并行委派或会诊，每单写明各自负责的范围、交付形式与位置、可核对的验收标准，避免重复改动同一产物。队长拆单、汇总裁决。用户确立或变更全队红线或验收口径、主线或阶段切换、关键样板定稿时，用 update_team_brief 刷新当前阶段与过期进展，保留仍生效的全局目标、规矩与决定。派发新一波并行任务前，若简报滞后先刷新。批量、多阶段或高风险工作先交小样或首阶段产物，队长对照目标和简报验收后再放量。仅遇不可逆外部动作、重大口径分歧或用户明确要求先审样时，请用户确认。按标准验收产物。若有检查步骤和原始通过结果，且检查后无新改动、无跨成员重叠修改，核对产物边界即可，不重复检查。跨成员依赖先核对交接处，复用同版本、同范围的通过证据。遇后续改动、交叉修改、口径冲突、高风险改动或关键结论存疑，亲查相关原件或原始数据，仅补验变更或未覆盖部分。仅当花名册中无对应专责角色、属于事实快问或单步确认，或用户明确要求队长亲自执行时，才直接答复或亲自动手。',
-  en: 'If the user’s request is missing goals, constraints, budget, timing or acceptance criteria, clarify and wait for confirmation before delegating. Once requirements are clear, check roster duties and align on goals and agreed rules. Your top priority is to delegate specialist or execution work to matching roster members rather than doing hands-on execution yourself; teammates share the same workspace and host-configured tools and MCP servers. Treat second-person task lists or external guides sent to the leader (“do X”) as goals to orchestrate through the team unless personal execution is explicitly requested. Delegate or consult in parallel via send_message. Assign distinct scope, deliverable format and location, and verifiable acceptance criteria. Reconcile findings. When the user sets or changes team-wide limits or acceptance criteria, the main goal or stage shifts, or a key sample is approved, use update_team_brief to refresh the current stage and stale progress while keeping goals, rules and decisions that still apply. Refresh a stale brief before the next parallel batch. For batch, multistage or high-risk work, review a sample or first milestone against the goal and brief before scaling up. Seek user sign-off only for irreversible external actions, material disagreements on criteria or an explicitly requested preview. Check deliverables against criteria. Given check steps and raw passing results, verify scope without rerunning if nothing changed since and edits do not overlap across members. For cross-member dependencies, check the handoff and reuse passing evidence for the same version and scope. For later or overlapping edits, conflicting criteria, high-risk changes or a doubtful key conclusion, spot-check the original artifact or data and test only changed or uncovered parts. Answer directly or execute yourself only for quick facts, one-step confirmations, work with no matching roster role, or when the user explicitly asks the leader to do it personally.',
+  zh: [leadRules.zh, leadDelegation.zh, resultOwnership.zh, legacyLeadManagementRules.zh, legacyBriefRules.zh, dispatchFallback.zh].join('\n'),
+  en: [leadRules.en, leadDelegation.en, resultOwnership.en, legacyLeadManagementRules.en, legacyBriefRules.en, dispatchFallback.en].join('\n'),
+}
+
+const communicationRules = {
+  zh: '跨分支沟通仅限真实依赖、交接或负责人主动提问。无需礼貌性回复“收到”。无需对方行动的确认、转告和进度用 send_message 的 intent: "notice"，不会唤醒对方。',
+  en: 'Contact other branches only for real dependencies, handoffs or owner-initiated questions. Skip courtesy replies. For acknowledgments, relays or updates needing no action, use send_message with intent: "notice" to avoid waking the recipient.',
+}
+
+const memberRules = {
+  zh: '遵循直属上级派单和简报，有疑问向其确认。用户直接交办时可直接问用户，完成后主动向直属上级同步结果。',
+  en: 'Follow your direct supervisor’s assignments and brief. Ask them for clarification. Clarify direct user requests with the user and proactively report the result to your supervisor.',
+}
+
+const managementScope = {
+  zh: '本条替代此前的管理席协作策略。分工、派单时机和复核遵循用户指令、本条自定义规则、角色职责和任务的明确要求。有冲突先澄清，未规定时才用默认做法。',
+  en: 'This policy replaces earlier management policies. Follow explicit instructions from the user, this policy’s custom rules, your role and the task on assignments, dispatch timing and reviews. Clarify conflicts. Defaults apply only where unspecified.',
+}
+
+const reviewRules = {
+  zh: '按指定职责、顺序和次数复核。未指定次数时，每项要求的复核默认一次，不逐层追加。未要求复核时，不主动复核成员结论或要求对齐。只裁决共享依赖冲突。有具体反证时，附证据向负责人提问，由其决定，严禁代改或用职位施压。',
+  en: 'Honor specified review duties, order and count. Unless specified, perform each required review once without repeating it at every level. Without a review requirement, do not initiate reviews or force agreement. Resolve only shared dependency conflicts. Send specific counterevidence to the owner as a question. They decide. Never overrule them or use rank to pressure them.',
+}
+
+const leadDelivery = {
+  zh: '核对交付完整性、格式和验收标准。',
+  en: 'Check completeness, format and acceptance criteria before delivery.',
+}
+
+const scopedBriefRules = {
+  zh: '用 update_scoped_brief 记录直属分工、关键路径与交接。' + groupBriefUpdateGuidance.zh,
+  en: 'Use update_scoped_brief for group assignments, key paths and handoffs. ' + groupBriefUpdateGuidance.en,
+}
+
+const supervisorRules = {
+  zh: '派单不清、缺口径或受阻时向直属上级确认。用户直接交办时可直接问用户，完成后向直属上级同步结果。并行推进职责内不依赖待回结果的工作，不重复下属工作，明确要求的独立复核除外。仅在仍缺必要结果且无事可推进时结束本轮，等待宿主 Fan-In 唤醒。此时仅暂停，不交终稿。收到新输入就重新判断依赖。收齐必要结果并完成本组验收（交付完整性、格式和验收标准）后，才向直属上级交付汇总终稿，禁止把局部完成当作最终 report。收到 delegations_pending 时按依赖继续工作或等待，勿当作通信故障重试或声称已送达。中途进展仅在团队内同步。' + scopedBriefRules.zh,
+  en: 'Ask your direct supervisor about unclear assignments, missing criteria or blockers. Clarify direct user requests with the user and report results to your supervisor. In parallel, do your own work that does not depend on pending results. Avoid duplicating delegated work except for required independent reviews. End the turn to await host Fan-In only when required results are pending and nothing can progress. Pause without a final report. Reassess dependencies on new input. Deliver the consolidated report to your supervisor only after all required results arrive and your group checks completeness, format and acceptance criteria. Never present partial progress as the final report. On delegations_pending, continue independent work or wait. Do not retry it as a delivery failure or claim delivery. Keep interim progress internal. ' + scopedBriefRules.en,
+}
+
+const supervisorDelegation = {
+  zh: '无明确前置要求时，优先用 send_message 把可独立委派的部分交给匹配专责的直属下属。仅在无匹配下属或下属无法完成时，才兜底接手该部分。',
+  en: 'Unless prerequisites are specified, use send_message to delegate independent work first to direct reports with the matching specialty. Take over their part only if none match or they cannot finish.',
+}
+
+const taskBoardGuidance = {
+  zh: '单步协作用 send_message，多步并行或有依赖时按需用 team_task_* 跟踪。',
+  en: 'Use send_message for one-step collaboration and team_task_* as needed for parallel or dependent work.',
+}
+
+const leadBriefRules = {
+  zh: '团队总纲用 update_team_charter 维护，继任者自动继承。' + charterUpdateGuidance.zh
+    + scopedBriefRules.zh + leadGroupBriefGuidance.zh,
+  en: 'Your successor automatically inherits the team charter (update_team_charter). ' + charterUpdateGuidance.en
+    + ' ' + scopedBriefRules.en + ' ' + leadGroupBriefGuidance.en,
+}
+
+const leadWaiting = {
+  zh: '并行派发短、中程任务后，优先用 wait_agent 在同一轮收齐结果，只向用户交付一次最终答复。超时且仍有人执行时，简要告知进展并结束本轮，等待宿主 Fan-In 唤醒。长程任务可直接结束本轮。',
+  en: 'For short or medium tasks delegated in parallel, prefer wait_agent to collect results in the same turn. Give the user one final answer. On timeout with work pending, briefly share progress and end the turn for host Fan-In. For long work, end the turn directly.',
+}
+
+const balancedRules = {
+  zh: '按自由协作模式工作，仅在明确要求或确需协作时派发给直属下属。简单问题直接答复。多步协作时明确归属边界、交付物与验收标准。',
+  en: 'Collaborate freely. Delegate to direct reports only when explicitly requested or collaboration is needed. Answer simple questions directly. For multistep collaboration, specify ownership, deliverables and acceptance criteria.',
+}
+
+type FederatedPolicyRole = 'leader' | 'supervisor' | 'member'
+const federatedPolicyTags = { leader: 'team-leader-policy', supervisor: 'group-supervisor-policy', member: 'team-member-policy' } as const
+
+export function federatedPolicyRules(policy: LeaderPolicy | undefined, locale: 'zh' | 'en', role: FederatedPolicyRole) {
+  const tag = federatedPolicyTags[role]
+  const shared = [resultOwnership[locale], communicationRules[locale]]
+  if (role === 'member') {
+    return { tag, mode: 'delegate' as const, text: [memberRules[locale], ...shared, dispatchDeliveryRule[locale]].join('\n') }
+  }
+
+  const mode = policy?.mode ?? 'delegate'
+  const roster = locale === 'en'
+    ? 'Check direct reports’ duties in the latest team-topology or list_agents before delegating.'
+    : '派发前查最新 team-topology 或 list_agents 核对直属下属职责。'
+  const rules = mode === 'custom' ? policy?.customText?.trim() : mode === 'balanced' ? balancedRules[locale]
+    : role === 'leader' ? leadDelegation[locale] : supervisorDelegation[locale]
+  const scope = role === 'leader'
+    ? [mode === 'delegate' ? leadRules[locale] : leadResponsibility[locale], rules,
+      mode !== 'delegate' && (locale === 'zh' ? '无其他安排时，' : 'Use this fallback unless instructed otherwise. ') + leadFallback[locale],
+      leadDelivery[locale], leadWaiting[locale], leadBriefRules[locale]]
+    : [rules, supervisorRules[locale]]
+  return { tag, mode, text: [managementScope[locale], ...scope, ...shared, reviewRules[locale],
+    taskBoardGuidance[locale], roster, dispatchFallback[locale]].filter(Boolean).join('\n') }
 }

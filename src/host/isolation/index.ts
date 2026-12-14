@@ -20,7 +20,7 @@ function inside(base: string, target: string) {
 export async function workspacePath(path: string, roles: string) {
   if (!isAbsolute(path)) throw new Error('Select an absolute workspace directory')
   const cwd = await realpath(path)
-  if ([roles, join(dirname(roles), 'teams')].some(root => inside(root, cwd) || inside(cwd, root)) || !(await stat(cwd)).isDirectory())
+  if ([roles, join(dirname(roles), 'teams'), join(dirname(roles), 'federation')].some(root => inside(root, cwd) || inside(cwd, root)) || !(await stat(cwd)).isDirectory())
     throw new Error('Workspace must be a directory separate from the role library')
   return cwd
 }
@@ -181,7 +181,7 @@ export function isolate(agent: Agent, roles: string, active: () => boolean, loca
     const cwd = await dirs.ensure(agent, exec.signal)
     const home = resolve(process.env.DSH_HOME?.trim() || resolve(homedir(), '.dsh'))
     const protectedRoots = [
-      roles, join(dirname(roles), 'teams'),
+      roles, join(dirname(roles), 'teams'), join(dirname(roles), 'federation'),
       await realpath(home).catch((e: NodeJS.ErrnoException) => {
         if (e.code === 'ENOENT') return home
         throw e

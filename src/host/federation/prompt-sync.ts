@@ -1,0 +1,463 @@
+import { createHash } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, boundContextSummary, createUserMessage, type ContentBlock, type UserMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-query'
+import type {} from '../team-runtime/policy.js'
+import { dispatchDeliveryRule, federatedPolicyRules } from '../../shared/policy.js'
+import { isHumanInputSource, isRelayInputSource } from '../../shared/message-taxonomy.js'
+import type { LeaderPolicy, Snapshot } from '../../shared/index.js'
+import { FederationError, type FederatedRun, type FederatedSeat } from '../../shared/federation.js'
+import { BriefReminderTracker, planBriefDelivery, planCharterDelivery, type CharterCursor, type BriefCursor } from '../../shared/federation-briefs.js'
+import { installRolePrompt } from '../isolation/index.js'
+import type { ScopedBriefStore } from './briefs.js'
+import type { FederationStore } from './store.js'
+import { neighborhoodWithDuties } from './tools.js'
+
+type Locale = 'zh' | 'en'
+type SnapshotView = { run: FederatedRun; seats: readonly FederatedSeat[] }
+type BriefReminderScope = Pick<TopologyCursor, 'generation' | 'tenure'>
+export interface FederatedPromptOptions {
+  dutyOf?: (seat: FederatedSeat) => string
+  policyOf?: () => LeaderPolicy | undefined
+  taskSummaryOf?: (seatId: string) => Promise<{ open: number; handoff: number } | null>
+}
+export interface TopologyCursor {
+  topologyRevision: number
+  neighborhoodHash: string
+  authorityHash: string
+  leader: boolean
+  childIds: string[]
+  generation: number
+  tenure: number
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'team-topology': { kind: 'team-topology'; form: 'notice'; summary: string; cursor: TopologyCursor }
+    'team-charter': { kind: 'team-charter'; form: 'notice'; summary: string; cursor: CharterCursor }
+    'team-scoped-brief': { kind: 'team-scoped-brief'; form: 'notice'; summary: string; cursor: BriefCursor }
+    'team-own-scoped-brief': { kind: 'team-own-scoped-brief'; form: 'notice'; summary: string; cursor: BriefCursor }
+    'team-task-reminder': { kind: 'team-task-reminder'; form: 'notice'; summary: string; key: string }
+    'team-scoped-brief-reminder': { kind: 'team-scoped-brief-reminder'; form: 'notice'; summary: string; emptyScope?: BriefReminderScope }
+  }
+}
+
+export function buildStaticSeatPrefix(roleSnapshot: Pick<Snapshot, 'role'>, _seatId: string, locale: Locale) {
+  const { meta, body } = roleSnapshot.role
+  return [locale === 'en' ? 'Work and reply in English.' : '请用中文协作与回复。', meta.name, meta.summary, body,
+    locale === 'en'
+      ? 'Use the latest team-topology notice for local addresses and authority. Follow your direct supervisor’s current brief. End the turn with your complete final report. The host delivers it to your direct supervisor automatically, so do not send it again. Use send_message for assignments, peer handoffs (intent: "handoff"), or interim blockers and questions (intent: "question"). Upward messages default to questions and leave the delegation open. The team lead may use wait_agent to gather results in the same turn or end the turn for asynchronous Fan-In. Interrupt only on a stop, redirection or confirmed stall.'
+      : '按最新组织通知的地址和职权协作，遵循直属上级当前的简报。用完整终稿结束本轮，宿主会自动送达直属上级，无需重复发送。用 send_message 派单、同级交接（intent: "handoff"）或中途上报阻塞和请示（intent: "question"）。向上的消息默认是请示，不关闭委派。总队长可用 wait_agent 在同一轮收齐结果，也可结束本轮并等待宿主异步汇合。仅在叫停、改向或确认卡死时打断。',
+    dispatchDeliveryRule[locale],
+  ].filter(Boolean).join('\n')
+}
+
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+export function planTopologySuffix(previous: TopologyCursor | null, snapshot: SnapshotView,
+  seatId: string, locale: Locale, compactionEvicted = false, dutyOf?: FederatedPromptOptions['dutyOf']) {
+  const self = snapshot.seats.find(s => s.runId === snapshot.run.runId && s.seatId === seatId && s.status === 'active')
+  if (!self) throw new FederationError('ADDRESS_UNAVAILABLE')
+  const n = neighborhoodWithDuties(snapshot.seats, self, dutyOf)
+  const order = (a: { seatId: string }, b: { seatId: string }) => a.seatId < b.seatId ? -1 : Number(a.seatId > b.seatId)
+  n.children.sort(order)
+  n.siblings.sort(order)
+  const leader = snapshot.run.leaderSeatId === seatId
+  const childIds = n.children.map(s => s.seatId)
+  const ownAddress = { seatId, displayName: self.displayName, duty: dutyOf?.(self) ?? '' }
+  const neighborhood = { children: n.children, parent: n.parent, siblings: n.siblings, self: ownAddress }
+  const cursor: TopologyCursor = { topologyRevision: snapshot.run.topologyRevision, childIds, leader,
+    generation: self.currentGeneration, tenure: self.tenure,
+    neighborhoodHash: digest(neighborhood), authorityHash: digest([leader, childIds, self.currentGeneration, self.tenure]) }
+  if (!compactionEvicted && previous?.neighborhoodHash === cursor.neighborhoodHash && previous.authorityHash === cursor.authorityHash)
+    return { cursor, notice: null }
+  const revoke = previous && (previous.leader && !leader || previous.childIds.some(id => !childIds.includes(id)))
+  const en = locale === 'en'
+  const addedReports = previous && childIds.some(id => !previous.childIds.includes(id))
+  const promotion = !previous ? null
+    : leader && !previous.leader ? (en ? 'You are now the team lead.' : '你已晋升为总队长。')
+    : !leader && addedReports && !previous.childIds.length ? (en ? 'You are now a group supervisor.' : '你已晋升为小组主管。')
+    : addedReports ? (en ? 'You have new direct reports.' : '你有新的直属下属。') : null
+  const authority = leader ? (en ? 'Team lead.' : '当前为总队长。') : (en ? 'Report to the listed parent.' : '向列出的直属上级汇报。')
+  const rights = childIds.length ? (en ? 'Reassign within your subtree, maintain your own brief, interrupt direct reports only.'
+    : '可在本子树改派任务、维护自己的简报、打断直属下属。') : (en ? 'No delegation, brief-writing or interrupt authority.' : '当前无改派、写简报或打断权限。')
+  const names = new Map<string, number>()
+  for (const { displayName } of [ownAddress, ...n.children, ...n.siblings, ...(n.parent ? [n.parent] : [])])
+    names.set(displayName, (names.get(displayName) ?? 0) + 1)
+  const project = ({ seatId, displayName: name, duty }: typeof ownAddress) =>
+    (names.get(name) ?? 0) > 1 ? { name, duty, seatId } : { name, duty }
+  const addresses = { children: n.children.map(project), parent: n.parent && project(n.parent),
+    siblings: n.siblings.map(project), self: project(ownAddress) }
+  const sharedNames = [...names.values()].some(count => count > 1)
+    ? (en ? 'Use the listed seatId for shared names.' : '同名时用所列 seatId 寻址。') : null
+  const text = [revoke && (en ? 'Previous authority over the former scope is revoked.' : '先前管理范围的旧职权已撤销。'),
+    promotion, authority, rights, sharedNames, JSON.stringify(addresses)].filter(Boolean).join('\n')
+  return { cursor, notice: createUserMessage({ source: { kind: 'team-topology', form: 'notice',
+    summary: boundContextSummary(en ? 'Current team neighborhood' : '当前团队邻域'), cursor }, content: [{ type: 'text', text }] }) }
+}
+
+function toolReceipt(content: readonly ContentBlock[]) {
+  if (content[0]?.type !== 'text') return
+  try {
+    const value: unknown = JSON.parse(content[0].text)
+    if (value && typeof value === 'object') return value as Record<string, unknown>
+  } catch { /* Older tool results may not carry a structured receipt. */ }
+}
+
+class DocumentSubscription<Cursor, Receipt> {
+  private notice: Cursor | null = null
+  private readonly noticeSeqs = new Set<number>()
+  private ownWrite?: { receipt: Receipt; seqs: Set<number>; evicted: boolean; rootCallId?: string }
+
+  constructor(private readonly parse: (value: Record<string, unknown>) => Receipt | undefined) {}
+
+  observeNotice(cursor: Cursor, seq: number) {
+    if (this.ownWrite || JSON.stringify(this.notice) !== JSON.stringify(cursor)) this.noticeSeqs.clear()
+    this.notice = cursor
+    this.noticeSeqs.add(seq)
+    this.ownWrite = undefined
+  }
+
+  observeWrite(content: readonly ContentBlock[], seqs: readonly number[], rootCallId?: string) {
+    const value = toolReceipt(content)
+    const receipt = value && this.parse(value)
+    if (!receipt) return
+    this.ownWrite = { receipt, seqs: new Set(seqs), evicted: false, rootCallId }
+    this.noticeSeqs.clear()
+  }
+
+  observeProgramResult(callId: string, seq: number) {
+    if (this.ownWrite?.rootCallId === callId) this.ownWrite.seqs.add(seq)
+  }
+
+  evict(seq: number) {
+    if (this.ownWrite && !this.ownWrite.evicted && this.ownWrite.seqs.has(seq)) {
+      this.ownWrite.evicted = true
+    }
+    this.noticeSeqs.delete(seq)
+  }
+
+  previous(asCursor: (receipt: Receipt) => Cursor) {
+    const write = this.ownWrite
+    return write ? { cursor: asCursor(write.receipt), evicted: write.evicted }
+      : { cursor: this.notice, evicted: this.notice !== null && !this.noticeSeqs.size }
+  }
+}
+
+type ScopedBriefReceipt = { briefId: string; contentHash: string; bindingRevision: number }
+
+/** Track only committed notices for this generation. A failed pre-step never acknowledges delivery. */
+export class SeatPromptJournal {
+  private topology: TopologyCursor | null = null
+  private readonly charter = new DocumentSubscription<CharterCursor, CharterCursor>(({ hash, revision }) => {
+    if (typeof hash === 'string' && typeof revision === 'number' && Number.isInteger(revision)) return { hash, revision }
+  })
+  private brief: BriefCursor | null = null
+  private policy?: { policyHash: string; mode: LeaderPolicy['mode'] }
+  private policySeqs = new Set<number>()
+  private topologySeqs = new Set<number>()
+  private briefSeqs = new Set<number>()
+  private readonly ownBrief = new DocumentSubscription<BriefCursor, ScopedBriefReceipt>(({ briefId, hash, bindingRevision }) => {
+    if (typeof briefId === 'string' && typeof hash === 'string' && typeof bindingRevision === 'number' && Number.isInteger(bindingRevision))
+      return { briefId, contentHash: hash, bindingRevision }
+  })
+  private readonly documentCalls = new Map<string, { name: string; seq: number }>()
+  private taskReminder?: { key: string; seq: number }
+  private compactedSeq = 0
+  private checkedCompactionSeq = 0
+  private emptyBriefReminder?: BriefReminderScope
+  private progress: { seq: number; time: number; kind: 'human' | 'dispatch' }[] = []
+  private readonly pendingPtc = new Set<string>()
+  private humanSeq: number | undefined
+
+  observe(e: SessionEvent) {
+    if (e.type === 'compaction/summary') {
+      for (const seq of e.data.shadowedSeqs) {
+        for (const positions of [this.topologySeqs, this.briefSeqs, this.policySeqs]) positions.delete(seq)
+        if (this.taskReminder?.seq === seq) this.taskReminder = undefined
+        this.charter.evict(seq)
+        this.ownBrief.evict(seq)
+      }
+      if (e.data.shadowedSeqs.length) this.compactedSeq = e.seq
+      return
+    }
+    if (e.type === 'turn/start') {
+      this.humanSeq = undefined
+      this.documentCalls.clear()
+    }
+    if (e.type === 'user/message') {
+      if (e.sourceEventSeqs?.length) return
+      const src = e.data.source
+      if (src.kind === 'team-topology') {
+        if (!this.topology || this.topology.generation !== src.cursor.generation || this.topology.tenure !== src.cursor.tenure ||
+          !!this.topology.childIds.length !== !!src.cursor.childIds.length) {
+          // This turn's human message is committed just before its topology suffix.
+          this.progress = this.progress.filter(p => p.seq === this.humanSeq)
+        }
+        if (this.topology?.authorityHash !== src.cursor.authorityHash || this.topology?.neighborhoodHash !== src.cursor.neighborhoodHash)
+          this.topologySeqs.clear()
+        this.topology = src.cursor
+        this.topologySeqs.add(e.seq)
+      } else if (src.kind === 'team-policy') {
+        if (this.policy?.policyHash !== src.policyHash) this.policySeqs.clear()
+        this.policy = { policyHash: src.policyHash, mode: src.mode }
+        this.policySeqs.add(e.seq)
+      } else if (src.kind === 'team-charter') {
+        this.charter.observeNotice(src.cursor, e.seq)
+      } else if (src.kind === 'team-scoped-brief') {
+        if (JSON.stringify(this.brief) !== JSON.stringify(src.cursor)) this.briefSeqs.clear()
+        this.brief = src.cursor
+        this.briefSeqs.add(e.seq)
+      } else if (src.kind === 'team-own-scoped-brief') {
+        this.ownBrief.observeNotice(src.cursor, e.seq)
+      } else if (src.kind === 'team-task-reminder') {
+        this.taskReminder = { key: src.key, seq: e.seq }
+        this.checkedCompactionSeq = this.compactedSeq
+      } else if (src.kind === 'team-scoped-brief-reminder') {
+        if (src.emptyScope) this.emptyBriefReminder = src.emptyScope
+        this.progress = []
+      } else if (isHumanInputSource(src) && this.humanSeq === undefined) {
+        this.humanSeq = e.seq
+        this.count(e, 'human')
+      }
+      return
+    }
+    this.observeDocumentWrite(e)
+    if ((e.type === 'tool/call' || e.type === 'tool/ptc-dispatch-start' || e.type === 'tool/ptc-dispatch') && e.data.name === 'send_message') {
+      if (e.type === 'tool/ptc-dispatch-start') this.pendingPtc.add(e.data.subCallId)
+      if (e.type === 'tool/ptc-dispatch' && this.pendingPtc.delete(e.data.subCallId)) return
+      this.count(e, 'dispatch')
+    }
+  }
+
+  private documentFor(name: string) {
+    if (name === 'update_team_charter') return this.charter
+    if (name === 'update_scoped_brief') return this.ownBrief
+  }
+
+  private observeDocumentWrite(e: SessionEvent) {
+    if (e.type === 'tool/call') {
+      const { name, callId } = e.data
+      if (name === 'run_code' || this.documentFor(name)) this.documentCalls.set(callId, { name, seq: e.seq })
+    } else if (e.type === 'tool/result') {
+      const { toolCallId, isError, content } = e.data.message
+      const call = this.documentCalls.get(toolCallId)
+      if (!call) return
+      this.documentCalls.delete(toolCallId)
+      if (call.name === 'run_code') {
+        this.charter.observeProgramResult(toolCallId, e.seq)
+        this.ownBrief.observeProgramResult(toolCallId, e.seq)
+      } else if (!isError) this.documentFor(call.name)?.observeWrite(content, [call.seq, e.seq])
+    } else if (e.type === 'tool/ptc-dispatch' && !e.data.isError) {
+      const { name, content, rootCallId } = e.data
+      const root = this.documentCalls.get(rootCallId)
+      this.documentFor(name)?.observeWrite(content, root ? [e.seq, root.seq] : [e.seq], rootCallId)
+    }
+  }
+
+  private count(e: SessionEvent, kind: 'human' | 'dispatch') {
+    // Six humans or ten dispatches suffice even after a brief edit trims the window.
+    const matching = this.progress.filter(p => p.kind === kind)
+    if (matching.length >= (kind === 'human' ? 6 : 10)) this.progress.splice(this.progress.indexOf(matching[0]), 1)
+    this.progress.push({ seq: e.seq, time: e.time, kind })
+  }
+
+  get retryContext() {
+    return { topology: this.topologySeqs.size > 0, policy: this.policySeqs.size > 0 && this.policy?.mode === 'delegate' }
+  }
+
+  private policyNotice(hasReports: boolean, leader: boolean, locale: Locale, options: FederatedPromptOptions) {
+    const role = leader ? 'leader' : hasReports ? 'supervisor' : 'member'
+    const rules = leader && !hasReports ? null
+      : federatedPolicyRules(hasReports ? options.policyOf?.() : undefined, locale, role)
+    if (!rules && !this.policy) return null
+    const en = locale === 'en'
+    const mode = rules?.mode ?? this.policy!.mode
+    const priority = en ? 'The user’s latest direct instruction always takes precedence.' : '用户最新直接指令始终优先。'
+    const text = rules ? `<${rules.tag} mode="${mode}">\n${rules.text}\n${priority}\n</${rules.tag}>` : ''
+    const policyHash = rules ? digest(text) : 'none'
+    if (this.policy?.policyHash === policyHash && this.policySeqs.size) return null
+    const summary = rules ? (en ? 'Collaboration policy synced' : '已同步席位协作策略')
+      : (en ? 'Supervisor policy revoked' : '已撤销主管协作策略')
+    const revoke = this.topology?.leader && !leader
+      ? (en ? 'The previous team lead policy is revoked.' : '先前的总队长策略已撤销。')
+      : !rules || (role === 'member' && this.topology?.childIds.length)
+        ? (en ? 'The previous supervisor delegation policy is revoked.' : '先前的主管委派策略已撤销。') : ''
+    return createUserMessage({ source: { kind: 'team-policy', form: 'notice', mode, policyHash, summary },
+      content: [{ type: 'text', text: [revoke, text].filter(Boolean).join('\n') }] })
+  }
+
+  async plan(snapshot: SnapshotView, seatId: string, locale: Locale, briefs: ScopedBriefStore, firstStep: 'user' | 'agent-message' | undefined,
+    options: FederatedPromptOptions = {}) {
+    const topology = planTopologySuffix(this.topology, snapshot, seatId, locale, !!this.topology && !this.topologySeqs.size, options.dutyOf)
+    const cursor = topology.cursor
+    const self = snapshot.seats.find(s => s.seatId === seatId)!
+    const en = locale === 'en'
+    const notices: UserMessage[] = topology.notice ? [topology.notice] : []
+    const hasReports = cursor.childIds.length > 0
+    const policy = this.policyNotice(hasReports, cursor.leader, locale, options)
+    if (policy) notices.push(policy)
+    const charterVisible = (cursor.leader && hasReports) || self.parentSeatId === snapshot.run.leaderSeatId
+    const [charter, groupBriefs] = await Promise.all([
+      charterVisible ? briefs.readCharter(self.runId) : null,
+      self.parentSeatId || hasReports ? briefs.list(self.runId) : [],
+    ])
+    const previousCharter = this.charter.previous(receipt => receipt)
+    const delivery = planCharterDelivery(previousCharter.cursor, charter, previousCharter.evicted)
+    if (delivery.notice) {
+      const text = delivery.notice === 'load'
+        ? (en ? 'Current team charter:\n' : '当前团队总纲：\n') + charter!.text
+        : en ? 'Withdraw the previous team charter.' : '撤回先前的团队总纲及其约束。'
+      notices.push(createUserMessage({ source: { kind: 'team-charter', form: 'notice', cursor: delivery.cursor,
+        summary: boundContextSummary(en ? 'Team charter' : '团队总纲') }, content: [{ type: 'text', text }] }))
+    }
+    const parentBrief = groupBriefs.find(brief => !brief.archived && brief.ownerSeatId === self.parentSeatId) ?? null
+    const planned = planBriefDelivery(this.brief, { seatGeneration: cursor.generation, parentSeatId: self.parentSeatId,
+      brief: parentBrief }, !!this.brief && !this.briefSeqs.size)
+    if (planned.notices.length) {
+      const text = planned.notices.map(n => n.kind === 'withdraw'
+        ? (en ? 'Withdraw the previous supervisor’s brief.' : '撤回原上级简报及其约束。')
+        : (en ? 'Current direct supervisor’s brief:\n' : '当前直属上级简报：\n') + n.text).join('\n')
+      notices.push(createUserMessage({ source: { kind: 'team-scoped-brief', form: 'notice', cursor: planned.cursor,
+        summary: boundContextSummary(en ? 'Direct supervisor’s brief' : '直属上级简报') }, content: [{ type: 'text', text }] }))
+    }
+    const own = hasReports ? groupBriefs.find(brief => !brief.archived && brief.ownerSeatId === seatId) ?? null : null
+    // A successful tool result is itself a committed cursor and survives journal replay.
+    const previousOwn = this.ownBrief.previous(receipt => ({
+      seatGeneration: this.topology?.generation ?? cursor.generation, parentSeatId: seatId,
+      ...receipt, cleared: false,
+    }))
+    const ownDelivery = planBriefDelivery(previousOwn.cursor, {
+      seatGeneration: cursor.generation, parentSeatId: hasReports ? seatId : null, brief: own,
+    }, previousOwn.evicted)
+    if (ownDelivery.notices.length && (own || (previousOwn.cursor && !previousOwn.cursor.cleared))) {
+      const text = own?.text
+        ? (en ? 'Your group brief for direct reports has been updated:\n' : '你当前挂载给直属下属的小组简报已更新：\n') + own.text
+        : en ? 'Your current group brief has been cleared.' : '你当前的小组简报已清空。'
+      notices.push(createUserMessage({ source: { kind: 'team-own-scoped-brief', form: 'notice', cursor: ownDelivery.cursor,
+        summary: boundContextSummary(en ? 'Your group brief' : '你的小组简报') }, content: [{ type: 'text', text }] }))
+    }
+    if (firstStep && hasReports) {
+      if (!own && !cursor.leader && (this.emptyBriefReminder?.generation !== cursor.generation || this.emptyBriefReminder.tenure !== cursor.tenure)) {
+        const text = en ? 'You can use update_scoped_brief to align your group on its assignments and direction.'
+          : '可用 update_scoped_brief 对齐小组分工与方向。'
+        notices.push(createUserMessage({ source: { kind: 'team-scoped-brief-reminder', form: 'notice',
+          summary: boundContextSummary(en ? 'Align your group' : '对齐本组分工'),
+          emptyScope: { generation: cursor.generation, tenure: cursor.tenure } }, content: [{ type: 'text', text }] }))
+      } else if (own && this.topology?.tenure === cursor.tenure && this.topology.generation === cursor.generation && this.topology.childIds.length) {
+        const key = { seatId, generation: cursor.generation, tenure: cursor.tenure, briefId: own.briefId }
+        const tracker = new BriefReminderTracker()
+        let due = false
+        for (const p of this.progress) {
+          if (p.time > Date.parse(own.updatedAt) && tracker.observe(key, 0, p.seq, p.kind)) due = true
+        }
+        if (due || (firstStep === 'user' && tracker.observe(key, 0, (this.progress.at(-1)?.seq ?? 0) + 1, 'human'))) {
+          const title = Array.from(own.text.trimStart().split(/\r?\n/, 1)[0]).slice(0, 40).join('')
+          const text = en ? 'Review your attached brief “' + title + '” if group assignments or handoffs changed.'
+            : '若组内分工或交接已变，请复核自己的简报「' + title + '」。'
+          notices.push(createUserMessage({ source: { kind: 'team-scoped-brief-reminder', form: 'notice',
+            summary: boundContextSummary(en ? 'Review scoped brief' : '复核主管简报') }, content: [{ type: 'text', text }] }))
+        }
+      }
+    }
+    const compactedSeq = this.compactedSeq
+    if (options.taskSummaryOf && (topology.notice || compactedSeq !== this.checkedCompactionSeq)) {
+      // Restoring a document alone does not invalidate a retained task reminder.
+      const needsPointer = topology.notice || !this.taskReminder
+      const summary = await options.taskSummaryOf(seatId)
+      if (needsPointer && summary && (summary.open > 0 || summary.handoff > 0)) {
+        const { open, handoff } = summary
+        const key = JSON.stringify([cursor.generation, cursor.topologyRevision, open, handoff, compactedSeq])
+        if (this.taskReminder?.key !== key) {
+          const text = en ? `There are ${open} open tasks on the board${handoff ? ` (${handoff} needing handoff)` : ''}. Check team_task_list as needed.`
+            : `当前任务板仍有 ${open} 项未完成任务${handoff ? `（含 ${handoff} 项待交接）` : ''}，请按需调用 team_task_list 核对。`
+          notices.push(createUserMessage({ source: { kind: 'team-task-reminder', form: 'notice', key,
+            summary: boundContextSummary(en ? 'Open team tasks' : '未完团队任务') }, content: [{ type: 'text', text }] }))
+          return notices
+        }
+      }
+      this.checkedCompactionSeq = compactedSeq
+    }
+    return notices
+  }
+}
+
+export async function installFederatedPrompt(agent: Agent, runId: string, seatId: string, role: Pick<Snapshot, 'role'>,
+  locale: Locale, topology: Pick<FederationStore, 'read' | 'transact'>, briefs: ScopedBriefStore, scope: Context = agent.ctx,
+  options: FederatedPromptOptions = {}) {
+  const prefix = buildStaticSeatPrefix(role, seatId, locale)
+  scope.systemPrompt.suppressRuntimeContext()
+  installRolePrompt(agent, () => prefix, scope)
+  // A federated root speaks for its seat even when the native subagent preset is installed.
+  scope.systemPrompt.context({ name: 'subagent:identity', order: 0, required: true, interpolate: false, text: '' })
+  scope.on('system-prompt/assemble', async (_, context, next) => {
+    const result = await next()
+    if (context.scope !== agent) return result
+    return { ...result, sections: result.sections.filter(s => s.name !== 'team:policy' && s.name !== 'tool:schedule') }
+  })
+  const journal = new SeatPromptJournal()
+  let backlog: SessionEvent[] | undefined = []
+  const stop = scope.on('session/event', (session, e) => {
+    if (session !== agent.session || !session.isOwnSeq(e.seq)) return
+    if (backlog) backlog.push(e)
+    else journal.observe(e)
+  })
+  try {
+    const query = scope.get('sessionQuery')
+    if (!query) throw new Error('Session history is unavailable')
+    using cut = await query.observeSession(agent.id, { projectionMode: 'none' })
+    for (let i: number = cut.inheritedEventCount; i < cut.events.length; i++) journal.observe(cut.events[i])
+    for (const e of backlog) if (e.seq > cut.cursor) journal.observe(e)
+    backlog = undefined
+  } catch (error) { stop(); throw error }
+  const readActive = () => {
+    const { run, seats } = topology.read(runId)
+    const seat = seats.find(s => s.seatId === seatId && s.status === 'active' && s.currentSessionId === agent.id)
+    return run && seat ? { run, seats, generation: seat.currentGeneration } : null
+  }
+  // A context-overflow retry skips pre-step. Restore a small cue only if the
+  // compactor actually displaced a supervisor's context. The next normal step
+  // still owns full policy, neighborhood and document synchronization.
+  scope.on('agent/request-error', async ({ agent: caller, failure, signal }, next) => {
+    if (caller !== agent || signal.aborted || failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE) return next()
+    const before = journal.retryContext
+    const generation = agent.session.surface.replaceGeneration
+    const action = await next()
+    if (action?.kind !== 'retry' || signal.aborted || generation === agent.session.surface.replaceGeneration) return action
+    const after = journal.retryContext
+    if (!(before.policy && !after.policy || before.topology && !after.topology)) return action
+    const current = readActive()
+    if (!current?.seats.some(s => s.status === 'active' && s.parentSeatId === seatId) ||
+      (options.policyOf?.()?.mode ?? 'delegate') !== 'delegate') return action
+    const en = locale === 'en'
+    const text = en
+      ? 'Follow the latest user request. Check direct reports and duties with list_agents and assignments with team_task_list. Verify outstanding deliveries before resending or finalizing.'
+      : '以用户最新指令为准。用 list_agents 核对直属下属与职责，用 team_task_list 核对分工。重派或交终稿前先核实未收齐的交付。'
+    agent.session.append('user/message', createUserMessage({
+      source: { kind: 'team-retry-reminder', form: 'notice', summary: en ? 'Check team assignments' : '核对团队分工' },
+      content: [{ type: 'text', text }],
+    }), { surfaceOp: 'append' })
+    return action
+  }, { prepend: true })
+  scope.on('agent/pre-step', async (payload, next) => {
+    if (payload.agent !== agent) return next()
+    const decision = await next()
+    if (decision.kind !== 'enter') return decision
+    const firstStep = payload.step !== 1 ? undefined
+      : decision.messages.some(m => isHumanInputSource(m.source)) ? 'user'
+        : decision.messages.some(m => isRelayInputSource(m.source)) ? 'agent-message' : undefined
+    const initial = readActive()
+    if (!initial) return { kind: 'reject' as const }
+    const matches = (current: ReturnType<typeof readActive>) => current?.run.topologyRevision === initial.run.topologyRevision
+      && current.generation === initial.generation
+    const planned = await journal.plan(initial, seatId, locale, briefs, firstStep, options)
+    if (!planned.length && matches(readActive())) return decision
+    return topology.transact(async () => {
+      const latest = readActive()
+      if (!latest) return { kind: 'reject' as const }
+      const notices = matches(latest) ? planned : await journal.plan(latest, seatId, locale, briefs, firstStep, options)
+      return notices.length ? { ...decision, messages: [...decision.messages, ...notices] } : decision
+    })
+  })
+}

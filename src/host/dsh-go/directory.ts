@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { TeamRuntime } from '../team-runtime/index.js'
-import { available, board, list, overview, type Team } from './state.js'
+import { activeRuns, available, board, federatedTeam, list, mobileBrief, nativeTeam, overview, webBriefNote, type Team } from './state.js'
 import { bind, clip, info, words, type Caps, type Model } from './protocol.js'
 import { BRIEF_UNIT_LIMIT, countBriefUnits } from '../../shared/brief-length.js'
 
-export const directoryTeams = (runtime: TeamRuntime) => runtime.index.runs.list()
-  .filter(r => r.status === 'active').slice(0, 8).map(r => runtime.getTeam(r.runId))
+export const directoryTeams = (runtime: TeamRuntime) => activeRuns(runtime).slice(0, 8)
+  .map(({ run, snapshot }) => snapshot ? federatedTeam(snapshot) : nativeTeam(runtime, run.runId))
 
 // Form paths have a restricted alphabet; they must stay attached to the same run after reordering.
 export const directoryKey = (runId: string) => 'r' + createHash('sha256').update(runId).digest('hex').slice(0, 40)
@@ -23,9 +23,10 @@ function seatActions(team: Team, count: number, locale: string): Model[] {
   let size = 0, shown = 0
   const seats = team.seats.filter(available)
   for (const seat of seats) {
-    const args = { runId: team.run.runId, sessionId: seat.currentSessionId, seatId: seat.seatId, generation: seat.currentGeneration }
+    const args = { runId: team.run.runId, sessionId: seat.currentSessionId, seatId: seat.seatId, generation: seat.currentGeneration,
+      ...(team.engine === 'federated-roots-v1' && { topologyRevision: team.topologyRevision }) }
     const name = clip(seat.displayName, 32)
-    const ops = (seat.parentSeatId ? ['interrupt', 'reset'] : ['interrupt']).map(op => ({
+    const ops = (seat.parentSeatId || team.engine === 'federated-roots-v1' ? ['interrupt', 'reset'] : ['interrupt']).map(op => ({
       title: name, trailing: op === 'reset' ? t('重置', 'Reset') : t('打断', 'Stop'),
       action: { id: 'pick:' + token, args: { ...args, op } },
     }))
@@ -51,13 +52,13 @@ export async function directoryView(runtime: TeamRuntime, { locale, components }
   }
   const items = await Promise.all(teams.map(async team => {
     const { runId, title } = team.run, key = directoryKey(runId)
-    const brief = await runtime.briefs.read(runId).catch(() => undefined)
-    const text = brief?.text ?? '', expectedHash = brief?.hash ?? null
+    const brief = await mobileBrief(runtime, team).catch(() => undefined)
+    const text = brief?.text ?? ''
     const field = 'data.' + key + '.text'
-    const args = { runId, expectedHash, shownVersion: bind(key + '.version') }
+    const args = { runId, ...brief?.args, shownVersion: bind(key + '.version') }
     const fields = seatActions(team, teams.length, locale)
-    if (brief !== undefined && components.includes('form') && components.includes('textField') &&
-      fitsBrief(text, teams.length) && bytes({ ...args, shownVersion: expectedHash ?? 'empty', values: { [field]: text } }) <= 4096) {
+    if (brief && !brief.webOnly && components.includes('form') && components.includes('textField') &&
+      fitsBrief(text, teams.length) && bytes({ ...args, shownVersion: brief.version, values: { [field]: text } }) <= 4096) {
       fields.push({ type: 'form', submit: { id: 'save', args }, submitLabel: t('保存简报', 'Save brief'),
         children: [{ type: 'textField', label: t('团队简报', 'Team brief'), bind: field, maxLength: 2000, multiline: true, maxLines: 6 }] })
     } else fields.push(info(t('团队简报', 'Team brief')), info(bind(key + '.text')))
@@ -65,22 +66,23 @@ export async function directoryView(runtime: TeamRuntime, { locale, components }
     return { label: clip(title, 80), children: fields }
   }))
   children.push({ type: 'accordion', items })
-  if (runtime.index.runs.list().filter(r => r.status === 'active').length > teams.length) {
+  if (activeRuns(runtime).length > teams.length) {
     children.push(info(t('更多团队请在网页工作台打开。', 'Open the web workbench for more teams.')), list('remainingTeams'))
   }
   return { v: 2, type: 'stack', children: [...children, ...roles] }
 }
 
 export function directoryFeed(runtime: TeamRuntime, locale: string, signal: AbortSignal) {
-  const cache = new Map<string, { brief?: ReturnType<typeof runtime.briefs.read>; tasks?: ReturnType<typeof board> }>()
+  const cache = new Map<string, { topologyRevision?: number; brief?: ReturnType<typeof mobileBrief>; tasks?: ReturnType<typeof board> }>()
   const t = words(locale)
   return {
     invalidate(kind: string, id: string) {
+      if (kind === 'topology' || kind === 'schedules') { cache.delete(id); return }
       for (const team of directoryTeams(runtime)) {
         const entry = cache.get(team.run.runId)
         if (!entry) continue
         if (kind === 'brief' && team.run.runId === id) delete entry.brief
-        if (kind === 'tasks' && team.run.rootSessionId === id) delete entry.tasks
+        if (kind === 'tasks' && (team.engine === 'federated-roots-v1' ? team.run.runId : team.run.rootSessionId) === id) delete entry.tasks
       }
     },
     async read() {
@@ -89,9 +91,10 @@ export function directoryFeed(runtime: TeamRuntime, locale: string, signal: Abor
       for (const key of cache.keys()) if (!teams.some(team => team.run.runId === key)) cache.delete(key)
       await Promise.all(teams.map(async team => {
         const { runId } = team.run
-        const entry = cache.get(runId) ?? {}
+        const cached = cache.get(runId)
+        const entry = cached && cached.topologyRevision === team.topologyRevision ? cached : { topologyRevision: team.topologyRevision }
         cache.set(runId, entry)
-        entry.brief ??= runtime.briefs.read(runId)
+        entry.brief ??= mobileBrief(runtime, team)
         entry.tasks ??= board(runtime, team, locale, signal)
         const [brief, tasks] = await Promise.all([entry.brief.catch(() => { delete entry.brief; return undefined }),
           entry.tasks.catch(() => { delete entry.tasks; return undefined })])
@@ -99,9 +102,9 @@ export function directoryFeed(runtime: TeamRuntime, locale: string, signal: Abor
         const rows = tasks ? [...tasks.rows.in_progress as { title: string }[], ...tasks.rows.pending as { title: string }[]] : []
         model[directoryKey(runId)] = {
           text: full ? text : clip(text, 240),
-          version: brief === undefined || !full ? 'unavailable' : brief?.hash ?? 'empty',
+          version: brief === undefined || !full ? 'unavailable' : brief.version,
           note: brief === undefined ? t('简报暂时无法读取。', 'Brief temporarily unavailable.') :
-            full ? '' : t('简报节选，全文请在网页工作台查看。', 'Brief excerpt. Open the web workbench for the full text.'),
+            brief.webOnly ? webBriefNote(locale) : full ? '' : t('简报节选，全文请在网页工作台查看。', 'Brief excerpt. Open the web workbench for the full text.'),
           tasks: tasks ? [t(`活跃任务 ${tasks.activeCount}`, `Active tasks: ${tasks.activeCount}`), ...rows.slice(0, 2).map(r => clip(r.title, 40))].join(' · ')
             : t('任务暂时无法读取。', 'Tasks temporarily unavailable.'),
         }

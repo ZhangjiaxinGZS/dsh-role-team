@@ -1,0 +1,332 @@
+import { createHash } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-subagent'
+import { z } from 'zod'
+import { FederationError, type FederatedSeat } from '../../shared/federation.js'
+import type { FederationStore } from './store.js'
+import { withFederationFile } from './tasks.js'
+import { authorizeMessage } from './topology.js'
+
+export const binding = z.object({ runId: z.string(), seatId: z.string(), sessionId: z.string(), generation: z.int().nonnegative() })
+export type RootBinding = z.infer<typeof binding>
+export function rootBinding(seat: FederatedSeat): RootBinding {
+  return { runId: seat.runId, seatId: seat.seatId, sessionId: seat.currentSessionId, generation: seat.currentGeneration }
+}
+export function sameRoot(a: RootBinding, b: RootBinding) {
+  return a.runId === b.runId && a.seatId === b.seatId && a.sessionId === b.sessionId && a.generation === b.generation
+}
+export function federationDigest(value: string) {
+  return createHash('sha256').update(value).digest('hex')
+}
+function unavailable(): never { throw new FederationError('ADDRESS_UNAVAILABLE') }
+
+export type DeliveryMode = 'steer' | 'followup' | 'inject' | 'wake'
+export type DeliveryCausality = 'delegation' | 'report' | 'notice' | 'peer'
+export const messageIntent = z.enum(['assign', 'question', 'handoff', 'report', 'notice'])
+export type MessageIntent = z.infer<typeof messageIntent>
+
+/** No splice has occurred. The sender must review its children's results first. */
+export class ReportNotReady extends Error {}
+
+export function queueByKey<T>(queues: Map<string, Promise<unknown>>, key: string, work: () => Promise<T>) {
+  const current = (queues.get(key) ?? Promise.resolve()).catch(() => {}).then(work)
+  queues.set(key, current)
+  const release = () => { if (queues.get(key) === current) queues.delete(key) }
+  void current.then(release, release)
+  return current
+}
+
+export interface FederationMessage {
+  /** Host-owned identity and last observed sender seq at dispatch, never taken from tool arguments. */
+  from: RootBinding
+  turn: number
+  senderSeq: number
+  toSeatId: string
+  deliveryId: string
+  text: string
+  mode: DeliveryMode
+  causality?: DeliveryCausality
+  intent?: MessageIntent
+  urgent?: boolean
+}
+export interface SettlementMessage extends FederationMessage { parent: RootBinding }
+const receipt = z.object({
+  from: binding, to: binding, deliveryId: z.string(), turn: z.int(), senderSeq: z.int(),
+  relation: z.enum(['parent', 'sibling', 'child']), kind: z.enum(['direct', 'settlement']),
+  topologyRevision: z.int(), textHash: z.string(), requestedMode: z.enum(['steer', 'followup', 'inject', 'wake']),
+  intent: messageIntent.optional(), urgent: z.boolean().optional(),
+  status: z.enum(['unconfirmed', 'confirmed']),
+  confirmationOrder: z.int().positive().optional(),
+})
+export type DeliveryReceipt = z.infer<typeof receipt>
+const receipts = z.array(receipt)
+
+function defaultIntent(relation: DeliveryReceipt['relation'], kind: DeliveryReceipt['kind']): MessageIntent {
+  if (relation === 'child') return 'assign'
+  return relation === 'parent' && kind === 'settlement' ? 'report' : 'question'
+}
+
+function legacyIntent(receipt: DeliveryReceipt): MessageIntent {
+  if (receipt.relation === 'parent') return 'report'
+  return receipt.relation === 'child' ? 'assign' : 'handoff'
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'team-fan-in-ready': { kind: 'team-fan-in-ready'; form: 'notice' }
+  }
+}
+
+export interface Recipient {
+  /** Only matches this recipient's own inserted or claimed federation messages. */
+  accepted(): Promise<ReadonlySet<string>>
+  isRunning?(): boolean
+  hasBufferedSettlements?(): boolean
+  enqueue(mode: Exclude<DeliveryMode, 'wake'>, message: UserMessage): void
+  flush(): Promise<boolean>
+}
+export interface FederationHost {
+  resolveAgent(sessionId: string): Promise<Recipient>
+  hasUnreadReport?(sessionId: string): boolean
+}
+
+export function nativeFederationHost(ctx: Context): FederationHost {
+  return { hasUnreadReport(id) {
+    const inbox = ctx.agents?.get(SessionId(id))?.inbox
+    return !!inbox && [...inbox.nextStep, ...inbox.nextTurn].some(({ source }) =>
+      source.kind === 'agent-message' && 'relation' in source && source.relation === 'parent' &&
+      'intent' in source && source.intent === 'report' && !('causality' in source && source.causality === 'notice'))
+  }, async resolveAgent(id) {
+    const result = await ctx.sessionController.resolveAgent(SessionId(id))
+    if ('error' in result) throw result.error
+    const { agent } = result
+    if (agent.session.id !== id || agent.session.header.origin === 'subagent') unavailable()
+    return {
+      async accepted() {
+        using cut = await ctx.sessionQuery.observeSession(agent.session.id, { projectionMode: 'none' })
+        const ids = new Set<string>()
+        for (let i = cut.inheritedEventCount as number; i < cut.events.length; i++) {
+          const event = cut.events[i]
+          const messages = event.type === 'user/message' ? [event.data] :
+            event.type === 'agent/inbox/spliced' ? event.data.inserted : []
+          for (const { source } of messages)
+            if (source.kind === 'agent-message' && 'federationKey' in source && typeof source.federationKey === 'string')
+              ids.add(source.federationKey)
+        }
+        return ids
+      },
+      isRunning: () => agent.status === 'running',
+      hasBufferedSettlements: () => agent.inbox.nextStep.some(({ source }) =>
+        source.kind === 'agent-message' && 'deliveryKind' in source && source.deliveryKind === 'settlement'),
+      enqueue(mode, message) { agent[mode](message) },
+      async flush() {
+        // Host and browser Cordis services share the 'sessions' type slot in this package.
+        const sessions = ctx.sessions
+        return 'flush' in sessions && typeof sessions.flush === 'function' && await sessions.flush(agent.session) === true
+      },
+    }
+  } }
+}
+
+export function deliveryKey(runId: string, kind: DeliveryReceipt['kind'], deliveryId: string) {
+  return JSON.stringify([runId, kind, deliveryId])
+}
+
+export class FederationTransport {
+  private readonly targetQueues = new Map<string, Promise<unknown>>()
+  private readonly journalQueues = new Map<string, Promise<unknown>>()
+  private readonly knownAccepted = new Map<string, Set<string>>()
+  private readonly assigning = new Map<string, number>()
+  private canReport?: (from: RootBinding) => Promise<boolean>
+  private readonly confirmedListeners = new Set<(records: readonly DeliveryReceipt[]) => Promise<void> | void>()
+  constructor(readonly store: Pick<FederationStore, 'read'>, readonly directory: string, private readonly host: FederationHost) {}
+
+  setReportGuard(guard: (from: RootBinding) => Promise<boolean>) { this.canReport = guard }
+
+  hasPendingChildren(sessionId: string) {
+    return this.assigning.has(sessionId) || !!this.host.hasUnreadReport?.(sessionId)
+  }
+
+  onConfirmed(listener: (records: readonly DeliveryReceipt[]) => Promise<void> | void) {
+    this.confirmedListeners.add(listener)
+    return () => { this.confirmedListeners.delete(listener) }
+  }
+
+  async waitForDeliveries(sessionId: string) {
+    await this.targetQueues.get(sessionId)?.catch(() => {})
+  }
+
+  async wakeBufferedSettlements(target: RootBinding, isActive: () => Promise<boolean>) {
+    if (!(await isActive())) return true
+    const recipient = await this.host.resolveAgent(target.sessionId)
+    return queueByKey(this.targetQueues, target.sessionId, async () => {
+      if (!(await isActive()) || recipient.isRunning?.() || !recipient.hasBufferedSettlements?.()) return true
+      recipient.enqueue('followup', createUserMessage({
+        source: { kind: 'team-fan-in-ready', form: 'notice' },
+        content: [{ type: 'text', text: 'The remaining delegation changed. Review the buffered reports.' }],
+      }))
+      return recipient.flush()
+    })
+  }
+
+  private journal<T>(runId: string, work: (rows: DeliveryReceipt[], save: () => Promise<void>) => Promise<T>) {
+    return queueByKey(this.journalQueues, runId, () =>
+      withFederationFile(this.directory, 'deliveries-' + federationDigest(runId) + '.json',
+        (): DeliveryReceipt[] => [], value => receipts.parse(value), work))
+  }
+
+  directReceipts(from: RootBinding, turn: number) {
+    return this.journal(from.runId, async rows => rows.filter(r =>
+      r.kind === 'direct' && r.status === 'confirmed' && r.turn === turn && sameRoot(r.from, from)))
+  }
+
+  /** Downward assignments and upward acknowledgments in durable confirmation order. */
+  confirmedDelegationReceipts(runId: string) {
+    return this.journal(runId, async rows => rows.filter(r =>
+      r.status === 'confirmed' && r.intent !== 'notice' && (r.kind === 'direct' || r.relation === 'parent'))
+      .sort((a, b) => (a.confirmationOrder ?? 0) - (b.confirmationOrder ?? 0)))
+  }
+
+  async confirmedChildReceipts(runId: string) {
+    return (await this.confirmedDelegationReceipts(runId)).filter(r => r.kind === 'direct' && r.relation === 'child')
+  }
+
+  private route(m: FederationMessage, parent?: RootBinding) {
+    const { seats, run } = this.store.read(m.from.runId)
+    authorizeMessage(seats, m.from.seatId, m.toSeatId)
+    const sender = seats.find(s => s.seatId === m.from.seatId)!
+    const receiver = seats.find(s => s.seatId === m.toSeatId)!
+    const to = rootBinding(receiver)
+    if (!run || !sameRoot(rootBinding(sender), m.from) || (parent &&
+      (sender.parentSeatId !== receiver.seatId || !sameRoot(parent, to)))) unavailable()
+    const relation = sender.parentSeatId === receiver.seatId ? 'parent' :
+      receiver.parentSeatId === sender.seatId ? 'child' : 'sibling'
+    return { to, relation, topologyRevision: run.topologyRevision, senderName: sender.displayName } as const
+  }
+
+  async send(message: FederationMessage, signal?: AbortSignal) {
+    // Enforce the same durable, non-waking next-step splice for every direct caller, including retries.
+    const direct = message.intent === 'notice' ? { ...message, mode: 'inject', causality: 'notice' } as const : message
+    const [result] = await this.deliver([direct], 'direct', signal)
+    return result
+  }
+
+  /** One recipient and publication batch. Quiet inserts precede the single waking insert. */
+  sendSettlements(messages: readonly SettlementMessage[]) { return this.deliver(messages, 'settlement') }
+
+  private async deliver(messages: readonly FederationMessage[], kind: DeliveryReceipt['kind'], signal?: AbortSignal) {
+    signal?.throwIfAborted()
+    if (!messages.length) return []
+    const routes = () => messages.map(m => this.route(m, kind === 'settlement' ? (m as SettlementMessage).parent : undefined))
+    const initial = routes()
+    const target = initial[0].to
+    if (initial.some(r => !sameRoot(r.to, target))) unavailable()
+    const key = (r: DeliveryReceipt) => deliveryKey(r.from.runId, r.kind, r.deliveryId)
+    // Register before yielding: concurrent sends to a child and a parent use different queues.
+    const sender = messages[0].from.sessionId
+    const assigning = kind === 'direct' && initial[0].relation === 'child' && messages[0].intent !== 'notice'
+    if (assigning) this.assigning.set(sender, (this.assigning.get(sender) ?? 0) + 1)
+    const delivery = queueByKey(this.targetQueues, target.sessionId, async () => {
+      signal?.throwIfAborted()
+      const { records, retry } = await this.journal(target.runId, async (rows, save) => {
+        const retry = new Set<string>()
+        const count = rows.length
+        const records = messages.map((m, i) => {
+          const route = initial[i]
+          const expected = receipt.parse({ ...route, from: m.from, turn: m.turn, senderSeq: m.senderSeq,
+            requestedMode: m.mode, textHash: federationDigest(m.text), deliveryId: m.deliveryId, kind, status: 'unconfirmed',
+            intent: m.intent ?? defaultIntent(route.relation, kind), urgent: m.urgent })
+          const prior = rows.find(r => r.deliveryId === m.deliveryId && r.kind === kind)
+          if (!prior) { rows.push(expected); return expected }
+          const compatibleMode = prior.requestedMode === m.mode ||
+            (kind === 'settlement' && prior.requestedMode === 'followup' && m.mode === 'wake')
+          // A retry of a pre-intent operation keeps its recorded legacy semantics.
+          const compatibleIntent = prior.intent === undefined
+            ? m.intent === undefined || m.intent === legacyIntent(prior)
+            : prior.intent === expected.intent
+          const compatibleUrgency = prior.intent === undefined || (prior.urgent === true) === (m.urgent === true)
+          if (!sameRoot(expected.to, prior.to) || !sameRoot(expected.from, prior.from) || prior.turn !== m.turn ||
+            prior.textHash !== expected.textHash || !compatibleMode || !compatibleIntent || !compatibleUrgency)
+            throw new FederationError('OPERATION_ID_CONFLICT')
+          if (prior.status === 'unconfirmed') retry.add(key(prior))
+          return prior
+        })
+        if (new Set(records).size !== records.length) throw new FederationError('OPERATION_ID_CONFLICT')
+        if (count !== rows.length) await save()
+        return { records, retry }
+      })
+      const pending = records.filter(r => r.status === 'unconfirmed')
+      if (!pending.length) return records
+      signal?.throwIfAborted()
+      if (routes().some(route => !sameRoot(route.to, target))) unavailable()
+      const agent = await this.host.resolveAgent(target.sessionId)
+      const known = this.knownAccepted.get(target.sessionId) ?? new Set<string>()
+      const accepted = [...retry].some(id => !known.has(id)) ? await agent.accepted() : undefined
+      const fresh = pending.filter(r => !known.has(key(r)) && !accepted?.has(key(r)))
+      // Replays of already accepted messages must finish confirmation even if new work has opened.
+      // Check only fresh upward finals, outside the receipts lock, immediately before the splice.
+      const report = fresh.find(r => r.kind === 'direct' && r.relation === 'parent' && r.intent === 'report')
+      if (report && this.canReport && (!await this.canReport(report.from) || this.hasPendingChildren(sender))) {
+        await this.journal(target.runId, async (rows, save) => {
+          const i = rows.findIndex(r => key(r) === key(report) && r.status === 'unconfirmed')
+          if (i >= 0) { rows.splice(i, 1); await save() }
+        })
+        throw new ReportNotReady('Review outstanding child results before reporting.')
+      }
+      const waking = fresh.findLast(r => r.requestedMode !== 'inject')
+      // Re-read the topology after all asynchronous resolution and just before each synchronous splice.
+      for (const r of [...fresh.filter(r => r !== waking), ...(waking ? [waking] : [])]) {
+        const m = messages[records.indexOf(r)]
+        const current = this.route(m, kind === 'settlement' ? (m as SettlementMessage).parent : undefined)
+        signal?.throwIfAborted()
+        if (!sameRoot(current.to, target) || current.relation !== r.relation) unavailable()
+        const mode = r !== waking ? 'inject' : r.requestedMode === 'wake'
+          ? (agent.isRunning?.() ? 'steer' : 'followup') : r.requestedMode
+        const urgent = r.intent === undefined ? m.urgent : r.urgent
+        const source = { kind: 'agent-message', form: 'relay', senderSessionId: SessionId(r.from.sessionId),
+          senderSeatId: r.from.seatId, senderName: current.senderName, senderGeneration: r.from.generation,
+          deliveryId: r.deliveryId, topologyRevision: r.topologyRevision, turn: r.turn,
+          deliveryKind: kind, federationKey: key(r), relation: r.relation, intent: r.intent ?? legacyIntent(r),
+          deliveryMode: mode, ...(urgent ? { urgent: true } : {}),
+          causality: m.causality ?? (kind === 'settlement' || r.relation === 'parent' ? 'report' :
+            r.relation === 'child' ? 'delegation' : 'peer') } as const
+        agent.enqueue(mode, createUserMessage({ source, content: [{ type: 'text', text: m.text }] }))
+      }
+      let durable = false
+      try { durable = await agent.flush() } catch { /* Ambiguous acceptance. Reconcile against the target log on retry. */ }
+      if (durable) {
+        const ids = new Set(pending.map(key))
+        for (const id of ids) known.add(id)
+        this.knownAccepted.set(target.sessionId, known)
+        const orders = await this.journal(target.runId, async (rows, save) => {
+          let order = rows.reduce((last, row) => Math.max(last, row.confirmationOrder ?? 0), 0)
+          const orders = new Map<string, number>()
+          // Receipt reservations across recipients may complete in a different order.
+          for (const row of rows) {
+            const id = key(row)
+            if (!ids.has(id)) continue
+            row.status = 'confirmed'
+            row.confirmationOrder = ++order
+            orders.set(id, order)
+          }
+          await save()
+          return orders
+        })
+        for (const row of pending) {
+          row.status = 'confirmed'
+          row.confirmationOrder = orders.get(key(row))
+        }
+        await Promise.all([...this.confirmedListeners].map(listener => listener(pending)))
+      }
+      return records
+    })
+    if (!assigning) return delivery
+    try { return await delivery } finally {
+      const remaining = this.assigning.get(sender)! - 1
+      if (remaining) this.assigning.set(sender, remaining)
+      else this.assigning.delete(sender)
+    }
+  }
+}

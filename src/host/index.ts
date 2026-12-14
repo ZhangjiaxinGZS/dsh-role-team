@@ -1,3 +1,6 @@
+import { readdir, realpath, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join, resolve, sep } from 'node:path'
 import { Service, type Context, type Volatile } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-file-reference'
 import type RemoteAccess from '@deepseek-ai/dsh-api-remote-access'
@@ -6,6 +9,8 @@ import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import schema from '@deepseek-ai/schemastery'
 import { ReleaseCheck } from './release-check.js'
 import { attachDshGo } from './dsh-go/index.js'
+import { FederationRuntime } from './federation/runtime.js'
+import { FederationStore, federationDomain } from './federation/store.js'
 import { TeamRuntime } from './team-runtime/index.js'
 import { NativeTeam } from './team-runtime/native.js'
 import { reviewTeams } from './training/team-review.js'
@@ -38,6 +43,7 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   private readonly updates: ReleaseCheck
   private readonly pathSetting: Volatile<string>
   private roles!: RoleStore
+  private federated?: FederationRuntime
   private mounted?: TeamRuntime
   private get runtime() {
     if (!this.mounted) throw new Error('Role team runtime is not ready')
@@ -55,17 +61,19 @@ export default class RoleTeamService extends TypertRemoteService implements Role
       const nested = header.origin === 'subagent' && (header.delegationDepth ?? 2) > 1
       if (!reserved(agent.id) && !reserved(header.parentSession) && !nested) return
       if (!this.mounted) return
-      await this.mounted.attach(agent)
+      if (!await this.federated?.attach(agent)) await this.mounted.attach(agent)
     })
   }
 
   protected async [Service.init]() {
     const domain = await this.ctx.storageDomain.open(teamDomain)
+    const federation = await this.ctx.storageDomain.open(federationDomain).catch(async e => { await domain.close(); throw e })
     try {
       this.roles = await RoleStore.open(this.pathSetting.get(), {
         onError: (error) => this.ctx.logger.warn(String(error)),
       })
     } catch (error) {
+      await federation.close()
       await domain.close()
       throw error
     }
@@ -75,6 +83,7 @@ export default class RoleTeamService extends TypertRemoteService implements Role
         await lastRuntime?.dispose()
         await this.roles.close()
       } finally {
+        await federation.close()
         await domain.close()
       }
     })
@@ -85,6 +94,7 @@ export default class RoleTeamService extends TypertRemoteService implements Role
         'agents',
         'sessionController',
         'modelController',
+        'sessions',
         'sessionQuery',
         'sessionPersistence',
         'subagents',
@@ -105,19 +115,102 @@ export default class RoleTeamService extends TypertRemoteService implements Role
         for (const id of sessionIds)
           await native.recoverOnStartup('preset migration for ' + id, () => native.prepareLegacySession(id))
         const runtime = new TeamRuntime(this.index, this.roles, native)
+        const fed = new FederationRuntime(runtime, new FederationStore(federation))
+        this.federated = fed
+        runtime.federation = fed
+        runtime.training.federation = fed
         this.mounted = runtime
         lastRuntime = runtime
         host.effect(() => async () => {
           if (this.mounted === runtime) this.mounted = undefined
+          if (this.federated === fed) this.federated = undefined
+          await fed.dispose()
           await runtime.dispose()
         })
+        await fed.startupRecover()
         runtime.observeSessions()
         await runtime.recover()
         await this.roles.rescan()
         await runtime.reattachLive()
+        await fed.reattachLive()
         attachDshGo(host, runtime)
       },
     )
+  }
+
+  @Remote async browseDirectories(request: Input<'browseDirectories'>) {
+    const { path } = runtimeMethods.browseDirectories[0].parse(request)
+    const roles = this.roles.root
+    const privateRoots = [roles, join(dirname(roles), 'teams'), join(dirname(roles), 'federation')]
+    const visible = (dir: string) => !privateRoots.some(root => dir === root || dir.startsWith(root + sep))
+    const directory = async (path: string) => {
+      if (!visible(path)) return
+      try {
+        const canonical = await realpath(path)
+        if (visible(canonical) && (await stat(canonical)).isDirectory()) return canonical
+      } catch { /* Missing, unreadable, or dangling entry. */ }
+    }
+    const paths = await Promise.all((this.ctx.get('workspaceRegistry')?.list() ?? []).map(ws => directory(ws.path)))
+    const workspaces = [...new Set(paths.filter((p): p is string => p !== undefined))]
+    const requested = path?.trim() ? resolve(path.trim()) : workspaces[0] ?? homedir()
+    let current = await directory(requested)
+    let entries = current ? await readdir(current, { withFileTypes: true }).catch(() => undefined) : undefined
+    if (!current || !entries) {
+      current = await directory(homedir())
+      if (!current) throw new Error('Home directory is unavailable')
+      entries = await readdir(current, { withFileTypes: true })
+    }
+    const directories: { name: string; path: string }[] = []
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.') || !(entry.isDirectory() || entry.isSymbolicLink())) continue
+      const child = join(current, entry.name)
+      if (!await directory(child)) continue
+      directories.push({ name: entry.name, path: child })
+      if (directories.length === 200) break
+    }
+    const parent = dirname(current)
+    return { current, parent: parent === current ? null : parent, workspaces, directories }
+  }
+
+  @Remote async createFederatedTeam(request: Input<'createFederatedTeam'>) {
+    if (!this.federated) throw new Error('Federation runtime unavailable')
+    return this.federated.create(runtimeMethods.createFederatedTeam[0].parse(request))
+  }
+  @Remote async getFederatedTeam(request: Input<'getFederatedTeam'>) {
+    if (!this.federated) throw new Error('Federation runtime unavailable')
+    return this.federated.detail(runtimeMethods.getFederatedTeam[0].parse(request).runId)
+  }
+  @Remote async previewTeamReorg(request: Input<'previewTeamReorg'>) {
+    if (!this.federated) throw new Error('Federation runtime unavailable')
+    return this.federated.preview(runtimeMethods.previewTeamReorg[0].parse(request))
+  }
+  @Remote async commitTeamReorg(request: Input<'commitTeamReorg'>) {
+    if (!this.federated) throw new Error('Federation runtime unavailable')
+    return this.federated.commit(runtimeMethods.commitTeamReorg[0].parse(request))
+  }
+  @Remote async moveTeamAttachment(request: Input<'moveTeamAttachment'>) {
+    if (!this.federated) throw new Error('Federation runtime unavailable')
+    return this.federated.move(runtimeMethods.moveTeamAttachment[0].parse(request))
+  }
+  @Remote async undoTeamReorg(request: Input<'undoTeamReorg'>) {
+    if (!this.federated) throw new Error('Federation runtime unavailable')
+    return this.federated.undo(runtimeMethods.undoTeamReorg[0].parse(request))
+  }
+  @Remote async saveTeamCharter(request: Input<'saveTeamCharter'>) {
+    if (!this.federated) throw new Error('Federation runtime unavailable')
+    return this.federated.saveTeamCharter(runtimeMethods.saveTeamCharter[0].parse(request))
+  }
+  @Remote async updateTeamScheduleScope(request: Input<'updateTeamScheduleScope'>) {
+    if (!this.federated) throw new Error('Federation runtime unavailable')
+    return this.federated.updateTeamScheduleScope(runtimeMethods.updateTeamScheduleScope[0].parse(request))
+  }
+  @Remote async saveScopedBrief(request: Input<'saveScopedBrief'>) {
+    if (!this.federated) throw new Error('Federation runtime unavailable')
+    return this.federated.saveScopedBrief(runtimeMethods.saveScopedBrief[0].parse(request))
+  }
+  @Remote async interruptFederatedSeat(request: Input<'interruptFederatedSeat'>) {
+    if (!this.federated) throw new Error('Federation runtime unavailable')
+    return this.federated.interrupt(runtimeMethods.interruptFederatedSeat[0].parse(request))
   }
 
   @Remote async createTeam(request: Input<'createTeam'>) {
@@ -125,8 +218,15 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   }
 
   @Remote async listTeams(request: Input<'listTeams'>) {
-    const runs = this.index.runs.list()
-    if (!request.includeMemberCounts) return runs
+    const fed = this.federated
+    const extra = fed?.listTeams().map(t => {
+      const ids = t.seats.filter(s => s.status === 'active').map(s => s.currentSessionId)
+      return {...fed.legacyRun(t), engine:'federated-roots-v1' as const,...(request.includeMemberCounts && {
+        memberCount:ids.length, memberSessionIds:t.meta.status==='active'?ids:undefined,
+      })}
+    }) ?? []
+    const runs = this.index.runs.list().map(run=>({...run,engine:'native-tree-v1' as const}))
+    if (!request.includeMemberCounts) return [...runs,...extra]
     const archived = new Set(runs.filter(run => run.status === 'archived').map(run => run.runId))
     const members = new Map<string, string[]>()
     for (const seat of this.index.seats.list()) {
@@ -135,8 +235,8 @@ export default class RoleTeamService extends TypertRemoteService implements Role
       ids.push(seat.currentSessionId)
       members.set(seat.runId, ids)
     }
-    return runs.map(run => ({ ...run, memberCount: members.get(run.runId)?.length ?? 0,
-      memberSessionIds: run.status === 'active' ? members.get(run.runId) : undefined }))
+    return [...extra,...runs.map(run => ({ ...run, memberCount: members.get(run.runId)?.length ?? 0,
+      memberSessionIds: run.status === 'active' ? members.get(run.runId) : undefined }))]
   }
 
   @Remote async trainingReviewTeams({ sessionId }: Input<'trainingReviewTeams'>) {
@@ -144,6 +244,7 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   }
 
   @Remote async teamMentionRoster({ sessionId }: Input<'teamMentionRoster'>) {
+    if (this.federated?.findTeamBySession(sessionId)) return this.federated.mention(sessionId)
     const seat = this.index.seats.list().find(s => s.currentSessionId === sessionId && s.status === 'active' && !s.removing)
     if (!seat || this.index.runs.get(seat.runId)?.status !== 'active') return null
     return this.runtime.mentionRoster(seat.runId)
@@ -179,6 +280,7 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   }
 
   @Remote async teamMessageSender({ sessionId, senderId, senderName }: Input<'teamMessageSender'>) {
+    if (this.federated?.findTeamBySession(sessionId)) return this.federated.sender(sessionId, senderId)
     const generations = this.index.generations.list()
     const receiver = generations.find(g => g.sessionId === sessionId)
     const seat = receiver && this.index.seats.get(receiver.seatId)
@@ -202,6 +304,7 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   }
 
   @Remote async getTeam(request: Input<'getTeam'>) {
+    if (this.federated?.hasRun(request.runId)) return this.federated.legacyTeam(request.runId)
     const team = this.runtime.getTeam(request.runId)
     await this.runtime.native.retryLegacySessions(team.seats.map((seat) => seat.currentSessionId))
     const seats = new Set(team.seats.map(seat => seat.seatId))
@@ -211,6 +314,7 @@ export default class RoleTeamService extends TypertRemoteService implements Role
 
   @Remote async updateLeaderPolicy(request: Input<'updateLeaderPolicy'>) {
     const { runId, policy } = runtimeMethods.updateLeaderPolicy[0].parse(request)
+    if (this.federated?.hasRun(runId)) return this.federated.updateLeaderPolicy(runId, policy)
     return this.runtime.ordered(runId, () => {
       this.runtime.active(runId)
       return this.index.runs.update(runId, row => ({ ...row, leaderPolicy: policy }))
@@ -226,30 +330,38 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   }
 
   @Remote async renameTeam(request: Input<'renameTeam'>) {
+    if (this.federated?.hasRun(request.runId)) return this.federated.renameTeam(request)
     if (this.mounted) return this.mounted.renameTeam(request)
     return this.index.runs.update(request.runId, row => ({ ...row, title: request.title }))
   }
 
   @Remote async teamSchedules({ runId }: Input<'teamSchedules'>) {
+    if (this.federated?.hasRun(runId)) return this.federated.schedules(runId)
     return this.runtime.schedules.list(runId)
   }
   @Remote async createTeamSchedule(request: Input<'createTeamSchedule'>) {
+    if (this.federated?.hasRun(request.runId)) return this.federated.createSchedule(request)
     return this.runtime.schedules.create(request)
   }
   @Remote async changeTeamSchedule(request: Input<'changeTeamSchedule'>) {
+    if (this.federated?.hasRun(request.runId)) return this.federated.changeSchedule(request)
     return this.runtime.schedules.change(request)
   }
   @Remote async teamScheduleHistory(request: Input<'teamScheduleHistory'>) {
+    if (this.federated?.hasRun(request.runId)) return this.federated.history(request)
     return this.runtime.schedules.history(request)
   }
   @Remote async teamArchiveImpact({ runId }: Input<'teamArchiveImpact'>) {
+    if (this.federated?.hasRun(runId)) return this.federated.archiveImpact(runId)
     return this.runtime.archiveImpact(runId)
   }
   @Remote async archiveTeam(request: Input<'archiveTeam'>) {
+    if (this.federated?.hasRun(request.runId)) return this.federated.archiveTeam(request.runId, request.expectedActiveSchedules)
     return this.runtime.archiveTeam(request.runId, request.expectedActiveSchedules)
   }
 
   @Remote async deleteTeam({ runId }: Input<'deleteTeam'>) {
+    if (this.federated?.hasRun(runId)) return this.federated.deleteTeam(runId)
     return this.runtime.deleteTeam(runId)
   }
 
@@ -269,10 +381,12 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   }
 
   @Remote async versionDecision(request: Input<'versionDecision'>) {
+    if (this.federated?.findSeat(request.seatId)) return this.federated.version(request)
     return this.runtime.versionDecision(request)
   }
 
   @Remote async promptSeat(request: Input<'promptSeat'>) {
+    if (this.federated?.findSeat(request.seatId)) return this.federated.prompt(request)
     return this.runtime.promptSeat(request)
   }
 
@@ -280,14 +394,18 @@ export default class RoleTeamService extends TypertRemoteService implements Role
     return this.runtime.native.models()
   }
   @Remote async selectSeatModel(request: Input<'selectSeatModel'>) {
+    if (this.federated?.findSeat(request.seatId)) return this.federated.select(request)
     return this.runtime.selectSeatModel(request)
   }
 
   @Remote async resetSeat(request: Input<'resetSeat'>) {
+    if (this.federated?.findSeat(request.seatId)) return this.federated.reset(request)
     return this.runtime.resetSeat(request)
   }
 
   @Remote async listGenerations(request: Input<'listGenerations'>) {
+    const seat = this.federated?.findSeat(request.seatId)
+    if (seat && this.federated) return this.federated.listGenerations(seat)
     return this.index.generations
       .list()
       .filter((g) => g.seatId === request.seatId)

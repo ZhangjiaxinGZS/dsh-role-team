@@ -5,13 +5,15 @@ import { z } from 'zod'
 import { BRIEF_UNIT_LIMIT, countBriefUnits } from '../../shared/brief-length.js'
 import { hash } from '../../shared/index.js'
 import type { TeamRuntime } from '../team-runtime/index.js'
-import { available, empty, list, memberPage, scopedTeam, type Team } from './state.js'
+import { available, empty, list, memberPage, mobileBrief, scopedTeam, webBriefNote, type Team } from './state.js'
 import { directoryKey, directoryTeams, directoryView, webButton } from './directory.js'
 import { feeds } from './feeds.js'
 import { bind, clip, info, words, type Action, type Caps, type Model, type Scope } from './protocol.js'
 
-const target = z.object({ seatId: z.string(), generation: z.number().int().positive() })
-const save = z.object({ runId: z.string().min(1).optional(), expectedHash: hash.nullable(), shownVersion: z.union([hash, z.literal('empty')]), values: z.record(z.string(), z.string()) })
+const target = z.object({ seatId: z.string(), generation: z.int().nonnegative() })
+const save = z.object({ runId: z.string().min(1).optional(), expectedHash: hash.nullable(),
+  topologyRevision: z.int().nonnegative().optional(), ownerSeatId: z.string().optional(), briefId: z.string().nullable().optional(),
+  expectedBindingRevision: z.int().positive().nullable().optional(), shownVersion: z.union([hash, z.literal('empty')]), values: z.record(z.string(), z.string()) })
 const stack = (children: Model[], v = 1) => ({ v, type: 'stack', children })
 const section = (label: string, key: string) => [info(label), list(key)]
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
@@ -37,11 +39,14 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
   }
   const turnOf = (id: string) => {
     const agent = ctx.agents.get(id as SessionId)
-    return agent && ctx.agents.turnBoundaryOf(agent.session).openTurnStartSeq
+    return agent && ctx.agents.turnBoundaryOf(agent.session)
   }
 
   // confirm sends only {confirmed}; each GET gets its own selection key (feeds are shared across devices).
-  const selections = new Map<string, { panel: PanelId; scopeId?: string; runId?: string; sessionId: string; seatId: string; generation: number; op: string; turn?: number | null; expires: number }>()
+  const selections = new Map<string, {
+    panel: PanelId; scopeId?: string; runId?: string; boundRunId: string; topologyRevision?: number
+    seatId: string; sessionId: string; generation: number; op: string; openTurn?: number | null; lastTurn?: number; expires: number
+  }>()
   ctx.effect(() => () => selections.clear())
   ctx.dshGo.strip('pulse', data('pulse'))
   function seatControls(team: Team, locale: string) {
@@ -53,9 +58,9 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
     const key = randomUUID()
     const options = team.seats.filter(available).flatMap(s => {
       const name = clip(s.displayName, 25)
-      return (s.parentSeatId ? ['interrupt', 'reset'] : ['interrupt']).map(op => ({
+      return (s.parentSeatId || team.engine === 'federated-roots-v1' ? ['interrupt', 'reset'] : ['interrupt']).map(op => ({
         label: (op === 'reset' ? t('重置', 'Reset') : t('打断', 'Stop')) + ' · ' + name,
-        value: [op, s.currentGeneration, s.seatId].join(':'),
+        value: (team.topologyRevision === undefined ? '' : 'f:' + team.topologyRevision + ':') + [op, s.currentGeneration, s.seatId].join(':'),
       }))
     })
     children.push(info(t('点成员可 @ 提及。要打断当前回合或重置成员，请先选择操作，再确认。重置会新建会话。',
@@ -82,22 +87,25 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
     if (action === 'pick') {
       selections.delete(token)
       const parsed = z.object({ value: z.string() }).safeParse(event.value)
-      const choice = parsed.success && /^(interrupt|reset):(\d+):(.+)$/.exec(parsed.data.value)
-      const explicit = target.extend({ runId: z.string(), sessionId: z.string(), op: z.enum(['reset', 'interrupt']) }).safeParse(event.value)
+      const choice = parsed.success && /^(?:f:(\d+):)?(interrupt|reset):(\d+):(.+)$/.exec(parsed.data.value)
+      const explicit = target.extend({ runId: z.string(), sessionId: z.string(), topologyRevision: z.int().nonnegative().optional(), op: z.enum(['reset', 'interrupt']) }).safeParse(event.value)
       const args = explicit.success ? explicit.data : choice ? {
-        op: choice[1], generation: Number(choice[2]), seatId: choice[3], runId: undefined, sessionId: undefined,
+        topologyRevision: choice[1] === undefined ? undefined : Number(choice[1]),
+        op: choice[2], generation: Number(choice[3]), seatId: choice[4], runId: undefined, sessionId: undefined,
       } : undefined
       if (!args) return stale
       const { op, generation, seatId, runId } = args
       const team = actionTeam(panel, scope, runId)
       const seat = team?.run.status === 'active' && team.seats.find(s => available(s) && s.seatId === seatId &&
         s.currentGeneration === generation && (!explicit.success || s.currentSessionId === args.sessionId))
-      if (!seat || (op === 'reset' && !seat.parentSeatId)) return stale
+      if (!team || !seat || args.topologyRevision !== team.topologyRevision ||
+        (op === 'reset' && !seat.parentSeatId && team.engine === 'native-tree-v1')) return stale
       const turn = turnOf(seat.currentSessionId)
-      if (op === 'interrupt' && turn == null) return { toast: t('该席位当前没有活动回合。', 'No active turn for this seat.') }
+      if (op === 'interrupt' && turn?.openTurnStartSeq == null) return { toast: t('该席位当前没有活动回合。', 'No active turn for this seat.') }
       for (const [id, pick] of selections) if (pick.expires < Date.now()) selections.delete(id)
       if (selections.size >= 128) selections.delete(selections.keys().next().value!)
-      selections.set(token, { panel, scopeId: scope.sessionId, runId, sessionId: seat.currentSessionId, seatId, generation, op, turn, expires: Date.now() + 60_000 })
+      selections.set(token, { panel, scopeId: scope.sessionId, runId, boundRunId: team.run.runId, topologyRevision: team.topologyRevision,
+        sessionId: seat.currentSessionId, seatId, generation, op, openTurn: turn?.openTurnStartSeq, lastTurn: turn?.lastTurn, expires: Date.now() + 60_000 })
       return { toast: clip((op === 'reset' ? t('确认重置', 'Confirm reset') : t('确认打断', 'Confirm stop')) + ' · ' + seat.displayName, 40) }
     }
     const pick = selections.get(token)
@@ -106,15 +114,19 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
     if (!z.object({ confirmed: z.literal(true) }).safeParse(event.value).success) return []
     const selectedSeat = () => {
       const team = actionTeam(panel, scope, pick.runId)
-      return team?.run.status === 'active' && team.seats.find(s => available(s) && s.seatId === pick.seatId &&
+      if (team?.run.status !== 'active' || team.run.runId !== pick.boundRunId || team.topologyRevision !== pick.topologyRevision) return
+      if (pick.topologyRevision !== undefined || pick.op === 'interrupt') {
+        const turn = turnOf(pick.sessionId)
+        if (turn?.openTurnStartSeq !== pick.openTurn || (pick.topologyRevision !== undefined && turn?.lastTurn !== pick.lastTurn)) return
+      }
+      return team.seats.find(s => available(s) && s.seatId === pick.seatId &&
         s.currentGeneration === pick.generation && s.currentSessionId === pick.sessionId)
     }
     const seat = selectedSeat()
     if (!seat || Date.now() > pick.expires) return stale
     if (pick.op === 'interrupt') {
-      if (pick.turn == null || turnOf(seat.currentSessionId) !== pick.turn) return stale
       const id = seat.currentSessionId as SessionId
-      if (seat.parentSeatId) ctx.subagents.interruptByUser(id)
+      if (pick.topologyRevision === undefined && seat.parentSeatId) ctx.subagents.interruptByUser(id)
       else ctx.sessionController.cancel({ sessionId: id })
       return { toast: t('已请求打断。', 'Interrupt requested.') }
     }
@@ -122,9 +134,12 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
     return {
       pending: true, result: async (signal: AbortSignal) => {
         signal.throwIfAborted()
-        if (!seat.parentSeatId || !selectedSeat()) return stale
+        if (!selectedSeat() || Date.now() > pick.expires) return stale
         try {
-          await runtime.resetSeat({ seatId: seat.seatId, generation: pick.generation, handoff: '' })
+          if (pick.topologyRevision !== undefined) {
+            await runtime.federation!.resetFederatedSeat({ runId: pick.boundRunId, seatId: seat.seatId,
+              expectedGeneration: pick.generation, expectedTopologyRevision: pick.topologyRevision, handoff: '' })
+          } else await runtime.resetSeat({ seatId: seat.seatId, generation: pick.generation, handoff: '' })
           return { toast: t('席位已重置。', 'Seat reset.') }
         } catch { return { toast: t('无法重置，请检查席位与下属状态。', 'Check the seat and its descendants.') } }
       }
@@ -136,17 +151,18 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
   async function briefFields(team: Team, { locale, components }: Caps) {
     const t = words(locale)
     const children: Model[] = [info(bind('text')), info(bind('briefNote'))]
+    if (team.engine === 'federated-roots-v1') children.push(webButton(locale))
     if (team.run.status !== 'active' || !components?.includes('form') || !components.includes('textField')) return children
-    const base = await runtime.briefs.read(team.run.runId).catch(() => undefined)
-    if (base === undefined) return children
-    const text = base?.text ?? '', expectedHash = base?.hash ?? null
+    const base = await mobileBrief(runtime, team).catch(() => undefined)
+    if (!base || base.webOnly) return children
+    const { text, args, version } = base
     if (Array.from(text).length > 2000 || countBriefUnits(text) > BRIEF_UNIT_LIMIT ||
-      size({ expectedHash, shownVersion: expectedHash ?? 'empty', values: { 'data.form.text': text } }) > 4096)
+      size({ ...args, shownVersion: version, values: { 'data.form.text': text } }) > 4096)
       return [...children, info(t('此简报超出手机编辑上限，请使用网页版。', 'This brief exceeds mobile editing limits. Edit it on the web.'))]
     children.push(info(t('限 1000 字/词、2000 个字符及 4 KiB 提交大小。如有冲突，复制草稿后重新打开简报。',
       'Up to 1,000 words/CJK units, 2,000 characters and 4 KiB per submission. On conflict, copy your draft and reopen.')),
       {
-        type: 'form', submit: { id: 'save', args: { expectedHash, shownVersion: bind('version') } }, submitLabel: t('保存', 'Save'),
+        type: 'form', submit: { id: 'save', args: { ...args, shownVersion: bind('version') } }, submitLabel: t('保存', 'Save'),
         children: [{ type: 'textField', label: t('编辑简报', 'Edit brief'), bind: 'data.form.text', maxLength: 2000, multiline: true, maxLines: 8 }]
       })
     return children
@@ -161,14 +177,29 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
     const team = input.success && actionTeam(panel, scope, input.data.runId)
     if (!team || team.run.status !== 'active' || !input.success) throw new Error(t('当前团队或简报版本无效。', 'Invalid team or brief version.'))
     // A GET may obtain a newly built view before its shared stream has received that revision.
-    if (input.data.shownVersion !== (input.data.expectedHash ?? 'empty'))
+    if (team.engine === 'native-tree-v1' && (input.data.topologyRevision !== undefined || input.data.shownVersion !== (input.data.expectedHash ?? 'empty')))
       throw new Error(t('简报已变更，请复制草稿后刷新。', 'Brief changed. Copy your draft and reopen.'))
     const field = input.data.runId ? 'data.' + directoryKey(input.data.runId) + '.text' : 'data.form.text'
     const text = input.data.values[field]
     if (typeof text !== 'string' || Object.keys(input.data.values).length !== 1) throw new Error(t('简报字段无效。', 'Invalid brief field.'))
     if (Array.from(text).length > 2000 || countBriefUnits(text) > BRIEF_UNIT_LIMIT || size(value) > 4096)
       throw new Error(t('超出手机简报上限。', 'Brief exceeds mobile limits.'))
-    const result = await runtime.briefs.save(team.run.runId, text, input.data.expectedHash, 'user')
+    let result
+    if (team.engine === 'federated-roots-v1') {
+      const brief = await mobileBrief(runtime, team)
+      if (brief.webOnly) throw new Error(webBriefNote(locale))
+      const currentTeam = actionTeam(panel, scope, input.data.runId)
+      const { ownerSeatId, topologyRevision, briefId, expectedBindingRevision, expectedHash, shownVersion } = input.data
+      if (!currentTeam || currentTeam.run.status !== 'active' || currentTeam.run.runId !== team.run.runId ||
+        currentTeam.topologyRevision !== topologyRevision || team.topologyRevision !== topologyRevision ||
+        ownerSeatId !== team.run.leaderSeatId || !('briefId' in brief.args) || brief.args.briefId !== briefId ||
+        brief.args.expectedBindingRevision !== expectedBindingRevision || brief.args.expectedHash !== expectedHash || brief.version !== shownVersion)
+        throw new Error(t('简报已变更，请复制草稿后刷新。', 'Brief changed. Copy your draft and reopen.'))
+      result = await runtime.federation!.saveScopedBrief({ runId: team.run.runId, ownerSeatId, briefId,
+        expectedBindingRevision, expectedHash, text })
+    } else {
+      result = await runtime.briefs.save(team.run.runId, text, input.data.expectedHash, 'user')
+    }
     // Flutter marks a successful form submission clean, including a toast-only response.
     // A failed invoke keeps the local draft dirty across subsequent remote data updates.
     if (!result.ok) throw new Error(t('简报已变更，请复制草稿后刷新。', 'Brief changed. Copy your draft and reopen.'))
