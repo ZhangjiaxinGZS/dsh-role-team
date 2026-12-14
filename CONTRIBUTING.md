@@ -6,7 +6,7 @@ Thank you for your interest in contributing to `dsh-role-team`! Both code and no
 
 - **Node.js `^24.22.3 || >=26.13.1`**
 - **npm** (use `npm ci` to match `package-lock.json`)
-- **DeepSeek Harness `0.3.0-alpha.1`** if you want to verify changes interactively in Web or Desktop profiles
+- **DeepSeek Harness `0.3.0-rc.1`** if you want to verify changes interactively in Web or Desktop profiles
 
 ## Local Development Setup
 

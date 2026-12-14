@@ -3,13 +3,14 @@ import semver from 'semver'
 import pkg from 'dsh-role-team/package.json' with { type: 'json' }
 import { ReleaseCheck } from '../src/host/release-check.js'
 
-const next = semver.inc(pkg.version, 'minor')!
+const next = `${semver.major(pkg.version)}.${semver.minor(pkg.version) + 1}.0`
 const release = (tag: string) => Response.json({ tag_name: tag, html_url: 'https://untrusted.example/' })
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers() })
 
 it.each([
   [`v${next}`, next, true],
   [next + '-beta.12', next + '-beta.12', true],
+  ['0.6.0-beta.12', '0.6.0-beta.12', false],
   [pkg.version, pkg.version, false],
   [pkg.version + '+build.7', pkg.version + '+build.7', false],
   ['0.5.4-rc.1', '0.5.4-rc.1', false],

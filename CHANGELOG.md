@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0-rc.1] - 2026-12-14
+
+- Target DeepSeek Harness 0.3.0-rc.1 and align the Cordis and Schemastery peer dependencies with the RC host. Keep plugin 0.6.0-alpha.1 on DSH 0.3.0-alpha.1.
+
 ## [0.6.0-alpha.1] - 2026-12-12
 
 - Target DeepSeek Harness 0.3.0-alpha.1 for session observation, model selection, member activation, client slots and tool registries. Use the 0.5 series with DSH 0.2.2-rc.5.

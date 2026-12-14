@@ -10,11 +10,11 @@
     <a href="#does-it-actually-pay-off">Benchmarks</a> ·
     <a href="#install-in-1-minute">Install</a> ·
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">Discussions</a> ·
-    <span>v0.6.0-alpha.1</span>
+    <span>v0.6.0-rc.1</span>
   </p>
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff" alt="npm version" /></a>
-    <img src="https://img.shields.io/badge/DSH-0.3.0--alpha.1-4D6BFE?style=flat-square" alt="DeepSeek Harness compatibility" />
+    <img src="https://img.shields.io/badge/DSH-0.3.0--rc.1-4D6BFE?style=flat-square" alt="DeepSeek Harness compatibility" />
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="MIT License" /></a>
     <a href="https://dshfind.com/en/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=en" alt="Listed on dshfind" /></a>
@@ -111,7 +111,7 @@ Start with one trained role for a bounded task or static lookup. Use a team for 
 
 ## Install in 1 Minute
 
-This branch builds `0.6.0-alpha.1` for DeepSeek Harness `0.3.0-alpha.1` with Node.js `^24.22.3 || >=26.13.1`. Keep the existing plugin on DSH `0.2.2-rc.5` and see the [0.5.4 release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4). Use separate data directories to keep the new host from opening existing sessions.
+This branch builds `0.6.0-rc.1` for DeepSeek Harness `0.3.0-rc.1` with Node.js `^24.22.3 || >=26.13.1`. For DSH `0.3.0-alpha.1`, keep plugin `0.6.0-alpha.1`. Keep the existing plugin on DSH `0.2.2-rc.5` and see the [0.5.4 release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4). Use separate data directories to keep the new host from opening existing sessions.
 
 Run these commands from the plugin checkout to load a local archive in a temporary Web profile on loopback.
 
