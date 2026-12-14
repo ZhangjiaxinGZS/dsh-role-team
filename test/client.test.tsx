@@ -37,6 +37,8 @@ import { TeamSetup } from '../src/client/team-setup/TeamSetup.js'
 import { formatCopyTeamTitle } from '../src/client/team-setup/copy-lineup.js'
 import * as briefLength from '../src/shared/brief-length.js'
 import { roleMeta } from '../src/shared/index.js'
+import { policyEditorTemplates } from '../src/shared/policy-editor-templates.js'
+import { runtimeMethods } from '../src/shared/runtime.js'
 import { parseMarkdown, serializeMarkdown } from '../src/shared/markdown.js'
 import type { SessionListState, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 // The browser supplies the shared menu. Exercise the catalog and selection callbacks here.
@@ -2856,38 +2858,49 @@ it('guards drawer drafts and CAS conflicts, remembers tabs, restores focus and s
   expect(call.mock.calls.some(([m])=>m==='teamSchedules')).toBe(false)
 })
 
-it('explains each leader policy, validates custom rules, and restores the saved choice on reopen', async () => {
-  const run = { runId: 'policy', title: 'Policy', status:'active', leaderSeatId:'lead', rootSessionId:'lead-session', locale:'en',
+it.each(['zh', 'en'] as const)('saves the unedited native %s policy example and restores it on reopen', async locale => {
+  const { ui } = locale === 'zh' ? zh : en
+  const run = { runId: 'policy', title: 'Policy', status:'active', leaderSeatId:'lead', rootSessionId:'lead-session', locale,
     leaderPolicy: undefined as import('../src/shared/index.js').LeaderPolicy | undefined }
-  const call = vi.fn(async (method: string, input?: { policy: typeof run.leaderPolicy }) => {
+  const call = vi.fn(async (method: string, input?: unknown) => {
     if (method === 'listTeams') return [run]
     if (method === 'getTeam') return { run, seats:[seat('lead', null)] }
-    if (method === 'updateLeaderPolicy') { run.leaderPolicy = input!.policy; return { ...run } }
+    if (method === 'updateLeaderPolicy') {
+      run.leaderPolicy = runtimeMethods.updateLeaderPolicy[0].parse(input).policy
+      return { ...run }
+    }
     return []
   })
-  harness(call).mount(<Workbench roles={[]}/>)
-  fireEvent.click(await screen.findByTitle(en.ui.boardSettings))
-  const group = screen.getByRole('radiogroup', { name:en.ui.policyTitle })
+  const h = harness(call)
+  h.ui.t = key => ui[key]
+  h.mount(<Workbench roles={[]}/>)
+  fireEvent.click(await screen.findByTitle(ui.boardSettings))
+  const group = screen.getByRole('radiogroup', { name:ui.policyTitle })
   expect(within(group).getAllByRole('radio')).toHaveLength(3)
-  for (const hint of [en.ui.policyDelegateHint, en.ui.policyBalancedHint, en.ui.policyCustomHint]) expect(within(group).getByText(hint)).toBeTruthy()
-  const save = () => screen.getByRole<HTMLButtonElement>('button', {name:en.ui.policySave})
+  for (const hint of [ui.policyDelegateHint, ui.policyBalancedHint, ui.policyCustomHint]) expect(within(group).getByText(hint)).toBeTruthy()
+  const save = () => screen.getByRole<HTMLButtonElement>('button', {name:ui.policySave})
   expect(save().disabled).toBe(true)
-  fireEvent.click(within(group).getByRole('radio', {name:/Custom rules/}))
+  fireEvent.click(within(group).getByRole('radio', {name:new RegExp(ui.policyCustom)}))
   expect(save().disabled).toBe(true)
-  const input = screen.getByRole<HTMLTextAreaElement>('textbox', {name:en.ui.policyInstructions})
+  const input = screen.getByRole<HTMLTextAreaElement>('textbox', {name:ui.policyInstructions})
   expect(input.maxLength).toBe(1200)
-  fireEvent.click(screen.getByText(en.ui.policyFill))
-  expect(input.value).toMatch(/^If the user’s request is missing .*wait for confirmation before delegating\. Once requirements are clear, check roster duties/)
+  fireEvent.click(screen.getByText(ui.policyFill))
+  const customText = policyEditorTemplates.native[locale]
+  expect(input.value).toBe(customText)
+  expect(customText.length).toBeLessThan(input.maxLength)
+  expect(run.leaderPolicy).toBeUndefined()
   expect(screen.getByText(input.value.length + ' / 1200')).toBeTruthy()
   fireEvent.click(save())
-  await screen.findByText(en.ui.saved)
-  expect(call).toHaveBeenCalledWith('updateLeaderPolicy', {runId:run.runId, policy:{ mode:'custom', customText:input.value }})
+  await screen.findByText(ui.saved)
+  expect(call).toHaveBeenCalledWith('updateLeaderPolicy', {runId:run.runId, policy:{ mode:'custom', customText }})
   expect(save().disabled).toBe(true)
-  fireEvent.click(within(screen.getByRole('dialog')).getByLabelText(en.ui.close))
+  fireEvent.click(within(screen.getByRole('dialog')).getByLabelText(ui.close))
   run.status = 'archived'
-  fireEvent.click(screen.getByTitle(en.ui.boardSettings))
-  expect(screen.getByText(en.ui.policyArchived)).toBeTruthy()
-  expect(screen.getByRole<HTMLTextAreaElement>('textbox', {name:en.ui.policyInstructions}).disabled).toBe(true)
+  fireEvent.click(screen.getByTitle(ui.boardSettings))
+  expect(screen.getByText(ui.policyArchived)).toBeTruthy()
+  const reopened = screen.getByRole<HTMLTextAreaElement>('textbox', {name:ui.policyInstructions})
+  expect(reopened.value).toBe(customText)
+  expect(reopened.disabled).toBe(true)
   expect(save().disabled).toBe(true)
 })
 

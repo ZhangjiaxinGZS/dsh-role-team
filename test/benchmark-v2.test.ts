@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, writeFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { catalogue } from '../benchmarks/v2/scenarios.ts'
@@ -292,6 +292,38 @@ it('permits shared notes and protects the four-signoff input on all seats', () =
   for (const r of s.roles) {
     expect(writable(s, r.id, 'scratchpad.md')).toBe(true)
     expect(writable(s, r.id, 'review.md')).toBe(false)
+  }
+})
+
+it('keeps V2 execution guards active for controlled briefs, protected files and hidden tools', async () => {
+  const { benchmarkV2Guard } = await import('../benchmarks/drivers/v2-host.ts')
+  const workspace = await mkdtemp(join(tmpdir(), 'benchmark-v2-guard-'))
+  try {
+    await writeFile(join(workspace, 'request.md'), 'immutable fixture')
+    await symlink(join(workspace, 'request.md'), join(workspace, 'alias.md'))
+    for (const id of ['C3', 'C4']) {
+      const scenario = catalogue.find(s => s.id === id)!
+      const guard = (name: string, file_path?: string, actor = 'lead') => benchmarkV2Guard(
+        scenario, workspace, actor, name, { file_path })
+      for (const name of ['update_team_brief', 'update_team_charter', 'update_scoped_brief'])
+        expect(guard(name)?.info.code).toBe('CONTROLLED_BRIEF')
+      expect(guard('read_team_brief')).toBeUndefined()
+      expect(guard('wait_agent')).toBeUndefined()
+      expect(guard('team_task_get')).toBeUndefined()
+      expect(guard('interrupt_agent')).toBeUndefined()
+      expect(guard('bash')?.info.code).toBe('TOOL')
+      expect(guard('read', '../request.md')?.info.code).toBe('PATH')
+      expect(guard('read', 'alias.md')?.info.code).toBe('LINK')
+      expect(guard('edit', 'request.md')?.info.code).toBe('PROTECTED_WRITE')
+      expect(guard('write', 'delivery.json', 'worker')?.info.code).toBe('PROTECTED_WRITE')
+      expect(guard('read', 'request.md')).toBeUndefined()
+      expect(guard('write', 'delivery.json')).toBeUndefined()
+    }
+    const ordinary = catalogue.find(s => s.id === 'E1')!
+    for (const name of ['update_team_brief', 'update_team_charter', 'update_scoped_brief'])
+      expect(benchmarkV2Guard(ordinary, workspace, 'lead', name, {})).toBeUndefined()
+  } finally {
+    await rm(workspace, { recursive: true, force: true })
   }
 })
 

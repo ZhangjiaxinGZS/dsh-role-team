@@ -1,0 +1,739 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { ScheduleId, renderReminderFraming, renderRecurringReminderBatchFraming } from '@deepseek-ai/dsh-schedule'
+import { SessionId, type Session, type SessionEvent, type SessionEventType } from '@deepseek-ai/dsh-session'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { FederatedRun, FederatedSeat } from '../src/shared/federation.js'
+import { isSilentTeamNotice, isTranscriptMessageSource, type ToolEffectClassifier } from '../src/shared/message-taxonomy.js'
+import { FederationTransport, federationDigest, nativeFederationHost, rootBinding, type DeliveryMode, type FederationMessage } from '../src/host/federation/transport.js'
+import { FederationSettlement } from '../src/host/federation/settlement.js'
+
+function ev<T extends SessionEventType>(type: T, seq: number, data: unknown) {
+  return { type, seq, data, time: seq } as SessionEvent<T>
+}
+const start = (n = 1, turn = 1) => ev('turn/start', n, { turn })
+const end = (kind = 'completed', seq = 9, turn = 1) => ev('turn/end', seq, { turn, reason: { kind } })
+const assistant = (seq: number, content: unknown[], turn = 1) =>
+  ev('assistant/message', seq, { turn, step: 1, message: { content } })
+const text = (value: string) => ({ type: 'text', text: value })
+const human = (seq: number) => ev('user/message', seq, { source: { kind: 'user' }, content: [text('PRIVATE REQUEST')] })
+const relay = (seq: number) => ev('user/message', seq, { source: { kind: 'agent-message' } })
+const run: FederatedRun = { runId: 'org', leaderSeatId: 'root', engine: 'federated-roots-v1', maxDepth: 5, topologyRevision: 4, updatedAt: '' }
+
+function seat(id: string, parent: string | null): FederatedSeat {
+  return { seatId: id, runId: 'org', currentSessionId: 'session-' + id, currentGeneration: 1, parentSeatId: parent,
+    displayName: id, roleId: null, status: 'active', tenure: 1, updatedAt: '' }
+}
+function log(id: string, inheritedEventCount = 0, privateChild = false) {
+  return { id: SessionId(id), header: { id, ...(privateChild ? { origin: 'subagent' as const } : {}) },
+    isOwnSeq: (seq: number) => seq >= inheritedEventCount }
+}
+
+let dir: string, team: FederatedSeat[], bus: FederationTransport, settlement: FederationSettlement
+let calls: { id: string; mode: DeliveryMode; msg: UserMessage }[]
+let events: Map<string, SessionEvent[]>, flush: ReturnType<typeof vi.fn<() => Promise<boolean>>>
+let resolveHook: (() => void) | undefined
+let running: Set<string>
+const store = { read: () => ({ run, seats: structuredClone(team) }) }
+function native(id: string) {
+  const add = (mode: DeliveryMode, msg: UserMessage) => {
+    calls.push({ id, mode, msg })
+    const target = events.get(id) ?? []
+    target.push(ev('agent/inbox/spliced', target.length, { inserted: [msg] }))
+    events.set(id, target)
+  }
+  return { session: log(id), status: running.has(id) ? 'running' : 'idle', steer: (m: UserMessage) => add('steer', m), followup: (m: UserMessage) => add('followup', m),
+    inject: (m: UserMessage) => add('inject', m) }
+}
+const ctx = {
+  sessionController: { async resolveAgent(id: string) { resolveHook?.(); return { agent: native(id) } } },
+  sessions: { flush: () => flush() },
+  sessionQuery: { async observeSession(id: string) { return { events: events.get(id) ?? [], inheritedEventCount: 0, [Symbol.dispose]() {} } } },
+} as unknown as Context
+function restart(options?: ConstructorParameters<typeof FederationSettlement>[1]) {
+  bus = new FederationTransport(store, dir, nativeFederationHost(ctx))
+  settlement = new FederationSettlement(bus, options)
+}
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'federation-mail-'))
+  calls = []
+  events = new Map()
+  running = new Set()
+  resolveHook = undefined
+  flush = vi.fn(async () => true)
+  team = [seat('root', null), seat('a', 'root'), seat('b', 'root'), seat('x', 'a'), seat('y', 'a'), seat('z', 'b')]
+  restart()
+})
+afterEach(async () => {
+  await settlement.flush()
+  await rm(dir, { recursive: true, force: true })
+})
+const binding = (id: string) => rootBinding(team.find(s => s.seatId === id)!)
+const message = (toSeatId: string, options: Partial<FederationMessage> = {}): FederationMessage =>
+  ({ from: binding('x'), toSeatId, deliveryId: 'call-1', text: 'changes', turn: 1, senderSeq: 4, mode: 'steer', ...options })
+function settle(id: string, history: SessionEvent[], close = end()) {
+  const from = binding(id)
+  return settlement.settle(from, log(from.sessionId), history, close)
+}
+const messages = () => calls.map(c => c.msg.content.flatMap(b => b.type === 'text' ? [b.text] : []).join(''))
+
+it.each(['steer', 'followup', 'inject'] as const)('delivers %s with durable agent attribution and concurrent retry dedup', async mode => {
+  const m = message('a', { mode })
+  const rs = await Promise.all([bus.send(m), bus.send(m)])
+  expect(rs.every(r => r.status === 'confirmed' && r.relation === 'parent')).toBe(true)
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ mode, id: 'session-a', msg: { source: {
+    kind: 'agent-message', senderSessionId: 'session-x', senderSeatId: 'x', senderName: 'x', senderGeneration: 1,
+    deliveryId: 'call-1', topologyRevision: 4, turn: 1, deliveryMode: mode, intent: 'question',
+  } } })
+  restart()
+  await expect(bus.send({ ...m, text: 'different' })).rejects.toMatchObject({ code: 'OPERATION_ID_CONFLICT' })
+  await expect(bus.send({ ...m, intent: 'report' })).rejects.toMatchObject({ code: 'OPERATION_ID_CONFLICT' })
+  expect(await bus.send({ ...m, intent: 'question' })).toMatchObject({ intent: 'question', status: 'confirmed' })
+  expect(await bus.directReceipts(binding('x'), 2)).toEqual([])
+})
+
+it('parks direct notices idempotently and keeps them out of live and cold delegation accounting', async () => {
+  const parent = binding('a')
+  const open = () => settlement.activeDelegationsOf(run.runId, parent)
+  const down = message('x', { from: parent, deliveryId: 'fyi-down', intent: 'notice' })
+  flush.mockResolvedValueOnce(false)
+  expect(await bus.send(down)).toMatchObject({ requestedMode: 'inject', status: 'unconfirmed' })
+  restart()
+  expect(await bus.send({ ...down, mode: 'followup' })).toMatchObject({ requestedMode: 'inject', status: 'confirmed' })
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ mode: 'inject', msg: { source: { intent: 'notice', causality: 'notice' } } })
+  await expect(bus.send({ ...down, intent: 'assign' })).rejects.toMatchObject({ code: 'OPERATION_ID_CONFLICT' })
+  expect(await open()).toEqual([])
+  await bus.send(message('x', { from: parent, deliveryId: 'task', intent: 'assign' }))
+  await bus.send(message('a', { intent: 'notice' }))
+  expect(await open()).toMatchObject([{ id: 'task' }])
+  expect(calls.map(c => c.mode)).toEqual(['inject', 'steer', 'inject'])
+  restart()
+  expect(await open()).toMatchObject([{ id: 'task' }])
+  expect((await bus.confirmedChildReceipts(run.runId)).map(r => r.deliveryId)).toEqual(['task'])
+  expect(await settle('x', [start(), ev('user/message', 2, calls[1].msg), assistant(7, [text('Final answer.')])]))
+    .toMatchObject({ action: 'wake', status: 'confirmed', closedDelegations: ['task'] })
+  expect(messages().at(-1)).toContain('Final answer.')
+  restart()
+  expect(await open()).toEqual([])
+})
+
+it('does not turn a parked parent notice into a report or change a human-only turn into a mixed turn', async () => {
+  await bus.send(message('x', { from: binding('a'), intent: 'notice' }))
+  const notice = ev('user/message', 5, calls[0].msg)
+  expect(isTranscriptMessageSource(calls[0].msg.source)).toBe(true)
+  expect(await settle('x', [start(), notice, assistant(7, [text('Noted.')])])).toMatchObject({ action: 'silent' })
+  expect(calls).toHaveLength(1)
+  const next = await settle('x', [start(10, 2), human(11), assistant(12, [text('Answer.')], 2),
+    ev('user/message', 13, calls[0].msg), assistant(14, [], 2)], end('completed', 15, 2))
+  expect(next).toMatchObject({ action: 'wake', causality: 'notice' })
+  expect(next?.text).toContain('· human · completed]\nAnswer.')
+})
+
+it.each(['native', 'ptc'])('keeps a confirmed report final across inbound and outbound %s notices', async mode => {
+  await bus.send(message('a', { intent: 'report' }))
+  await bus.send(message('x', { intent: 'notice', from: binding('a'), deliveryId: 'in' }))
+  await bus.send(message('y', { intent: 'notice', deliveryId: 'out', senderSeq: 7 }))
+  const history: SessionEvent[] = [start(), relay(2), ev('user/message', 5, calls[1].msg)]
+  if (mode === 'native') history.push(ev('tool/call', 7, { name: 'send_message', callId: 'out' }))
+  else history.push(ev('tool/call', 6, { name: 'run_code', callId: 'program' }),
+    ev('tool/ptc-dispatch-start', 7, { rootCallId: 'program', subCallId: 'out', name: 'send_message' }))
+  expect(await settle('x', history)).toMatchObject({ action: 'reference', reference: 'call-1' })
+  expect(calls.map(c => c.mode)).toEqual(['steer', 'inject', 'inject'])
+})
+
+it('denies unknown, cross-level, cousin, self, stale sender and archived addresses identically before resolution', async () => {
+  resolveHook = vi.fn()
+  team.find(s => s.seatId === 'y')!.status = 'archived'
+  for (const to of ['missing', 'root', 'z', 'x', 'y'])
+    await expect(bus.send(message(to))).rejects.toThrow(/^ADDRESS_UNAVAILABLE$/)
+  await expect(bus.send(message('a', { from: { ...binding('x'), generation: 9 } }))).rejects.toThrow(/^ADDRESS_UNAVAILABLE$/)
+  expect(resolveHook).not.toHaveBeenCalled()
+})
+it('rechecks the recipient generation after cold resolve', async () => {
+  resolveHook = () => { team[1].currentGeneration++ }
+  await expect(bus.send(message('a'))).rejects.toThrow(/^ADDRESS_UNAVAILABLE$/)
+  expect(calls).toHaveLength(0)
+  expect(await bus.directReceipts(binding('x'), 1)).toEqual([])
+})
+
+it.each(['queued', 'claimed', 'lost'] as const)('recovers ambiguous acceptance after restart (%s)', async state => {
+  flush.mockRejectedValueOnce(new Error('writer offline'))
+  const m = message('y')
+  expect(await bus.send(m)).toMatchObject({ status: 'unconfirmed' })
+  expect(await bus.directReceipts(binding('x'), 1)).toEqual([])
+  if (state === 'claimed') events.set('session-y', [ev('user/message', 1, calls[0].msg)])
+  if (state === 'lost') events.clear()
+  restart()
+  expect(await bus.send(m)).toMatchObject({ relation: 'sibling', status: 'confirmed' })
+  expect(calls).toHaveLength(state === 'lost' ? 2 : 1)
+  expect(await bus.directReceipts(binding('x'), 1)).toHaveLength(1)
+})
+it('does not suppress a final delivery because a direct tool was tried or flush returned false', async () => {
+  flush.mockResolvedValueOnce(false)
+  await bus.send(message('a'))
+  const report = await settle('x', [start(), ev('tool/call', 4, { name: 'send_message' })])
+  expect(report).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(messages()[1]).toContain('本轮无文本终稿')
+})
+it('ignores private subagents, foreign roots, inherited starts/ends, fork repair and superseded seat bindings', async () => {
+  const b = binding('x')
+  for (const session of [log(b.sessionId, 0, true), log('other'), log(b.sessionId, 10), log(b.sessionId, 5)])
+    expect(await settlement.settle(b, session, [start()], end())).toBeUndefined()
+  expect(await settle('x', [start()], end('forked'))).toBeUndefined()
+  team[3].currentGeneration++
+  expect(await settlement.settle(b, log(b.sessionId), [start()], end())).toBeUndefined()
+  expect(calls).toHaveLength(0)
+})
+it.each(['completed', 'error', 'blocked', 'max-tokens', 'interrupted', 'aborted'])('isolates the final seq range and classifies %s', async kind => {
+  const r = await settle('x', [start(0, 0), assistant(1, [text('STALE')], 0), end('completed', 2, 0), start(3), human(4),
+    assistant(5, [{ type: 'reasoning', text: 'SECRET' }, { type: 'tool-call' }, text('preamble')]),
+    ev('tool/result', 6, { content: [text('TOOL RAW')] }), ev('assistant/attempt', 7, { stream: ['RAW'] })], end(kind))
+  expect(r?.text).toContain('本轮无文本终稿')
+  expect(r?.text).toContain('human · ' + kind)
+  expect(r?.text.includes('部分结果')).toBe(kind !== 'completed')
+  expect(r?.text).not.toMatch(/STALE|SECRET|RAW|PRIVATE|preamble/)
+})
+it('includes only public final text and attachment handles, including mixed human intervention', async () => {
+  const r = await settle('x', [start(), relay(2), human(3), assistant(8, [
+    text('finished report.md'), { type: 'reasoning', text: 'PRIVATE' },
+    { type: 'file', attachment: { name: 'report.md', attachmentId: 'sha256:abcd' } },
+  ])])
+  expect(r?.text).toContain('mixed')
+  expect(r?.text).toContain('finished report.md\nreport.md sha256:abcd')
+  expect(r?.text).not.toContain('PRIVATE')
+})
+it.each([['child settlement', [], { senderSeatId: 'child', relation: 'parent' }],
+  ['sibling question', [{ type: 'reasoning', text: 'Private tail' }], { senderSeatId: 'y', relation: 'sibling' }],
+] as const)('recovers the public result and image before an empty continuation after %s', async (_, tail, source) => {
+  const report = await settle('x', [
+    start(), human(2),
+    assistant(4, [text('Published result'), { type: 'image', attachment: { name: 'result.png', attachmentId: 'image-1' } }]),
+    ev('user/message', 5, { source: { kind: 'agent-message', ...source }, content: [text('Progress update')] }),
+    assistant(7, [...tail]),
+  ])
+  expect(report).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(messages()[0]?.split('\n').slice(1)).toEqual(['Published result', 'result.png image-1'])
+})
+
+it.each([
+  ['human steer', [human(5)]],
+  ['parent seat', [ev('user/message', 5, { source: { kind: 'agent-message', senderSeatId: 'a' } })]],
+  ['parent session', [ev('user/message', 5, { source: { kind: 'agent-message', senderSessionId: 'session-a' } })]],
+  ['downward relation', [ev('user/message', 5, { source: { kind: 'agent-message', relation: 'child' } })]],
+  ['tool call event', [ev('tool/call', 5, { name: 'read' })]],
+  ['PTC dispatch event', [ev('tool/ptc-dispatch-start', 5, { name: 'read' })]],
+  ['assistant preamble', [assistant(5, [text('Tool preamble'), { type: 'tool-call' }])]],
+] as const)('does not recover old output across %s', async (_, boundary) => {
+  const report = await settle('x', [
+    start(), human(2), assistant(4, [text('Previous public result')]), ...boundary,
+    assistant(7, [{ type: 'reasoning', text: 'Private tail' }]),
+  ])
+  expect(report?.text.split('\n').slice(1)).toEqual(['本轮无文本终稿'])
+  expect(messages()[0]?.split('\n').slice(1)).toEqual(['本轮无文本终稿'])
+})
+
+it('does not recover public output from the prior turn into an empty current turn', async () => {
+  const report = await settle('x', [
+    start(1, 1), assistant(3, [text('Prior result')]), end('completed', 4, 1), start(5, 2),
+    human(6), assistant(8, [], 2),
+  ], end('completed', 9, 2))
+  expect(report?.text.split('\n').slice(1)).toEqual(['本轮无文本终稿'])
+})
+
+it('uses a silent receipt for a successful peer handoff without new work', async () => {
+  await bus.send(message('y', { intent: 'handoff' }))
+  const r = await settle('x', [start(), relay(2)])
+  expect(r).toMatchObject({ action: 'silent', reference: 'call-1' })
+  expect(calls.map(c => [c.id, c.mode])).toEqual([['session-y', 'steer'], ['session-a', 'inject']])
+})
+it.each([3, 5])('uses the recovered output sequence (%s) to classify a peer handoff', async publishedSeq => {
+  await bus.send(message('y', { intent: 'handoff' }))
+  const result = await settle('x', [start(), relay(2),
+    assistant(publishedSeq, [text('Published work separate from the handoff')]), assistant(7, [])])
+  expect(result?.action).toBe(publishedSeq < 4 ? 'silent' : 'wake')
+  if (publishedSeq > 4) expect(result?.text).toContain('Published work separate from the handoff')
+})
+
+it.each(['nothing', 'same', 'text', 'present', 'ptc-present', 'write', 'bash', 'ptc-write', 'human', 'failure'])(
+  'compares direct delivery with subsequent %s', async change => {
+  await bus.send(message('a', { intent: 'report' }))
+  const history: SessionEvent[] = [start(), relay(2)]
+  if (change === 'same' || change === 'text') history.push(assistant(6, [text(change === 'same' ? 'changes' : 'new delivery')]))
+  if (change === 'present' || change === 'write' || change === 'bash') history.push(ev('tool/call', 6, { name: change }))
+  if (change === 'ptc-present' || change === 'ptc-write') {
+    history.push(ev('tool/call', 5, { name: 'run_code', callId: 'root-call' }))
+    history.push(ev('tool/ptc-dispatch-start', 6, { name: 'present', rootCallId: 'root-call' }))
+    if (change === 'ptc-write') history.push(ev('tool/ptc-dispatch-start', 7, { name: 'write', rootCallId: 'root-call' }))
+  }
+  if (change === 'human') history.push(human(6))
+  const r = await settle('x', history, end(change === 'failure' ? 'error' : 'completed'))
+  const reference = ['nothing', 'same', 'text', 'present', 'ptc-present'].includes(change)
+  expect(r?.action).toBe(reference ? 'reference' : 'wake')
+  expect(calls.length).toBe(reference ? 1 : 2)
+})
+
+it.each(['todo_write', 'todo_read'])('does not wake the parent again after %s updates the personal checklist', async name => {
+  await bus.send(message('a', { intent: 'report' }))
+  expect(await settle('x', [start(), relay(2), ev('tool/call', 6, { name })]))
+    .toMatchObject({ action: 'reference', reference: 'call-1', status: 'confirmed' })
+  expect(calls.map(c => c.mode)).toEqual(['steer'])
+})
+
+it.each([
+  { kind: 'team-scoped-brief', action: 'reference' },
+  { kind: 'team-charter', action: 'reference' },
+  { kind: 'runtime-context', action: 'reference' },
+  { kind: 'compact-checkpoint', action: 'reference' },
+  { kind: 'user', action: 'wake' },
+  { kind: 'retry', action: 'wake' },
+  { kind: 'user-question-reply', action: 'wake' },
+  { kind: 'agent-message', action: 'wake' },
+  { kind: 'team-message', action: 'wake' },
+  { kind: 'webhook', action: 'wake' },
+  { kind: 'goal', action: 'wake' },
+  { kind: 'schedule', action: 'wake' },
+  { kind: 'subagent-settled', action: 'wake' },
+])('settles as $action when a $kind input follows a confirmed report', async ({ kind, action }) => {
+  await bus.send(message('a', { intent: 'report' }))
+  const input = ev('user/message', 6, { source: { kind }, content: [text('post-report input')] })
+  expect(await settle('x', [start(), relay(2), input])).toMatchObject({ action, status: 'confirmed' })
+  expect(calls.map(c => c.mode)).toEqual(action === 'reference' ? ['steer'] : ['steer', 'followup'])
+})
+
+it.each(['spliced', 'inserted'])('treats a future source in an inbox %s event as real work', async kind => {
+  await bus.send(message('a', { intent: 'report' }))
+  const input = { id: 'm-future', source: { kind: 'future-slack-event' }, content: [text('external message')] }
+  const inbox = kind === 'spliced' ? ev('agent/inbox/spliced', 5, { inserted: [input] }) : {
+    type: 'agent/inbox/inserted', seq: 5, time: 5, data: { message: input },
+  } as unknown as SessionEvent
+  expect(await settle('x', [start(), relay(2), inbox, ev('user/message', 6, input)]))
+    .toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(calls.map(c => c.mode)).toEqual(['steer', 'followup'])
+})
+
+it.each([
+  { kind: 'third-party-plugin-ctx', form: 'notice', inInbox: false },
+  { kind: 'future-plugin-snapshot', form: 'snapshot', inInbox: true },
+  { kind: 'team-future-context', form: 'notice', inInbox: true },
+  { kind: 'user', form: 'recall', inInbox: true },
+])('keeps the confirmed report for ambient $kind with inbox membership $inInbox', async ({ kind, form, inInbox }) => {
+  await bus.send(message('a', { intent: 'report' }))
+  const input = { id: 'projection', source: { kind, form }, content: [text('context projection')] }
+  const inbox = ev('agent/inbox/spliced', 5, { inserted: inInbox ? [input] : [{ id: 'other-message' }] })
+  expect(await settle('x', [start(), relay(2), inbox, ev('user/message', 6, input)]))
+    .toMatchObject({ action: 'reference', reference: 'call-1', status: 'confirmed' })
+  expect(calls.map(c => c.mode)).toEqual(['steer'])
+})
+
+it('keeps an unknown notice quiet when the session cut has no inbox evidence', async () => {
+  await bus.send(message('a', { intent: 'report' }))
+  const input = ev('user/message', 6, { id: 'projection', source: { kind: 'plugin-ctx', form: 'notice' } })
+  expect(await settle('x', [start(), relay(2), input])).toMatchObject({ action: 'reference', status: 'confirmed' })
+  expect(calls.map(c => c.mode)).toEqual(['steer'])
+})
+
+it.each([
+  { name: 'read', effect: 'non-work', action: 'reference' },
+  { name: 'team_task_update', effect: 'non-work', action: 'reference' },
+  { name: 'update_scoped_brief', effect: 'non-work', action: 'reference' },
+  { name: 'write', effect: 'work', action: 'wake' },
+  { name: 'unknown-tool', effect: 'work', action: 'wake' },
+] as const)('uses the injected classifier for $name', async ({ name, effect, action }) => {
+  const classifyTool = vi.fn<ToolEffectClassifier>(tool => tool === name ? effect : 'work')
+  restart({ classifyTool })
+  await bus.send(message('a', { intent: 'report' }))
+  const args = { path: 'example.txt' }
+  const call = ev('tool/call', 6, { name, arguments: JSON.stringify(args) })
+  expect(await settle('x', [start(), relay(2), call])).toMatchObject({ action, status: 'confirmed' })
+  expect(classifyTool).toHaveBeenCalledExactlyOnceWith(name, args, 'session-x')
+  expect(calls.map(c => c.mode)).toEqual(action === 'reference' ? ['steer'] : ['steer', 'followup'])
+})
+
+it.each([false, true])('classifies a PTC program with work dispatch=%s by its nested effects', async writes => {
+  const classifyTool = vi.fn<ToolEffectClassifier>(name => name === 'read' ? 'non-work' : 'work')
+  restart({ classifyTool })
+  await bus.send(message('a', { intent: 'report' }))
+  const rootCallId = 'root-call'
+  const history: SessionEvent[] = [start(), relay(2),
+    ev('tool/call', 5, { name: 'run_code', callId: rootCallId }),
+    ev('tool/ptc-dispatch-start', 6, { name: 'read', rootCallId }),
+  ]
+  const args = { file: 'example.txt' }
+  if (writes) history.push(ev('tool/ptc-dispatch-start', 7, { name: 'write', rootCallId, arguments: args }))
+  expect(await settle('x', history)).toMatchObject({ action: writes ? 'wake' : 'reference', status: 'confirmed' })
+  expect(classifyTool).toHaveBeenCalledWith('read', undefined, 'session-x')
+  if (writes) expect(classifyTool).toHaveBeenCalledWith('write', args, 'session-x')
+})
+
+it('classifies chat visibility separately from transcript inputs', () => {
+  expect(isSilentTeamNotice({ kind: 'team-policy' })).toBe(true)
+  expect(isSilentTeamNotice({ kind: 'team-topology' })).toBe(false)
+  expect(isSilentTeamNotice({ kind: 'toString' })).toBe(false)
+  expect(isSilentTeamNotice(null)).toBe(false)
+  expect(isTranscriptMessageSource({ kind: 'user-question-reply' })).toBe(true)
+  expect(isTranscriptMessageSource({ kind: 'team-message' })).toBe(true)
+  expect(isTranscriptMessageSource({ kind: 'schedule' })).toBe(true)
+  expect(isTranscriptMessageSource({ kind: 'webhook' })).toBe(false)
+  expect(isTranscriptMessageSource({ kind: 'team-policy' })).toBe(false)
+})
+
+const reminder = (id: string) => ({ id: ScheduleId(id), prompt: 'Scheduled work', scheduledAt: '2026-01-01T00:00:00Z' })
+const scheduleInput = (seq: number, framed: string) => ev('user/message', seq, { source: { kind: 'schedule' }, content: [text(framed)] })
+
+it.each([false, true])('uses a native reminder ID and its reportToParent=%s binding', async reportToParent => {
+  const listSchedules = vi.fn(async () => [{ scheduleId: 'clock', ownerSeatId: 'x', reportToParent, status: 'ended' as const }])
+  restart({ listSchedules })
+  const history = [start(), scheduleInput(2, renderReminderFraming(reminder('clock'))), assistant(7, [text('Scheduled result')])]
+  const result = await settle('x', history)
+  expect(result).toMatchObject({ action: reportToParent ? 'wake' : 'silent', status: 'confirmed' })
+  expect(listSchedules).toHaveBeenCalledExactlyOnceWith('org')
+  expect(calls.map(c => [c.id, c.mode])).toEqual(reportToParent ? [['session-a', 'followup']] : [])
+  restart({ listSchedules })
+  expect(await settle('x', history)).toEqual(result)
+  expect(listSchedules).toHaveBeenCalledTimes(1)
+})
+
+it('reports a reminder batch if an owned occurrence opted in and no direct parent report exists', async () => {
+  const listSchedules = vi.fn(async () => [
+    { scheduleId: 'quiet', ownerSeatId: 'x', reportToParent: false, status: 'active' as const },
+    { scheduleId: 'report', ownerSeatId: 'x', reportToParent: true, status: 'active' as const },
+  ])
+  restart({ listSchedules })
+  const records = [reminder('quiet'), reminder('report')]
+  const batch = renderRecurringReminderBatchFraming(records.map(record => ({ record, occurrenceAt: record.scheduledAt })))
+  const history = [start(), scheduleInput(2, batch)]
+  await bus.send(message('y'))
+  expect(await settle('x', history)).toMatchObject({ action: 'wake', status: 'confirmed' })
+  await bus.send(message('a', { turn: 2, senderSeq: 14, deliveryId: 'call-2', intent: 'report' }))
+  expect(await settle('x', [start(11, 2), scheduleInput(12, batch)], end('completed', 19, 2)))
+    .toMatchObject({ action: 'reference', reference: 'call-2', status: 'confirmed' })
+  expect(calls.map(c => [c.id, c.mode])).toEqual([['session-y', 'steer'], ['session-a', 'followup'], ['session-a', 'steer']])
+})
+
+it.each([human, relay])('reports scheduled work with human or agent input even when the binding is silent', async input => {
+  const listSchedules = vi.fn(async () => [{ scheduleId: 'clock', ownerSeatId: 'x', reportToParent: false, status: 'active' as const }])
+  restart({ listSchedules })
+  const result = await settle('x', [start(), scheduleInput(2, renderReminderFraming(reminder('clock'))), input(3)])
+  expect(result).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(listSchedules).not.toHaveBeenCalled()
+})
+it('coalesces simultaneous child completions and duplicate end notifications into a single parent wake', async () => {
+  const results = await Promise.all(['x', 'y', 'x'].map(id => settle(id, [start(), assistant(2, [text(id)])])))
+  expect(calls.map(c => c.mode)).toEqual(['inject', 'followup'])
+  expect(new Set(results.map(r => r?.key)).size).toBe(2)
+  expect(results.every(r => r?.status === 'confirmed')).toBe(true)
+  restart()
+  await settle('x', [start(), assistant(2, [text('rewritten source')])])
+  expect(calls).toHaveLength(2)
+})
+it('reconciles a claimed settlement after failed flush and never reroutes a sealed report to a new parent', async () => {
+  flush.mockResolvedValueOnce(false)
+  expect((await settle('x', [start()]))?.status).toBe('pending')
+  events.set('session-a', [ev('user/message', 1, calls[0].msg)])
+  restart()
+  expect((await settle('x', [start(), assistant(6, [text('different')])]))?.status).toBe('confirmed')
+  expect(calls).toHaveLength(1)
+  flush.mockResolvedValueOnce(false)
+  await settle('y', [start()])
+  team.find(s => s.seatId === 'y')!.parentSeatId = 'b'
+  restart()
+  await settle('y', [start()])
+  expect(calls.map(c => c.id)).toEqual(['session-a', 'session-a'])
+})
+it('never escalates past an archived or absent parent, including replay after promotion', async () => {
+  team[1].status = 'archived'
+  expect((await settle('x', [start()]))?.action).toBe('no-parent')
+  expect((await settle('root', [start()]))?.action).toBe('no-parent')
+  team[1].status = 'active'
+  restart()
+  expect((await settle('x', [start()]))?.action).toBe('no-parent')
+  expect(calls).toHaveLength(0)
+})
+
+it('observes a managed session through startup replay, concurrent publication, live turns and a second bind', async () => {
+  const s = log(binding('x').sessionId, 3) as unknown as Session
+  type Listener = (session: Session, event: SessionEvent) => void
+  let notify: Listener
+  const cut = [start(0, 0), assistant(1, [text('inherited')], 0), end('completed', 2, 0),
+    start(3), human(4), assistant(5, [text('first')]), end('completed', 6)]
+  const scope = {
+    on(_event: string, observer: Listener) { notify = observer; return vi.fn() },
+    sessionQuery: { async observeSession() {
+      notify(s, cut[6])
+      notify(s, start(7, 2))
+      notify(s, assistant(8, [text('second')], 2))
+      notify(s, end('completed', 9, 2))
+      return { events: cut, inheritedEventCount: 3, cursor: 6, [Symbol.dispose]() {} }
+    } },
+  } as unknown as Context
+  const onError = vi.fn()
+  await settlement.bind(scope, binding('x'), s, onError)
+  expect(messages()).toHaveLength(2)
+  expect(messages().join(' ')).toMatch(/first.*second/s)
+  expect(messages().join(' ')).not.toContain('inherited')
+  notify!(native('private').session as unknown as Session, start(10, 3))
+  notify!(s, start(10, 3))
+  notify!(s, assistant(11, [text('live')], 3))
+  notify!(s, end('completed', 12, 3))
+  await vi.waitFor(() => expect(messages()).toHaveLength(3))
+  // The recipient observes the message before the sender finishes its journal write.
+  await settlement.flush()
+  restart()
+  await settlement.bind(scope, binding('x'), s, onError)
+  expect(calls).toHaveLength(3)
+  expect(onError).not.toHaveBeenCalled()
+})
+
+it('honors cancellation during cold resolve before any new splice or success receipt', async () => {
+  const abort = new AbortController()
+  resolveHook = () => abort.abort()
+  await expect(bus.send(message('a'), abort.signal)).rejects.toThrow()
+  expect(calls).toHaveLength(0)
+  expect(await bus.directReceipts(binding('x'), 1)).toEqual([])
+})
+
+function dispatch(from: string, to: string, body: string, turn = 1) {
+  return bus.send(message(to, { from: binding(from), text: body, deliveryId: body, turn, senderSeq: turn * 10 + 4 }))
+}
+const inbound = (to: string) => calls.findLast(c => c.id === binding(to).sessionId)!.msg
+const received = (to: string) => calls.filter(c => c.id === binding(to).sessionId)
+function finish(id: string, turn: number, input: UserMessage | 'human', body: string, reason = 'completed') {
+  const seq = turn * 10
+  const userEvent = input === 'human' ? human(seq + 1) : ev('user/message', seq + 1, input)
+  return settle(id, [start(seq, turn), userEvent, assistant(seq + 7, [text(body)], turn)], end(reason, seq + 9, turn))
+}
+async function openDelegations() {
+  const data = await readFile(join(dir, 'delegations-' + federationDigest(run.runId) + '.json'), 'utf8')
+  return JSON.parse(data).edges
+}
+
+it.each([{ children: ['x'] }, { children: ['x', 'y'] }])('waits for every delegated child $children before reporting to the chief', async ({ children }) => {
+  await dispatch('root', 'a', 'task A')
+  const assignment = inbound('a')
+  for (const child of children) await dispatch('a', child, 'subtask for ' + child)
+  expect(await finish('a', 1, assignment, 'waiting')).toMatchObject({ action: 'silent', status: 'confirmed' })
+  expect(received('root')).toHaveLength(0)
+  restart()
+  for (const [i, child] of children.entries()) {
+    expect(await finish(child, 1, inbound(child), 'child result ' + child)).toMatchObject({ action: 'wake', status: 'confirmed' })
+    if (i < children.length - 1) {
+      expect(await finish('a', i + 2, inbound('a'), 'partial integration')).toMatchObject({ action: 'silent', status: 'confirmed' })
+      expect(received('root')).toHaveLength(0)
+    }
+  }
+  expect(await finish('a', children.length + 1, inbound('a'), 'integrated result')).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(received('root')).toHaveLength(1)
+  expect(received('root')[0].msg.source).toMatchObject({ relation: 'parent', causality: 'report' })
+  expect(messages().at(-1)).toContain('integrated result')
+  expect(await openDelegations()).toEqual([])
+})
+
+it('replays a manager turn that ended before consuming its already committed child result', async () => {
+  await dispatch('root', 'a', 'main assignment')
+  const original = inbound('a')
+  await dispatch('a', 'x', 'component')
+  await finish('x', 1, inbound('x'), 'component done')
+  const result = inbound('a')
+  restart()
+  expect(await finish('a', 1, original, 'premature')).toMatchObject({ action: 'silent' })
+  expect(received('root')).toHaveLength(0)
+  expect(await finish('a', 2, result, 'reviewed')).toMatchObject({ action: 'wake' })
+  expect(received('root')).toHaveLength(1)
+  expect(await openDelegations()).toEqual([])
+})
+
+it('delivers an explicit escalation and closes a child delegation on a partial error', async () => {
+  await dispatch('root', 'a', 'task A')
+  const assignment = inbound('a')
+  await dispatch('a', 'x', 'task X')
+  expect(await finish('a', 1, assignment, 'waiting')).toMatchObject({ action: 'silent' })
+  await dispatch('a', 'root', '请示口径', 2)
+  expect(received('root')).toHaveLength(1)
+  expect(inbound('root').content).toContainEqual(text('请示口径'))
+  expect(await openDelegations()).toMatchObject([{ id: 'task A' }, { id: 'task X' }])
+  expect(await finish('x', 1, inbound('x'), 'partial X', 'error')).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(inbound('a').source).toMatchObject({ causality: 'report', intent: 'report', urgent: true, deliveryMode: 'followup' })
+  expect(messages().at(-1)).toContain('error · 部分结果')
+  expect(await openDelegations()).toMatchObject([{ id: 'task A' }])
+})
+
+it.each(['error', 'interrupted'])('reports the supervisor’s %s while a child is still pending', async reason => {
+  await dispatch('root', 'a', 'task A')
+  await dispatch('a', 'x', 'task X')
+  expect(await finish('a', 1, inbound('a'), 'partial A', reason)).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(received('root')).toHaveLength(1)
+  expect(messages().at(-1)).toContain(reason + ' · 部分结果')
+  expect(await openDelegations()).toMatchObject([{ id: 'task X' }])
+})
+
+it('keeps notice from a private user conversation within one upward hop', async () => {
+  expect(await finish('x', 1, 'human', 'private result')).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(inbound('a').source).toMatchObject({ relation: 'parent', causality: 'notice' })
+  expect(await finish('a', 1, inbound('a'), 'checked the notice')).toMatchObject({ action: 'silent', status: 'confirmed' })
+  expect(received('root')).toHaveLength(0)
+})
+
+it('preserves the upstream assignment when a user interrupts the supervisor with a side request', async () => {
+  await dispatch('root', 'a', 'task A')
+  await dispatch('a', 'x', 'task X')
+  expect(await finish('a', 1, inbound('a'), 'waiting')).toMatchObject({ action: 'silent' })
+  expect(await finish('a', 2, 'human', 'side task B')).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(inbound('root').source).toMatchObject({ causality: 'notice' })
+  expect(messages().at(-1)).toContain('human · completed]\nside task B')
+  expect(await openDelegations()).toMatchObject([{ id: 'task A' }, { id: 'task X' }])
+  await finish('x', 1, inbound('x'), 'child result')
+  expect(await finish('a', 3, inbound('a'), 'finished task A')).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(received('root')).toHaveLength(2)
+  expect(inbound('root').source).toMatchObject({ causality: 'report' })
+  expect(messages().at(-1)).toContain('finished task A')
+  expect(await openDelegations()).toEqual([])
+})
+
+it.each(['moved', 'archived', 'reset'])('prunes a %s child’s obsolete delegation', async change => {
+  await dispatch('root', 'a', 'task A')
+  await dispatch('a', 'x', 'task X')
+  expect(await finish('a', 1, inbound('a'), 'waiting')).toMatchObject({ action: 'silent' })
+  const child = team.find(s => s.seatId === 'x')!
+  if (change === 'moved') child.parentSeatId = 'b'
+  if (change === 'archived') child.status = 'archived'
+  if (change === 'reset') child.currentGeneration++
+  await dispatch('root', 'a', 'check progress', 2)
+  expect(await finish('a', 2, inbound('a'), 'done')).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(received('root')).toHaveLength(1)
+  expect(await openDelegations()).toEqual([])
+})
+
+it.each([true, false])('routes settlement wake based on parent running=%s', async isRunning => {
+  if (isRunning) running.add(binding('a').sessionId)
+  await finish('x', 1, 'human', 'result')
+  expect(received('a')).toMatchObject([{ mode: isRunning ? 'steer' : 'followup' }])
+})
+
+it('serializes overlapping drains for one run and coalesces three child completions into one wake', async () => {
+  team.push(seat('w', 'a'))
+  const busy = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  flush.mockImplementationOnce(async () => {
+    busy.resolve()
+    await release.promise
+    return true
+  })
+  const first = finish('b', 1, 'human', 'other group')
+  await busy.promise
+  const plan = vi.spyOn(bus, 'directReceipts')
+  const second = ['x', 'y', 'w'].map(id => finish(id, 1, 'human', 'result ' + id))
+  const cleanup = settlement.flush()
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(plan).not.toHaveBeenCalled()
+    expect(received('a')).toHaveLength(0)
+  } finally {
+    release.resolve()
+    await cleanup
+  }
+  expect((await first)?.status).toBe('confirmed')
+  expect((await Promise.all(second)).map(r => r?.status)).toEqual(['confirmed', 'confirmed', 'confirmed'])
+  expect(received('a').map(c => c.mode)).toEqual(['inject', 'inject', 'followup'])
+})
+
+it('reconciles a child that finishes before the delegation receipt is confirmed', async () => {
+  await dispatch('root', 'a', 'task A')
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  flush.mockImplementationOnce(async () => {
+    entered.resolve()
+    await release.promise
+    return true
+  })
+  const sent = dispatch('a', 'x', 'task X')
+  await entered.promise
+  const quickChild = finish('x', 1, inbound('x'), 'fast result')
+  const cleanup = settlement.flush()
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(received('a')).toHaveLength(1)
+  } finally {
+    release.resolve()
+    await Promise.all([sent, cleanup])
+  }
+  expect(await quickChild).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(await openDelegations()).toMatchObject([{ id: 'task A' }])
+  expect(await finish('a', 2, inbound('a'), 'finished task A')).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(await openDelegations()).toEqual([])
+})
+
+
+it('keeps a completed sibling’s acknowledgement local even with old relay metadata', async () => {
+  const active = 'x', publish = 'y'
+  await dispatch('a', active, 'Implement active feature')
+  expect(await finish(active, 1, inbound(active), 'Implementation delivered.')).toMatchObject({ action: 'wake' })
+  expect(await settlement.activeDelegationsOf(run.runId, binding('a'))).toEqual([])
+  expect(received('a')).toHaveLength(1)
+
+  await dispatch(publish, active, 'Published, please confirm')
+  expect(inbound(active).source).toMatchObject({ relation: 'sibling', intent: 'question' })
+  expect(await finish(active, 2, inbound(active), 'Confirmed, thanks.')).toMatchObject({
+    action: 'silent', status: 'confirmed', text: '',
+  })
+  const previousSource = ev('user/message', 31, { source: {
+    kind: 'agent-message', senderSessionId: binding(publish).sessionId,
+  }, content: [text('Published an older package')] })
+  expect(await settle(active, [start(30, 3), previousSource, assistant(37, [text('Acknowledged.')], 3)], end('completed', 39, 3)))
+    .toMatchObject({ action: 'silent', status: 'confirmed', text: '' })
+  expect(received('a')).toHaveLength(1)
+})
+
+it('uses the sender display name and generation, disambiguating only duplicate active siblings', async () => {
+  const uid = 'bd9d4b77-783b-4e4c-8c65-59371be6c77a'
+  const operator = seat(uid + '-seat-1', 'a')
+  const peer = seat(uid + '-seat-2', 'a')
+  operator.displayName = 'Operator'
+  peer.displayName = 'Operator'
+  peer.status = 'archived'
+  team.push(operator, peer)
+
+  expect((await finish(operator.seatId, 1, 'human', 'first result'))?.text).toBe(
+    '[Operator (gen 1) · turn 1 · human · completed]\nfirst result')
+  expect(inbound('a').source).toMatchObject({ senderName: 'Operator', senderGeneration: 1 })
+  operator.currentGeneration += 1
+  operator.currentSessionId = 'operator-gen-2'
+  expect((await finish(operator.seatId, 1, 'human', 'second result'))?.text).toBe(
+    '[Operator (gen 2) · turn 1 · human · completed]\nsecond result')
+  expect(inbound('a').source).toMatchObject({ senderName: 'Operator', senderGeneration: 2 })
+  peer.status = 'active'
+  expect((await finish(operator.seatId, 2, 'human', 'partial result', 'error'))?.text).toBe(
+    '[Operator#seat-1 (gen 2) · turn 2 · human · error · 部分结果]\npartial result')
+  expect(messages().join('')).not.toContain(uid)
+})
+
+it('keeps historical intentless report receipts idempotent and honors their reference behavior', async () => {
+  const historical = message('a', { intent: 'report' })
+  await bus.send(historical)
+  const path = join(dir, 'deliveries-' + federationDigest(run.runId) + '.json')
+  const rows = JSON.parse(await readFile(path, 'utf8'))
+  delete rows[0].intent
+  await writeFile(path, JSON.stringify(rows))
+  restart()
+
+  expect(await bus.send(message('a'))).not.toHaveProperty('intent')
+  await expect(bus.send(message('a', { intent: 'question' }))).rejects.toMatchObject({ code: 'OPERATION_ID_CONFLICT' })
+  expect(await settle('x', [start(), relay(2)])).toMatchObject({ action: 'reference', reference: 'call-1' })
+  expect(calls).toHaveLength(1)
+})
+
+
+it('reports work done after an upward question and closes the assignment on settlement', async () => {
+  await bus.send(message('x', { from: binding('a'), deliveryId: 'assignment' }))
+  const assignment = inbound('x')
+  await bus.send(message('a', { intent: 'question' }))
+  expect(await settle('x', [
+    start(), ev('user/message', 2, assignment), ev('tool/call', 5, { name: 'write' }), assistant(6, [text('Result')]),
+  ])).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(received('a').map(delivery => delivery.mode)).toEqual(['steer', 'followup'])
+  expect(await settlement.activeDelegationsOf(run.runId, binding('a'))).toEqual([])
+})

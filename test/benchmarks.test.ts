@@ -3,7 +3,14 @@ import { promisify } from 'node:util'
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { benchmarkMessageSender, installBenchmarkToolRestrictions } from '../benchmarks/drivers/local-host.ts'
 import {
   bootstrapCI,
   cliffsDelta,
@@ -18,7 +25,7 @@ import { parseLogs } from '../benchmarks/log-parser.ts'
 import { scenarios } from '../benchmarks/scenarios/index.ts'
 import { run, simulateTrial } from '../benchmarks/runner.ts'
 import { summarize } from '../benchmarks/analyze.ts'
-import { safePath, syntheticMode, type ComparisonReport, type ScenarioId } from '../benchmarks/types.ts'
+import { safePath, syntheticMode, type ComparisonReport, type ScenarioId, type Observation } from '../benchmarks/types.ts'
 
 let root: string
 beforeEach(async () => {
@@ -26,6 +33,89 @@ beforeEach(async () => {
 })
 afterEach(async () => {
   await rm(root, { recursive: true, force: true })
+})
+
+it.each(['native', 'ptc'] as const)('masks initial and late ambient tools in %s agent scope', async mode => {
+  const ctx = new Context()
+  try {
+    await mountAgentLoopTestDependencies(ctx, { tools: { mode } })
+    // No runtime is needed to inspect a real PTC registry's per-step SDK bindings.
+    const ptc = mode === 'ptc' ? new PtcToolRegistry(ctx, { name: 'run_code' }) : undefined
+    ptc?.mountRoot()
+    const register = (name: string) => ({
+      name, description: name, parameters: { type: 'object' } as const,
+      output: { schema: { type: 'object' } as const, render: () => [] }, execute: async () => ({}),
+    })
+    ctx.tools.register(register('glob'))
+    ctx.tools.register(register('read'))
+    installBenchmarkToolRestrictions(ctx)
+    installBenchmarkToolRestrictions(ctx)
+    const harness = await mountAgentLoopTestHarness(ctx)
+    const first = await harness.create(SessionId('benchmark-first'))
+    const restrict = vi.spyOn(first.ctx.tools, 'restrict')
+    const removeBash = ctx.tools.register(register('bash'))
+    ctx.tools.register(register('wait_agent'))
+    first.ctx.tools.register(register('local_fixture'))
+    removeBash()
+    ctx.tools.register(register('bash'))
+    if (!ptc) ctx.tools.register(register('late_native'))
+    expect(restrict.mock.calls.flatMap(([filter]) => filter.deny ?? [])).toEqual(ptc ? [] : ['late_native'])
+    const second = await harness.create(SessionId('benchmark-second'))
+    for (const agent of [first, second]) {
+      const step = ToolStep.capture(ctx.tools, agent)
+      const expected = agent === first ? ['local_fixture', 'read', 'wait_agent'] : ['read', 'wait_agent']
+      const declared = step.declarations.map(t => t.name).sort()
+      expect(declared).toEqual(ptc ? ['run_code'] : expected)
+      const visible = ptc ? ptc.bindings(agent, step) : ctx.tools.getAll(agent)
+      expect(visible.map(t => t.name).sort()).toEqual(expected)
+      const { results } = await ctx.tools.execute({
+        agent, toolStep: step, signal: new AbortController().signal,
+        calls: ['bash', 'read'].map(name => ({ type: 'tool-call', id: ToolCallId(name), name, arguments: '{}' })),
+      })
+      expect(results[0].result).toMatchObject({ isError: true, error: { info: { code: 'UNKNOWN_TOOL' } } })
+      // PTC bindings are only callable through a program, never as direct root calls.
+      expect(results[1].result.isError).toBe(!!ptc)
+    }
+    const global = ptc ? ptc.bindings() : ctx.tools.getAll()
+    expect(global.map(t => t.name)).toEqual(expect.arrayContaining(['glob', 'bash']))
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('attributes PTC notebook and denial receipts to individual RC.1 subcalls', async () => {
+  const { benchmarkPtcOutcome } = await import('../benchmarks/drivers/v2-host.ts')
+  const parent = ToolCallId('program')
+  const call = { rootCallId: parent, parentCallId: parent, subCallId: ToolCallId('write-1'),
+    name: 'write', arguments: { file_path: 'scratchpad.md' }, content: [], isError: false }
+  expect(benchmarkPtcOutcome(root, 'lead', { ...call, subCallId: ToolCallId('write-2'),
+    arguments: { file_path: 'request.md' }, isError: true, error: { name: 'BenchmarkPolicy', code: 'PROTECTED_WRITE' } }))
+    .toEqual([{ actor: 'lead', type: 'tool/denied', target: 'write-2', text: 'PROTECTED_WRITE' }])
+  expect(benchmarkPtcOutcome(root, 'lead', call))
+    .toEqual([{ actor: 'lead', type: 'scratchpad/result', tool: 'write', target: 'write-1', text: 'ok' }])
+})
+
+it('credits S5 native settlements and direct reports using the same stable specialist IDs', async () => {
+  const facts = { network: 'MTU-1420', storage: 'TTL-7d', runtime: 'API-v3', audit: 'ZONE-EU' }
+  const workers = Object.keys(facts)
+  const actors = new Map(workers.map(role => ['session-' + role, role]))
+  const observations: Observation[] = workers.map((actor, i) =>
+    ({ kind: 'assignment', actor, text: 'Goal; constraint; acceptance', step: i + 1 }))
+  for (const [i, [role, fact]] of Object.entries(facts).entries()) {
+    const source = i % 2 ? { kind: 'agent-message', senderId: 'session-' + role } :
+      { kind: 'subagent-settled', senderSessionId: 'session-' + role }
+    const actor = actors.get(benchmarkMessageSender(source)!)
+    expect(actor).toBe(role)
+    observations.push({ kind: 'report', actor: actor!, text: 'Status: completed. Conclusion: ' + fact, step: 5 + i })
+    observations.push({ kind: 'board', actor: actor!, text: 'completed', step: 9 + i })
+  }
+  expect(benchmarkMessageSender({ kind: 'team-brief', senderId: 'session-audit' })).toBeUndefined()
+  expect(benchmarkMessageSender({ kind: 'subagent-settled' })).toBeUndefined()
+  const scenario = scenarios.S5
+  await scenario.seedWorkspace(root)
+  await writeFile(join(root, 'delivery.json'), JSON.stringify(facts))
+  const result = await scenario.verify({ workspace: root, observations, workers })
+  expect(result).toMatchObject({ passed: true, handoffFidelity: 1, closedLoopRate: 1 })
 })
 
 it('estimates all-k reliability without replacement and bootstraps a seeded percentile interval', () => {
