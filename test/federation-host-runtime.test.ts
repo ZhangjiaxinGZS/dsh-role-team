@@ -1947,6 +1947,29 @@ async function giveOpenQuestion(chief: HostAgent, child: HostAgent) {
   expect(child.status).toBe('idle')
 }
 
+async function giveStalledDelegation(chief: HostAgent, child: HostAgent) {
+  const { settlement } = federationRuntime()
+  const settle = settlement.settle.bind(settlement)
+  const skip = vi.spyOn(settlement, 'settle').mockImplementation(async (from, ...rest) => {
+    if (from.sessionId === child.id) {
+      skip.mockRestore()
+      return undefined
+    }
+    return settle(from, ...rest)
+  })
+  model.script = async () => ({ text: 'Paused before settlement.' })
+  try {
+    const assignment = await hostTool(chief, hostMessage('Operator A', 'Check the result.', 'assign'))
+    expect(assignment.isError, hostText(assignment.content)).toBeFalsy()
+    await child.whenIdle()
+    await settlement.flush()
+    await chief.whenIdle()
+    expect(child.status).toBe('idle')
+  } finally {
+    skip.mockRestore()
+  }
+}
+
 function observeHostWait(agent: HostAgent) {
   let done = false
   const result = hostTool(agent, hostWait, AbortSignal.timeout(4_000)).then(outcome => {
@@ -2116,11 +2139,11 @@ it.each(['question', 'settlement'])('keeps a running wait intact until a real %s
     await run
     await child.whenIdle()
     await settlement.flush()
-    expect(hostWaitResults(chief)).toMatchObject([{ reason: wake === 'question' ? 'input_arrived' : 'all_settled' }])
+    expect(hostWaitResults(chief)).toMatchObject([{ reason: wake === 'question' ? 'input_arrived' : 'all_settled', allSettled: wake !== 'question' }])
     expect(hostContext(chief)).toContain(note)
     expect(hostContext(chief)).toContain(wake === 'question' ? 'Which version?' : 'Verification finished.')
     expect(chief.session.ownEvents().filter(e => e.type === 'turn/start')).toHaveLength(1)
-    expect(await settlement.activeDelegationsOf(parent.runId, parent)).toHaveLength(wake === 'question' ? 1 : 0)
+    expect(await settlement.activeDelegationsOf(parent.runId, parent)).toHaveLength(0)
   } finally {
     progress.resolve()
     finish.resolve()
@@ -2134,19 +2157,29 @@ it('detects three-level idle delegations with only parked notices, including a n
   const chief = hostAgent(team, 'chief'), manager = hostAgent(team, 'operator-a'), leaf = hostAgent(team, 'delegate')
   const parent = rootBinding(team.seats.find(s => s.seatId === 'chief')!)
   const { settlement } = federationRuntime()
-  let managerStep = 0, leafStep = 0
+  const settle = settlement.settle.bind(settlement)
+  const skipLeaf = vi.spyOn(settlement, 'settle').mockImplementation(async (from, ...rest) => {
+    if (from.sessionId === leaf.id) {
+      skipLeaf.mockRestore()
+      return undefined
+    }
+    return settle(from, ...rest)
+  })
+  let managerStep = 0
   model.script = async request => {
     if (request.sessionId === manager.id && managerStep++ === 0)
       return { calls: [hostMessage('Delegate', 'Check the detail.', 'assign')] }
-    if (request.sessionId === leaf.id && leafStep++ === 0)
-      return { calls: [hostMessage('Operator A', 'Which input should I use?', 'question')] }
     return { text: 'Work paused.' }
   }
-  expect((await hostTool(chief, hostMessage('Operator A', 'Coordinate.', 'assign'))).isError).toBeFalsy()
-  await manager.whenIdle()
-  await leaf.whenIdle()
-  await manager.whenIdle()
-  await settlement.flush()
+  try {
+    expect((await hostTool(chief, hostMessage('Operator A', 'Coordinate.', 'assign'))).isError).toBeFalsy()
+    await manager.whenIdle()
+    await leaf.whenIdle()
+    await manager.whenIdle()
+    await settlement.flush()
+  } finally {
+    skipLeaf.mockRestore()
+  }
   expect(hostReports(chief)).toEqual([])
   expect(hostReports(manager)).toEqual([])
   expect((await settlement.openSubtreeOf(parent)).edgeIds.size).toBe(2)
@@ -2165,14 +2198,14 @@ it('detects three-level idle delegations with only parked notices, including a n
   }
 })
 
-it('returns delegations_idle when an unanswered question leaves the only delegate idle', async () => {
+it('closes the delegation after an unanswered question is read so a later wait settles cleanly', async () => {
   const team = await wavePair()
   const chief = hostAgent(team, 'chief'), child = hostAgent(team, 'operator-a')
   await giveOpenQuestion(chief, child)
-  await expect(observeHostWait(chief).result).resolves.toEqual(idleResult('Operator A'))
+  await expect(observeHostWait(chief).result).resolves.toMatchObject({ reason: 'all_settled', activeDelegations: [], allSettled: true })
 })
 
-it('exposes only the manager in a three-level stall and delivers the final report after the root unblocks it', async () => {
+it('clears a read three-level escalation chain and delivers the final report after the root replies', async () => {
   const team = await wavePair('operator-a', true)
   const chief = hostAgent(team, 'chief'), manager = hostAgent(team, 'operator-a'), leaf = hostAgent(team, 'delegate')
   const { settlement } = federationRuntime()
@@ -2211,7 +2244,7 @@ it('exposes only the manager in a three-level stall and delivers the final repor
     await settlement.flush()
     await chief.whenIdle()
     expect(hostReports(chief)).toHaveLength(0)
-    await expect(observeHostWait(chief).result).resolves.toEqual(idleResult('Operator A'))
+    await expect(observeHostWait(chief).result).resolves.toMatchObject({ reason: 'all_settled', activeDelegations: [], allSettled: true })
 
     expect((await hostTool(chief, hostMessage('Operator A', 'Unblock the delegate with the current input.', 'question'))).isError).toBeFalsy()
     await vi.waitFor(() => expect(hostReports(chief)).toHaveLength(1))
@@ -2378,7 +2411,7 @@ it.each(['already running', 'starts in the stability window'] as const)(
     const team = await wavePair()
     const chief = hostAgent(team, 'chief'), child = hostAgent(team, 'operator-a')
     const { settlement } = federationRuntime()
-    await giveOpenQuestion(chief, child)
+    await giveStalledDelegation(chief, child)
     const readSubtree = vi.spyOn(settlement, 'openSubtreeOf')
     const releaseCompact = Promise.withResolvers<void>()
     const compactId = crypto.randomUUID() as import('@deepseek-ai/dsh-compaction/types').CompactionId
@@ -2419,7 +2452,7 @@ it.each(['already running', 'starts in the stability window'] as const)(
 it('protects an idle delegate with a pending approval and releases after it completes', async () => {
   const team = await wavePair()
   const chief = hostAgent(team, 'chief'), child = hostAgent(team, 'operator-a')
-  await giveOpenQuestion(chief, child)
+  await giveStalledDelegation(chief, child)
   const pending = vi.spyOn(ctx.typertGateway, 'getPendingRemoteEvents')
     .mockReturnValue([{ event: 'approval/request', agentId: child.id }] as never)
   try {
@@ -2440,7 +2473,7 @@ it('protects an idle delegate with a pending approval and releases after it comp
 it('protects an idle delegate while its native private subagent is working', async () => {
   const team = await wavePair()
   const chief = hostAgent(team, 'chief'), child = hostAgent(team, 'operator-a')
-  await giveOpenQuestion(chief, child)
+  await giveStalledDelegation(chief, child)
   const visible = () => ToolStep.capture(ctx.tools, child).declarations.some(t => t.name === 'wait_agent')
   expect(visible()).toBe(false)
   const releasePrivate = Promise.withResolvers<void>()
@@ -2457,8 +2490,18 @@ it('protects an idle delegate while its native private subagent is working', asy
     expect(child.status).toBe('idle')
     expect(visible()).toBe(true)
     expect(ctx.tools.get('wait_agent', hostAgent(team, 'operator-b'))).toBeUndefined()
-    await pluginFiber.dispose()
-    await activateRoleTeam()
+    const proto = Object.getPrototypeOf(federationRuntime().settlement) as { settle: typeof federationRuntime extends () => { settlement: infer S } ? S extends { settle: infer F } ? F : never : never }
+    const origSettle = proto.settle
+    const skipReplay = vi.spyOn(proto, 'settle').mockImplementation(function (this: unknown, from, session, history, end) {
+      if (from.sessionId === child.id && end.data.turn === 1) return Promise.resolve(undefined)
+      return origSettle.call(this, from, session, history, end)
+    })
+    try {
+      await pluginFiber.dispose()
+      await activateRoleTeam()
+    } finally {
+      skipReplay.mockRestore()
+    }
     expect(visible()).toBe(true)
     const admitted = ToolStep.capture(ctx.tools, child)
     const wait = observeHostWait(chief)

@@ -58,8 +58,8 @@ export const delegationTemplate = {
 }
 
 const communicationRules = {
-  zh: '跨分支沟通仅限真实依赖、交接或负责人主动提问。无需礼貌性回复“收到”。无需对方行动的确认、转告和进度用 send_message 的 intent: "notice"，不会唤醒对方。',
-  en: 'Contact other branches only for real dependencies, handoffs or owner-initiated questions. Skip courtesy replies. For acknowledgments, relays or updates needing no action, use send_message with intent: "notice" to avoid waking the recipient.',
+  zh: '跨分支沟通仅限真实依赖、交接或负责人主动提问。无需礼貌性回复“收到”。同级或下行无需行动的知会、任务中非阻塞进度用 send_message 的 intent: "notice"，不会唤醒对方。向直属上级交差直接结束本轮自动结算，勿另发上行 notice。',
+  en: 'Contact other branches only for real dependencies, handoffs or owner-initiated questions. Skip courtesy replies. Use send_message with intent: "notice" for passive peer or downward updates and non-blocking progress. Finish your turn to report completion to your parent automatically. Skip the extra upward notice.',
 }
 
 const memberRules = {

@@ -194,8 +194,8 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
   const header = '[' + [settlementLabel(turn.from, parent, seats) + ' (gen ' + turn.from.generation + ')',
     'turn ' + end.data.turn, origin, reason, ...(reason === 'completed' ? [] : ['部分结果'])].join(' · ') + ']'
   const close = () => edges.filter(edge => matchesDelegation(edge, parent, turn.from)).map(edge => edge.id)
-  const wake = (causality: 'report' | 'notice', closesDelegation: boolean): SettlementReport => ({
-    key, parent, action: 'wake', status: 'pending', text: header + '\n' + (body || '本轮无文本终稿'),
+  const wake = (causality: 'report' | 'notice', closesDelegation: boolean, output = body): SettlementReport => ({
+    key, parent, action: 'wake', status: 'pending', text: header + '\n' + (output || '本轮无文本终稿'),
     causality, closedDelegations: closesDelegation ? close() : [],
     ...(reason !== 'completed' && { urgent: true }),
   })
@@ -205,7 +205,7 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
   // FYIs are non-work calls. They neither discharge nor defer the turn's settlement.
   const sent = receipts.filter(r => r.intent !== 'notice')
   const notices = new Set(receipts.filter(r => r.intent === 'notice').map(r => r.deliveryId))
-  const lastWork = sent.length ? lastWorkSeq(events, classifiers, turn.from.sessionId, notices) : undefined
+  const lastWork = receipts.length ? lastWorkSeq(events, classifiers, turn.from.sessionId, notices) : undefined
   const candidates = sent.filter(r => r.senderSeq >= events[0].seq && r.senderSeq < end.seq &&
     (lastWork === undefined || lastWork <= r.senderSeq)).sort((a, b) => b.senderSeq - a.senderSeq)
   const hasOpenChildren = turn.pendingChildren || edges.some(edge => sameRoot(edge.from, turn.from))
@@ -213,7 +213,12 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
   if (direct && !hasOpenChildren)
     return { key, parent, action: 'reference', reference: direct.deliveryId, status: 'confirmed', text: '',
       closedDelegations: close() }
-  if (candidates.some(r => r.relation === 'parent' && sameRoot(r.to, parent) && r.intent === 'question')) return silent
+  const question = candidates.find(r => r.relation === 'parent' && sameRoot(r.to, parent) && r.intent === 'question')
+  if (question && !inputs.some(event => {
+    const source = event.data.source
+    return event.seq > question.senderSeq && (('senderSeatId' in source && source.senderSeatId === parent.seatId)
+      || ('senderSessionId' in source && source.senderSessionId === parent.sessionId) || ('relation' in source && source.relation === 'child'))
+  })) return { ...silent, reference: question.deliveryId, closedDelegations: close() }
 
   if (scheduleIds.length) {
     if (listSchedules && !(await listSchedules()).some(row =>
@@ -268,6 +273,22 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
       }
     }
   }
+  const updates = receipts.filter(r => r.intent === 'notice' && sameRoot(r.to, parent)
+    && r.senderSeq >= (lastWork ?? 0))
+  if (updates.length) {
+    const ids = new Set(updates.map(r => r.deliveryId))
+    const messages = events.flatMap(event => {
+      if (event.type !== 'tool/call' && event.type !== 'tool/ptc-dispatch-start') return []
+      const call = event.data
+      if (!ids.has('subCallId' in call ? call.subCallId : call.callId)) return []
+      const args = typeof call.arguments === 'string' ? toolArguments(call.arguments) : call.arguments
+      return args && typeof args === 'object' && 'message' in args && typeof args.message === 'string' ? [args.message] : []
+    })
+    const normalize = (text: string) => text.replace(/\s+/gu, ' ').trim()
+    if (!body.trim() || messages.some(text => normalize(text).includes(normalize(body)))) {
+      return wake('report', true, '已完成，详见本轮上行同步。')
+    }
+  }
   return wake('report', true)
 }
 
@@ -300,17 +321,34 @@ export class FederationSettlement {
       return !open.some(edge => sameRoot(edge.from, from)) &&
         !this.pendingDelegationChanges.get(from.runId)?.get(from.sessionId)?.unread.size
     })
-    transport.onConfirmed(async records => {
+    transport.setReportBuffer(async (from, parent) =>
+      (await this.activeDelegationsOf(from.runId, parent)).some(edge => edge.toSeatId !== from.seatId))
+    transport.onConfirmed(async (records, quiet) => {
       const direct = records.filter(r => r.status === 'confirmed' && (isDownwardDelegation(r) || isDirectReport(r)))
       if (!direct.length) return
-      await this.delegations(direct[0].from.runId, (edges, closed, replayedThrough) => {
+      const runId = direct[0].from.runId
+      let needsReconcile = false
+      await this.delegations(runId, (edges, closed, replayedThrough, wakeups) => {
+        const quietParents: RootBinding[] = []
         for (const r of direct) {
           if ((r.confirmationOrder ?? 0) <= replayedThrough) continue
           if (isDownwardDelegation(r) && !closed.has(r.deliveryId)) rememberDelegation(edges, r)
-          if (isDirectReport(r))
+          if (isDirectReport(r)) {
             for (const edge of edges.values()) if (matchesDelegation(edge, r.to, r.from)) closed.add(edge.id)
+            if (quiet.has(r.deliveryId)) quietParents.push(r.to)
+          }
+        }
+        if (quietParents.length) {
+          const waiting = new Set([...edges.values()].filter(edge => !closed.has(edge.id)).map(edge => edge.from.sessionId))
+          for (const parent of quietParents) {
+            if (!waiting.has(parent.sessionId)) {
+              wakeups.set(parent.sessionId, parent)
+              needsReconcile = true
+            }
+          }
         }
       })
+      if (needsReconcile) void this.reconcile(runId).catch(error => this.options.onReconcileError?.(error))
     })
   }
 
@@ -624,6 +662,7 @@ export class FederationSettlement {
       e.data.source.kind === 'agent-message' && 'federationKey' in e.data.source))
       .map(({ turn }) => this.transport.waitForDeliveries(turn.from.sessionId)))
     // Publish each parent's committed count only once its corresponding reports have reached the inbox.
+    const questions: string[] = []
     const waitForDelivery = new Map<string, Set<string>>()
     const { result: outbound, pending } = await this.delegations(runId, async (edges, closed, _, wakeups, recovered) => {
       const seats = this.transport.store.read(runId).seats
@@ -683,6 +722,12 @@ export class FederationSettlement {
         applyPlans(edges, closed, batch.map(({ report }) => report))
         const waiting = new Set([...edges.values()].map(edge => edge.from.sessionId))
         for (const { turn, report, fresh } of batch) {
+          if (fresh && report.action === 'silent' && report.status === 'confirmed' && report.reference && report.parent) {
+            const ids = waitForDelivery.get(report.parent.sessionId) ?? new Set<string>()
+            ids.add(report.reference)
+            waitForDelivery.set(report.parent.sessionId, ids)
+            questions.push(report.reference)
+          }
           if (report.status !== 'pending' || !report.parent) continue
           report.deliveryMode ??= report.action !== 'wake' ||
               (fresh && !report.urgent && report.causality === 'report' && waiting.has(report.parent.sessionId))
@@ -705,6 +750,7 @@ export class FederationSettlement {
         return outbound
       })
     }, waitForDelivery)
+    this.releaseDelegationChanges(runId, questions)
     if (!outbound) return
     const confirmed = new Set<string>()
     const errors = new Map<string, unknown>()

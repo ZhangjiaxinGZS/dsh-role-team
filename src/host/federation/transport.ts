@@ -98,7 +98,7 @@ export function nativeFederationHost(ctx: Context): FederationHost {
     const inbox = ctx.agents?.get(SessionId(id))?.inbox
     return !!inbox && [...inbox.nextStep, ...inbox.nextTurn].some(({ source }) =>
       source.kind === 'agent-message' && 'relation' in source && source.relation === 'parent' &&
-      'intent' in source && source.intent === 'report' && !('causality' in source && source.causality === 'notice'))
+      'intent' in source && (source.intent === 'report' || source.intent === 'question') && !('causality' in source && source.causality === 'notice'))
   }, async resolveAgent(id) {
     const result = await ctx.sessionController.resolveAgent(SessionId(id))
     if ('error' in result) throw result.error
@@ -120,7 +120,8 @@ export function nativeFederationHost(ctx: Context): FederationHost {
       },
       isRunning: () => agent.status === 'running',
       hasBufferedSettlements: () => agent.inbox.nextStep.some(({ source }) =>
-        source.kind === 'agent-message' && 'deliveryKind' in source && source.deliveryKind === 'settlement'),
+        source.kind === 'agent-message' && 'deliveryKind' in source && (source.deliveryKind === 'settlement' ||
+          (source.deliveryKind === 'direct' && 'intent' in source && source.intent === 'report' && 'relation' in source && source.relation === 'parent'))),
       enqueue(mode, message) { agent[mode](message) },
       async flush() {
         // Host and browser Cordis services share the 'sessions' type slot in this package.
@@ -141,8 +142,13 @@ export class FederationTransport {
   private readonly knownAccepted = new Map<string, Set<string>>()
   private readonly assigning = new Map<string, number>()
   private canReport?: (from: RootBinding) => Promise<boolean>
-  private readonly confirmedListeners = new Set<(records: readonly DeliveryReceipt[]) => Promise<void> | void>()
+  private readonly confirmedListeners = new Set<(records: readonly DeliveryReceipt[], quiet: ReadonlySet<string>) => Promise<void> | void>()
   constructor(readonly store: Pick<FederationStore, 'read'>, readonly directory: string, private readonly host: FederationHost) {}
+
+  private shouldBufferReport?: (from: RootBinding, parent: RootBinding) => Promise<boolean>
+  setReportBuffer(check: (from: RootBinding, parent: RootBinding) => Promise<boolean>) {
+    this.shouldBufferReport = check
+  }
 
   setReportGuard(guard: (from: RootBinding) => Promise<boolean>) { this.canReport = guard }
 
@@ -150,7 +156,7 @@ export class FederationTransport {
     return this.assigning.has(sessionId) || !!this.host.hasUnreadReport?.(sessionId)
   }
 
-  onConfirmed(listener: (records: readonly DeliveryReceipt[]) => Promise<void> | void) {
+  onConfirmed(listener: (records: readonly DeliveryReceipt[], quiet: ReadonlySet<string>) => Promise<void> | void) {
     this.confirmedListeners.add(listener)
     return () => { this.confirmedListeners.delete(listener) }
   }
@@ -269,6 +275,7 @@ export class FederationTransport {
       // Replays of already accepted messages must finish confirmation even if new work has opened.
       // Check only fresh upward finals, outside the receipts lock, immediately before the splice.
       const report = fresh.find(r => r.kind === 'direct' && r.relation === 'parent' && r.intent === 'report')
+      const buffered = report && await this.shouldBufferReport?.(report.from, report.to)
       if (report && this.canReport && (!await this.canReport(report.from) || this.hasPendingChildren(sender))) {
         await this.journal(target.runId, async (rows, save) => {
           const i = rows.findIndex(r => key(r) === key(report) && r.status === 'unconfirmed')
@@ -276,7 +283,8 @@ export class FederationTransport {
         })
         throw new ReportNotReady('Review outstanding child results before reporting.')
       }
-      const waking = fresh.findLast(r => r.requestedMode !== 'inject')
+      const waking = buffered ? undefined : fresh.findLast(r => r.requestedMode !== 'inject')
+      const quiet = new Set(fresh.filter(r => r !== waking).map(r => r.deliveryId))
       // Re-read the topology after all asynchronous resolution and just before each synchronous splice.
       for (const r of [...fresh.filter(r => r !== waking), ...(waking ? [waking] : [])]) {
         const m = messages[records.indexOf(r)]
@@ -323,7 +331,7 @@ export class FederationTransport {
           row.status = 'confirmed'
           row.confirmationOrder = orders.get(key(row))
         }
-        await Promise.all([...this.confirmedListeners].map(listener => listener(pending)))
+        await Promise.all([...this.confirmedListeners].map(listener => listener(pending, quiet)))
       }
       return records
     })

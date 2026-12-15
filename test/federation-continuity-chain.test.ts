@@ -273,7 +273,7 @@ it('keeps a corrected order live through a peer handoff and late evidence, then 
   }
   await step(source, { calls: [hostMessage('Stock', 'Who verifies reserve?', 'question')] }, 'Check reserve')
   await step(source, { text: 'Waiting for instruction.' })
-  await assertOpen('question', ['slow', 'source'])
+  await assertOpen('question', ['slow'])
   await step(stock, { calls: [hostMessage('Source', 'Pass to Peer', 'question')] }, 'Who verifies reserve?')
   await step(stock, { text: 'Awaiting transfer.' })
   const transfer = 'Verify reserve for order 47'

@@ -32,7 +32,9 @@ function restart() {
           .flatMap(({ message: { source } }) => 'federationKey' in source ? [String(source.federationKey)] : [])),
         enqueue: (mode, message) => {
           deliveries.push({ sessionId, mode, message })
-          if (mode === 'inject' && 'deliveryKind' in message.source && message.source.deliveryKind === 'settlement')
+          if (mode === 'inject' && 'deliveryKind' in message.source && (message.source.deliveryKind === 'settlement' ||
+            (message.source.deliveryKind === 'direct' && 'intent' in message.source && message.source.intent === 'report' &&
+              'relation' in message.source && message.source.relation === 'parent')))
             buffered.add(sessionId)
           if (mode !== 'inject') buffered.delete(sessionId)
         },
@@ -68,13 +70,14 @@ const binding = (id: string) => rootBinding(seats.find(seat => seat.seatId === i
 const send = (from: string, to: string, deliveryId: string, text = deliveryId, intent?: MessageIntent) => transport.send({
   from: binding(from), toSeatId: to, deliveryId, text, intent, mode: 'steer', senderSeq: 4, turn: 1,
 })
-function settle(id: string, kind = 'completed', body = 'final result', turn = 1) {
+function settle(id: string, kind = 'completed', body = 'final result', turn = 1, extra: SessionEvent[] = []) {
   const from = binding(id)
   const source = deliveries.findLast(row => row.sessionId === from.sessionId)?.message.source ?? { kind: 'agent-message' }
   const base = (turn - 1) * 10
   const events = [
     { type: 'turn/start', seq: base + 1, data: { turn } },
     { type: 'user/message', seq: base + 2, data: { source } },
+    ...extra,
     { type: 'assistant/message', seq: base + 8, data: { turn, message: { content: [{ type: 'text', text: body }] } } },
   ] as SessionEvent[]
   return settlement.settle(from, { id: SessionId(from.sessionId), header: {} as never, isOwnSeq: () => true },
@@ -92,12 +95,12 @@ it('buffers three reports durably and wakes the recipient once after all four ch
     .toEqual(['inject', 'inject', 'inject', 'wake'])
 })
 
-it('immediately wakes the recipient for an exception or a direct send while sibling work is open', async () => {
+it('wakes immediately for an exception but buffers an explicit report while sibling work is open', async () => {
   for (const id of ['a', 'b', 'c']) await send('parent', id, 'assign-' + id)
   expect(await settle('a', 'error')).toMatchObject({ deliveryMode: 'wake', urgent: true })
   expect(parentModes()).toEqual(['followup'])
   await send('b', 'parent', 'direct report', 'delivered', 'report')
-  expect(parentModes()).toEqual(['followup', 'steer'])
+  expect(parentModes()).toEqual(['followup', 'inject'])
   expect(await ledger('delegations')).toMatchObject({ edges: [{ id: 'assign-c' }] })
 })
 
@@ -172,12 +175,12 @@ it('delivers an upward question immediately, then includes the later result in f
   expect(await settle('a', 'completed', 'Waiting for advice.')).toMatchObject({ action: 'silent', status: 'confirmed' })
   expect(parentModes()).toEqual(['steer'])
   expect((await settlement.activeDelegationsOf(run.runId, binding('parent'))).map(edge => edge.id))
-    .toEqual(['assign-a', 'assign-b'])
+    .toEqual(['assign-b'])
   await send('parent', 'a', 'advice', 'Use JSON.', 'question')
   expect((await settlement.activeDelegationsOf(run.runId, binding('parent'))).map(edge => edge.id))
-    .toEqual(['assign-a', 'assign-b', 'advice'])
+    .toEqual(['assign-b', 'advice'])
   expect(await settle('a', 'completed', 'JSON delivered.', 2)).toMatchObject({
-    deliveryMode: 'inject', closedDelegations: ['assign-a', 'advice'],
+    deliveryMode: 'inject', closedDelegations: ['advice'],
   })
   expect((await settlement.activeDelegationsOf(run.runId, binding('parent'))).map(edge => edge.id)).toEqual(['assign-b'])
   expect(parentModes()).toEqual(['steer', 'inject'])
@@ -186,19 +189,20 @@ it('delivers an upward question immediately, then includes the later result in f
   expect(await settlement.activeDelegationsOf(run.runId, binding('parent'))).toEqual([])
 })
 
-it('keeps the original assignment open when a peer asks a question during an upward clarification (B02)', async () => {
+it('keeps the new assignment open when a peer asks a question during an upward clarification (B02)', async () => {
   await send('parent', 'a', 'record-contract')
   await send('a', 'parent', 'blocked', 'Which fingerprint is valid?', 'question')
   expect(await settle('a', 'completed', 'Awaiting a decision.')).toMatchObject({ action: 'silent' })
+  await send('parent', 'a', 'new-contract', 'Check the signature.', 'assign')
   await send('peer', 'a', 'peer-question', 'Does the fixture match?', 'question')
   expect(await settle('a', 'completed', 'Confirmed, signature still pending.', 2))
     .toMatchObject({ action: 'silent', status: 'confirmed', text: '' })
   expect(parentModes()).toEqual(['steer'])
   expect(await settlement.activeDelegationsOf(run.runId, binding('parent')))
-    .toMatchObject([{ id: 'record-contract' }])
+    .toMatchObject([{ id: 'new-contract' }])
   await send('parent', 'a', 'advice', 'Use the short fingerprint.', 'question')
   expect(await settle('a', 'completed', 'Contract signed.', 3))
-    .toMatchObject({ action: 'wake', closedDelegations: ['record-contract', 'advice'] })
+    .toMatchObject({ action: 'wake', closedDelegations: ['new-contract', 'advice'] })
   expect(parentModes()).toEqual(['steer', 'followup'])
 })
 
@@ -455,4 +459,59 @@ it('releases a deferred count notification on retry if the first settlement neve
   expect(await settle('a')).toMatchObject({ status: 'confirmed' })
   expect(parentModes()).toEqual(['followup'])
   expect(counts).toEqual([0])
+})
+
+it('settles normally after the parent answers a question in the same turn', async () => {
+  await send('parent', 'a', 'assign')
+  await send('a', 'parent', 'q', 'why', 'question')
+  await send('parent', 'a', 'reply', 'continue', 'question')
+  await settle('a', 'completed', 'finished', 1, [
+    { type: 'user/message', seq: 6, data: { source: deliveries.at(-1)!.message.source } } as SessionEvent,
+  ])
+  expect(parentModes()).toEqual(['steer', 'followup'])
+  expect((await ledger('delegations')).edges).toHaveLength(0)
+})
+
+it.each([
+  ['complete', '检查完成，已核实全部三项库存及履约条件。', '检查完成，已核实全部三项库存及履约条件。', true],
+  ['progress', '正在检查', '检查完成，新结果为库存不足。', false],
+])('preserves the wake and closes the edge after a %s notice', async (_, text, body, folded) => {
+  await send('parent', 'a', 'assign')
+  await send('a', 'parent', 'notice', text, 'notice')
+  await settle('a', 'completed', body, 1, [
+    { type: 'tool/call', seq: 4, data: { name: 'send_message', callId: 'notice', arguments: JSON.stringify({ intent: 'notice', message: text }) } } as SessionEvent,
+  ])
+  expect(parentModes()).toEqual(['inject', 'followup'])
+  expect(JSON.stringify(deliveries.at(-1)!.message)).toContain(folded ? '已完成，详见本轮上行同步。' : body)
+  expect((await ledger('delegations')).edges).toHaveLength(0)
+})
+
+it('wakes the parent if the last sibling closes while a buffered direct report is flushing', async () => {
+  await send('parent', 'a', 'assign-a')
+  await send('parent', 'b', 'assign-b')
+  await send('b', 'parent', 'q-b', 'Need guidance?', 'question')
+  const flushStarted = Promise.withResolvers<void>()
+  const releaseFlush = Promise.withResolvers<void>()
+  const origResolve = transport['host'].resolveAgent.bind(transport['host'])
+  transport['host'].resolveAgent = async id => {
+    const agent = await origResolve(id)
+    if (id !== 'parent') return agent
+    return {
+      ...agent,
+      async flush() {
+        flushStarted.resolve()
+        await releaseFlush.promise
+        return agent.flush()
+      },
+    }
+  }
+  const pendingReport = send('a', 'parent', 'report-a', 'A finished', 'report')
+  await flushStarted.promise
+  expect(await settle('b', 'completed', 'Waiting for guidance.')).toMatchObject({ action: 'silent', closedDelegations: ['assign-b'] })
+  releaseFlush.resolve()
+  await pendingReport
+  await settlement.flush()
+  expect(parentModes()).toEqual(['steer', 'inject', 'followup'])
+  expect(deliveries.at(-1)!.message.source).toMatchObject({ kind: 'team-fan-in-ready' })
+  expect((await ledger('delegations')).edges).toHaveLength(0)
 })

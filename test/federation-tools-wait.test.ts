@@ -282,7 +282,6 @@ it.each([
   ['retry', () => inbox({ kind: 'retry' })],
   ['parent steer', () => report({ deliveryKind: 'direct', relation: 'child', deliveryMode: 'steer' })],
   ['upward question', () => report({ deliveryKind: 'direct', relation: 'parent', deliveryMode: 'steer', intent: 'question' })],
-  ['upward report', () => report({ deliveryKind: 'direct', relation: 'parent', deliveryMode: 'steer', intent: 'report' })],
   ['urgent settlement', () => report({ urgent: true })],
   ['abnormal settlement', () => report({ reason: 'failed' })],
   ['native subagent message', () => inbox({ kind: 'subagent-settled' })],

@@ -123,7 +123,9 @@ function isWakingInboxMessage({ source }: UserMessage, hasOpenDelegations: boole
   if (isDirectNoticeSource(source)) return false
   if (source.kind !== 'agent-message' || !('deliveryKind' in source)) return true
   if (source.deliveryKind === 'direct' && 'relation' in source && source.relation === 'sibling') return false
-  if (source.deliveryKind !== 'settlement') return true
+  const directReport = source.deliveryKind === 'direct' && 'relation' in source && source.relation === 'parent'
+    && 'intent' in source && source.intent === 'report'
+  if (source.deliveryKind !== 'settlement' && !directReport) return true
   if (!hasOpenDelegations && (!('deliveryMode' in source) || source.deliveryMode !== 'inject')) return true
   return ('intent' in source && source.intent === 'question') ||
     ('urgent' in source && source.urgent === true) ||
@@ -187,13 +189,13 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
     }
     const fail = (error: unknown) => finish(() => reject(error))
     const onAbort = () => fail(signal.reason)
-    const complete = (reason: WaitResult['reason'], active: readonly ActiveDelegation[]) => finish(() => {
+    const complete = (reason: WaitResult['reason'], active: readonly ActiveDelegation[], question = false) => finish(() => {
       const seats = new Map<string, string>()
       for (const { toSeatId, toDisplayName } of active) {
         if (!seats.has(toSeatId)) seats.set(toSeatId, toDisplayName)
       }
       const activeDelegations = [...seats.values()]
-      resolve({ timedOut: false, allSettled: active.length === 0, activeDelegations, reason,
+      resolve({ timedOut: false, allSettled: !active.length && !question, activeDelegations, reason,
         ...(reason === 'delegations_idle' ? { idleDelegations: activeDelegations } : {}) })
     })
     const wakingInputs = (hasOpenDelegations: boolean) => [...(agent.inbox?.nextStep ?? []), ...inserted.values()]
@@ -234,7 +236,8 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
       const hasNative = active.length === 0 && await hasNativeSubagents(signal)
       if (done || revision !== checking) return
       for (const message of waking) seen.add(message.id)
-      if (!active.length && !hasNative) complete('all_settled', active)
+      if (waking.some(({ source }) => source.kind === 'agent-message' && 'intent' in source && source.intent === 'question')) complete('input_arrived', active, true)
+      else if (!active.length && !hasNative) complete('all_settled', active)
       else if (waking.length) complete('input_arrived', active)
     }
     const offInbox = scope.on('agent/inbox/inserted', ({ agent: recipient, message }) => {
@@ -456,7 +459,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     return turn.openTurnStartSeq === null ? null : { live, turn: turn.lastTurn }
   }
 
-  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice for acknowledgments, FYIs or progress updates that require no action and do not wake the recipient. Omitted intent defaults to assign for direct reports and question for other neighbors.',
+  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice for non-actionable peer or downward FYIs and nonblocking progress. Finish your turn for automatic delivery to your parent, skipping a final notice. Omitted intent defaults to assign for direct reports and question for other neighbors.',
     async (args, { seats, self }, exec) => {
       const { parent, siblings, children } = projectNeighborhood(seats, seatId)
       const toSeatId = resolveAddress(args.agent, parent ? [parent, ...siblings, ...children] : children)
