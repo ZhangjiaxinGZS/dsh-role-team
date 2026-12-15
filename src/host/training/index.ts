@@ -3,7 +3,8 @@ import { mkdtemp, rmdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { directory } from '../role-store/files.js'
 import { z } from 'zod'
-import { experienceDiff, roleDiff, trainingReceipt, type TrainingReceipt } from '../../shared/role-diff.js'
+import { deletedExperienceDiff, experienceDiff, roleDiff, trainingReceipt, trainingRecordType, type TrainingReceipt } from '../../shared/role-diff.js'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -30,6 +31,7 @@ const inputs = [
   }),
   z.strictObject({ body: text, ...memoryWriteFields.shape }),
   z.strictObject({ memoryId: fileId, body: text, ...memoryWriteFields.shape }),
+  z.strictObject({ memoryId: fileId }),
 ] as const
 function saved(result: EditResult) {
   if (!result.ok)
@@ -218,7 +220,7 @@ export class TrainingRuntime {
     }
     const revision = saved(result).status.publishedRevision!
     if (result.unchanged) return { id: ref.memoryId, receipt: undefined }
-    const receipt: TrainingReceipt = { kind: 'role-team-change', revision,
+    const receipt: TrainingReceipt = { kind: 'role-team-change', revision, memoryId: ref.memoryId,
       ...experienceDiff(undefined, { ...meta, body: content }) }
     return { id: ref.memoryId, receipt }
   }
@@ -232,6 +234,20 @@ export class TrainingRuntime {
         : undefined
     }
     let snapshot = await loadSnapshot()
+    const readPublishedExperience = async (memoryId: string, changed: string) => {
+      const known = snapshot?.memories.find(m => m.meta.id === memoryId)
+      if (!known) throw new Error('Unknown published experience for this role')
+      // Other tools in this turn may publish unrelated edits. Check only the target
+      // against the coaching snapshot, then use its exact hash for the final write.
+      const file = await this.roles.readDocument({ ...ref, memoryId })
+      const current = file && parseMarkdown(file.text, memoryMeta, memoryId, 'memory.md')
+      if (!file || !current || current.body !== known.body
+        || current.meta.title !== known.meta.title || current.meta.when !== known.meta.when) {
+        snapshot = await loadSnapshot()
+        throw new Error(changed)
+      }
+      return { current, file }
+    }
     const presets = this.native.ctx.get('permissionPresets')
     if (row.initializing && presets) {
       const previous = this.current(row.roleId).at(-1)
@@ -252,6 +268,7 @@ export class TrainingRuntime {
           ? 'Reply in English. In this private coaching chat, update your own role with update_role when learning a lasting responsibility or preference. Preserve unrelated settings. Keep the current role name unless the user explicitly requests a rename. Use remember_experience for reusable lessons and revise_experience to correct a saved lesson. Confirm saved changes in one or two short sentences. Keep one-off requests and team-specific details out of the role profile.'
           : '请用中文回复。在这次一对一培养中，学到持久的职责或偏好时，用 update_role 直接更新自己的角色设定，保留其他设定。只有用户明确要求改名才传 name，不要使用 lead、root 等系统名称。值得复用的经验用 remember_experience 记住，纠正已有经验用 revise_experience。保存成功后用一两句话确认即可。临时要求和团队专属细节留在本次对话或关联团队。',
         reviewPrompt(),
+        guidance.delete_experience,
         guidance.preservation,
         guidance.origin,
         guidance.memory,
@@ -267,18 +284,22 @@ export class TrainingRuntime {
     trainingTools.forEach((name, i) =>
       scope.tools.register({
         name,
-        description: [guidance[name], guidance.origin, name === 'update_role' ? guidance.preservation : guidance.memory]
-          .filter(Boolean).join(' '),
+        description: [
+          guidance[name], guidance.origin,
+          name === 'update_role' ? guidance.preservation : name !== 'delete_experience' && guidance.memory,
+        ].filter(Boolean).join(' '),
         // Zod also attaches a non-enumerable ~standard validator. PTC accepts only JSON data.
         parameters: { ...z.toJSONSchema(inputs[i]) },
         output: {
           schema: { oneOf: [{ type: 'object', properties: {
-            kind: { type: 'string', const: 'role-team-change' }, revision: { type: 'integer' },
+            kind: { type: 'string', const: 'role-team-change' }, revision: { type: 'integer' }, memoryId: { type: 'string' },
             summary: { type: 'object' }, changes: { type: 'array', items: { type: 'object' } },
           }, required: ['kind', 'revision', 'summary', 'changes'] }, { type: 'null' }] },
-          render: (_args, value) => [{ type: 'text', text: value === null
-            ? (row.locale === 'en' ? 'Already saved.' : '已保存，无新改动。')
-            : trainingReceipt.parse(value).summary[row.locale ?? 'zh'] }],
+          render: (_args, value) => {
+            if (value === null) return [{ type: 'text', text: locale === 'en' ? 'Already saved.' : '已保存，无新改动。' }]
+            const { summary, memoryId } = trainingReceipt.parse(value)
+            return [{ type: 'text', text: summary[locale] + (memoryId ? ' [' + memoryId + ']' : '') }]
+          },
           presentationMeta: (_args, value) => value,
         },
         execute: async (args, exec) => {
@@ -320,22 +341,23 @@ export class TrainingRuntime {
             const diff = roleDiff(previous, parseMarkdown(next, roleMeta, row.roleId, 'role.md'))
             if (!result.unchanged && diff.changes.length) receipt = { kind: 'role-team-change', revision: status.publishedRevision!,
               summary: diff.summary, changes: diff.changes }
+          } else if (name === 'delete_experience') {
+            const { memoryId } = inputs[3].parse(args)
+            const changed = 'The experience changed. Review the latest experience and confirm deletion again.'
+            const { current, file } = await readPublishedExperience(memoryId, changed)
+            const result = await this.roles.deleteDocument({ ...ref, memoryId, expectedHash: file.hash })
+            if (!result.ok && result.code === 'conflict') {
+              snapshot = await loadSnapshot()
+              throw new Error(changed)
+            }
+            const { status } = saved(result)
+            receipt = { kind: 'role-team-change', revision: status.publishedRevision!,
+              ...deletedExperienceDiff({ ...current.meta, body: current.body }) }
           } else if (name === 'revise_experience') {
             const { memoryId, title, body, when } = inputs[2].parse(args)
-            const known = snapshot?.memories.find((m) => m.meta.id === memoryId)
-            if (!known) throw new Error('Unknown published experience for this role')
-            const file = await this.roles.readDocument({ ...ref, memoryId })
-            const current = file && parseMarkdown(file.text, memoryMeta, memoryId, 'memory.md')
-            if (
-              !file ||
-              !current ||
-              current.body !== known.body ||
-              current.meta.title !== known.meta.title ||
-              current.meta.when !== known.meta.when
-            ) {
-              snapshot = await loadSnapshot()
-              throw new Error('The experience changed. Check the updated role profile before editing.')
-            }
+            const { current, file } = await readPublishedExperience(
+              memoryId, 'The experience changed. Check the updated role profile before editing.',
+            )
             const meta = { ...current.meta, title, when, load: 'on_demand' as const }
             const result = await this.roles.saveDocumentWithOutcome({
               ...ref, memoryId, expectedHash: file.hash, text: serializeMarkdown(meta, body),
@@ -347,6 +369,9 @@ export class TrainingRuntime {
             const { body, title, when } = inputs[1].parse(args)
             receipt = (await this.saveExperience(row.roleId, body, title, when)).receipt
           }
+          if (receipt) appendPluginRecord(agent.session, trainingRecordType, {
+            callId: exec.callId ?? 'rt-' + receipt.revision, receipt,
+          })
           snapshot = await loadSnapshot()
           return receipt ?? null
         },

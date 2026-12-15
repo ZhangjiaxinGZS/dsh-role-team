@@ -9,15 +9,26 @@ const hunk = z.strictObject({ start: z.number(), lines: z.array(z.string()) })
 const fieldChange = z.strictObject({ field, hunks: z.array(hunk) })
 export type FieldChange = z.infer<typeof fieldChange>
 const memoryChange = z.strictObject({
-  field: z.enum(['newExperience', 'revisedExperience']),
+  field: z.enum(['newExperience', 'revisedExperience', 'deletedExperience']),
   title: z.string(), body: z.string(), hunks: z.array(hunk).optional(), titleHunks: z.array(hunk).optional(),
   routingHunks: z.array(hunk).optional(),
 })
 export const trainingReceipt = z.strictObject({
   kind: z.literal('role-team-change'), revision: z.number().int().positive(),
-  summary: bilingual, changes: z.array(z.union([fieldChange, memoryChange])),
+  memoryId: z.string().optional(), summary: bilingual, changes: z.array(z.union([fieldChange, memoryChange])),
 })
 export type TrainingReceipt = z.infer<typeof trainingReceipt>
+
+// Only built-in events may be required by the DSH persistence reader.
+// Plugin records carry ignorable: true so a cold open also works without this plugin.
+export const trainingRecordType = 'plugin:role-team/training-change'
+export const trainingRecord = z.strictObject({ callId: z.string().min(1), receipt: trainingReceipt })
+declare module '@deepseek-ai/dsh-session/types' {
+  interface PluginRecordMap {
+    [trainingRecordType]: z.infer<typeof trainingRecord>
+  }
+}
+
 const labels = {
   name: ['name', '名称'], summary: ['duty summary', '职责简介'], body: ['instructions', '正文'],
   defaultModel: ['default model', '默认模型'], defaultPermission: ['default permissions', '默认权限'],
@@ -58,15 +69,27 @@ function linePatch(before: string, after: string) {
 }
 
 type Experience = Pick<MemoryMeta, 'title' | 'when'> & { body: string }
+function hunksFor(from: string, to: string) {
+  // Compare visible lines. Appending to a note without a final newline still leaves its last line intact.
+  const terminated = (s: string) => s && !s.endsWith('\n') ? s + '\n' : s
+  return linePatch(terminated(from), terminated(to)).map(({ start, lines }) => ({ start, lines }))
+}
+const trigger = (entry?: Experience) => entry?.when ? 'when: ' + entry.when : ''
+
+export function deletedExperienceDiff(before: Experience) {
+  const { title, body } = before
+  const hunks = hunksFor(body, '')
+  const removed = hunks.reduce((n, h) => n + h.lines.length, 0)
+  return {
+    summary: { en: 'Deleted experience “' + title + '” (-' + removed + ' lines)',
+      zh: '删除经验「' + title + '」 (-' + removed + ' 行)' },
+    changes: [{ field: 'deletedExperience', title, body, hunks, routingHunks: hunksFor(trigger(before), '') }],
+  } satisfies Pick<TrainingReceipt, 'summary' | 'changes'>
+}
+
 export function experienceDiff(before: Experience | undefined, after: Experience) {
-  const hunksFor = (from: string, to: string) => {
-    // Compare visible lines. Appending to a note without a final newline still leaves its last line intact.
-    const terminated = (s: string) => s && !s.endsWith('\n') ? s + '\n' : s
-    return linePatch(terminated(from), terminated(to)).map(({ start, lines }) => ({ start, lines }))
-  }
   const hunks = hunksFor(before?.body ?? '', after.body)
   const titleHunks = before && before.title !== after.title ? hunksFor(before.title, after.title) : undefined
-  const trigger = (entry?: Experience) => entry?.when ? 'when: ' + entry.when : ''
   const routingHunks = hunksFor(trigger(before), trigger(after))
   let added = 0, removed = 0
   for (const { lines } of hunks) for (const line of lines) {

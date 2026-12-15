@@ -3,7 +3,8 @@ import type { Labels, Ui } from '../ui.js'
 
 export const fieldLabels = { name: 'name', body: 'body', summary: 'duty', defaultModel: 'defaultModel',
   defaultPermission: 'defaultPermission', otherSettings: 'otherSettings',
-  newExperience: 'newExperience', revisedExperience: 'revisedExperience' } as const satisfies Record<string, Labels>
+  newExperience: 'newExperience', revisedExperience: 'revisedExperience',
+  deletedExperience: 'deletedExperience' } as const satisfies Record<string, Labels>
 
 export function DiffLines({ hunks }: Pick<FieldChange, 'hunks'>) {
   return <div className="rt-diff-lines">{hunks.map((h, i) =>
