@@ -36,6 +36,8 @@ import {
   type GenerateOptions,
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
+import { trainingRecord, trainingRecordType } from '../src/shared/role-diff.js'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as Json from '@deepseek-ai/dsh-storage-json'
@@ -401,7 +403,7 @@ it('saves coaching changes and only shares the role profile across teams', async
     request(id)
       .tools?.map((t) => t.name)
       .sort(),
-  ).toEqual(expect.arrayContaining(['remember_experience', 'revise_experience', 'update_role']))
+  ).toEqual(expect.arrayContaining(['remember_experience', 'revise_experience', 'delete_experience', 'update_role']))
   expect(await tool(id, 'update_role', { name: 'Editor', body: 'confirmed-rule' })).toMatchObject({
     isError: false,
   })
@@ -429,6 +431,10 @@ it.each(['en', 'zh'] as const)('gives the coach and its writers the %s source bo
     ? /project, team or personal conventions.*tested lessons.*Skip common knowledge.*exceptions explicitly required by the task or user.*setting, object or entry point, supporting evidence.*warning sign.*recheck.*unverified.*revise_experience/
     : /项目、团队或个人专属口径.*实测教训.*略去常识.*适用条件.*明确要求时的例外.*场景、对象或入口、可核对依据.*异常信号及复核时机.*待验证.*revise_experience/
   const preservation = locale === 'en' ? /replaces the entire role body.*core responsibilities/ : /整体替换角色正文.*核心职责/
+  const deletion = locale === 'en' ? /delete_experience.*user explicitly asks.*Never remove other lessons/
+    : /仅当用户明确要求.*delete_experience.*不得擅自删除其他经验/
+  expect(promptText).toMatch(deletion)
+  expect(agent.ctx.tools.get('delete_experience', agent)!.description).toMatch(deletion)
   expect(promptText).toMatch(preservation)
   expect(promptText).toMatch(origin)
   expect(promptText).toMatch(memory)
@@ -443,6 +449,66 @@ it.each(['en', 'zh'] as const)('gives the coach and its writers the %s source bo
     } else expect(description).toMatch(memory)
   }
   expect(model.requests).toHaveLength(0)
+})
+
+it('returns the new memory ID and journals only successful published changes, including deletion', async () => {
+  const { sessionId } = await service.createTraining({ roleId, mode: 'coach', locale: 'en' })
+  const events: SessionEvent[] = []
+  ctx.on('session/event', (session, event) => {
+    if (session.id === sessionId && pluginRecordOf(event)?.type === trainingRecordType) events.push(event)
+  })
+  const body = 'Check the page.\nCheck the date.'
+  const saved = await tool(sessionId, 'remember_experience', { ...memoryFields, body })
+  const [memoryId] = await service.listMemories(roleId)
+  expect(saved.content).toEqual([{ type: 'text', text: expect.stringContaining('[' + memoryId + ']') }])
+  expect(saved.meta).toMatchObject({ memoryId })
+  await tool(sessionId, 'remember_experience', { ...memoryFields, body })
+  for (const args of [{ memoryId: 'absent' }, { memoryId, roleId }, { memoryId: '../unsafe' }])
+    expect(await tool(sessionId, 'delete_experience', args)).toMatchObject({ isError: true })
+  expect(await service.listMemories(roleId)).toEqual([memoryId])
+  expect(events).toHaveLength(1)
+  const deleted = await tool(sessionId, 'delete_experience', { memoryId })
+  expect(deleted).toMatchObject({ isError: false, meta: { revision: 3,
+    changes: [{ field: 'deletedExperience', title: memoryFields.title, body,
+      hunks: [{ lines: ['-Check the page.', '-Check the date.'] }],
+      routingHunks: [{ lines: ['-when: Checking fixtures'] }] }] } })
+  expect(events.map(event => event.data)).toEqual([
+    { callId: expect.any(String), receipt: saved.meta },
+    { callId: expect.any(String), receipt: deleted.meta },
+  ])
+  expect(await service.listMemories(roleId)).toEqual([])
+  expect((await service.readSnapshot(roleId, 3)).memories).toEqual([])
+  expect((await service.readSnapshot(roleId, 2)).memories).toHaveLength(1)
+  expect(await tool(sessionId, 'delete_experience', { memoryId })).toMatchObject({ isError: true })
+  expect(events).toHaveLength(2)
+})
+
+it.each(['before', 'during'])('rejects an external change %s deletion and refreshes the published lesson', async timing => {
+  const { sessionId } = await service.createTraining({ roleId, mode: 'coach' })
+  await tool(sessionId, 'remember_experience', { ...memoryFields, body: 'Original lesson' })
+  const [memoryId] = await service.listMemories(roleId)
+  const ref = { roleId, memoryId }
+  const file = (await service.readDocument(ref))!
+  const path = join(folder, 'roles', roleId, 'memories', memoryId + '.md')
+  const edit = () => writeFile(path, file.text.replace('Original lesson', 'Externally edited lesson'))
+  if (timing === 'before') await edit()
+  else {
+    const store = service['roles']
+    const remove = store.deleteDocument.bind(store)
+    vi.spyOn(store, 'deleteDocument').mockImplementationOnce(async request => {
+      expect(request.expectedHash).toBe(file.hash)
+      await edit()
+      return remove(request)
+    })
+  }
+  const refused = await tool(sessionId, 'delete_experience', { memoryId })
+  expect(refused.isError).toBe(true)
+  expect(JSON.stringify(refused.content)).toContain('confirm deletion again')
+  expect((await service.readDocument(ref))?.text).toContain('Externally edited lesson')
+  const agent = ctx.agents.get(sessionId as SessionId)!
+  const prompt = await agent.ctx.systemPrompt.assemble({ scope: agent })
+  expect(prompt.sections.find(s => s.name === 'role-team-role')?.text).toContain('Externally edited lesson')
+  expect(await tool(sessionId, 'delete_experience', { memoryId })).toMatchObject({ isError: false })
 })
 
 it('S7 persists a scoped signature exception and its warning sign through the coaching tool', async () => {
@@ -1403,8 +1469,92 @@ it('executes all coaching tools in the native PTC Node runtime and records succe
     changes: [{ field: 'revisedExperience', title: 'Sources', body: 'Prefer original sources.',
       titleHunks: [{ lines: ['-Verify every source.', '+Sources'] }],
       hunks: [{ lines: ['-Verify every source.', '+Prefer original sources.'] }] }] })
+  expect(events.filter(e => pluginRecordOf(e)?.type === trainingRecordType).map(e => trainingRecord.parse(e.data).receipt))
+    .toEqual(calls.slice(0, 3).map(call => call.meta))
   expect(calls.at(-1)?.arguments).toMatchObject({ name: 'lead' })
   expect(JSON.stringify(calls.at(-1)?.content)).toContain('系统名称')
+
+  model.program = 'await tools.delete_experience({ memoryId: ' + JSON.stringify(memoryId) + ' })'
+  await prompt(id, 'Delete the saved Sources lesson')
+  expect(await service.listMemories(roleId)).toEqual([])
+  const live = events.filter(e => pluginRecordOf(e)?.type === trainingRecordType)
+  expect(live).toHaveLength(4)
+  expect(trainingRecord.parse(live.at(-1)?.data).receipt.changes).toMatchObject([{ field: 'deletedExperience', title: 'Sources' }])
+  expect(await reopenTrainingChanges(id)).toEqual(live)
+})
+
+async function reopenTrainingChanges(id: SessionId) {
+  await ctx.fiber.dispose()
+  await boot()
+  const reader = await ctx.sessionPersistence.open(id, 'read')
+  try {
+    return (await reader.read()).events.filter(e => pluginRecordOf(e)?.type === trainingRecordType)
+  } finally {
+    await reader.close()
+  }
+}
+
+it('deletes two different drafts in one parallel PTC turn and reopens both receipts', async () => {
+  await installReviewTestPtc()
+  const drafts = ['First draft', 'Second draft']
+  for (const title of drafts) await service.rememberExperience({ roleId, ...routing, title, body: title })
+  const ids = await service.listMemories(roleId)
+  expect(ids).toHaveLength(2)
+  const { sessionId } = await service.createTraining({ roleId, mode: 'coach' })
+  const id = sessionId as SessionId
+  const result = await ctx.sessionController.resolveAgent(id)
+  if ('error' in result) throw result.error
+  await ctx.agentPresets.select(result.agent, 'ptc')
+  const events: SessionEvent[] = []
+  ctx.on('session/event', (session, event) => {
+    if (session.id === id) events.push(event)
+  })
+  model.program = 'await Promise.all(' + JSON.stringify(ids) + '.map(memoryId => tools.delete_experience({ memoryId })))'
+  await prompt(id, 'Delete both obsolete drafts.')
+  expect(events.filter(e => e.type === 'turn/start')).toHaveLength(1)
+  const calls = events.filter(e => e.type === 'tool/ptc-dispatch').map(e => e.data)
+  expect(calls.map(c => [c.name, c.isError])).toEqual([['delete_experience', false], ['delete_experience', false]])
+  expect(await service.listMemories(roleId)).toEqual([])
+  const live = events.filter(e => pluginRecordOf(e)?.type === trainingRecordType)
+  const records = live.map(e => trainingRecord.parse(e.data))
+  expect(records).toHaveLength(2)
+  expect(new Set(records.map(r => r.callId)).size).toBe(2)
+  expect(records.map(r => r.receipt.revision).sort()).toEqual([4, 5])
+  expect(records.flatMap(r => r.receipt.changes)).toEqual(expect.arrayContaining(
+    drafts.map(title => expect.objectContaining({ field: 'deletedExperience', title, body: title })),
+  ))
+  expect(await reopenTrainingChanges(id)).toEqual(live)
+})
+
+it('finishes overlapping native deletions even when the first publishes before the second reads', async () => {
+  const { sessionId } = await service.createTraining({ roleId, mode: 'coach' })
+  for (const body of ['Draft A', 'Draft B']) await tool(sessionId, 'remember_experience', { ...memoryFields, body })
+  const [first, second] = await service.listMemories(roleId)
+  const store = service['roles']
+  const read = store.readDocument.bind(store)
+  const committed = Promise.withResolvers<void>()
+  vi.spyOn(store, 'readDocument').mockImplementation(async ref => {
+    if (ref.memoryId === second) await committed.promise
+    return read(ref)
+  })
+  const results = await Promise.all([
+    tool(sessionId, 'delete_experience', { memoryId: first }).finally(committed.resolve),
+    tool(sessionId, 'delete_experience', { memoryId: second }),
+  ])
+  expect(results.map(result => result.isError)).toEqual([false, false])
+  expect(await service.listMemories(roleId)).toEqual([])
+})
+
+it('keeps a published lesson deletable across an unrelated role edit', async () => {
+  const { sessionId } = await service.createTraining({ roleId, mode: 'coach' })
+  await tool(sessionId, 'remember_experience', { ...memoryFields, body: 'Retire this note' })
+  const [memoryId] = await service.listMemories(roleId)
+  const original = (await service.readDocument({ roleId }))!
+  const text = role('Updated independently')
+  expect(await service.saveDocument({ roleId, expectedHash: original.hash, text })).toMatchObject({ ok: true })
+  expect(await tool(sessionId, 'delete_experience', { memoryId })).toMatchObject({ isError: false })
+  expect(await service.listMemories(roleId)).toEqual([])
+  expect((await service.readDocument({ roleId }))?.text).toBe(text)
 })
 
 it('shows a published rename immediately and falls back to the stored seat name after deletion', async () => {

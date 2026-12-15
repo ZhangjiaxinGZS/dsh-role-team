@@ -95,7 +95,7 @@ function history(turn: number, events: Entry[], mode: 'live' | 'replay' = 'repla
   )
   const rows: Entry[] = [['turn/start', { turn }], ['step/start', { turn, step: 1 }], ...events,
     ['turn/end', { turn, reason: { kind: 'completed' } }]]
-  const entries = rows.map(([type, data], seq) => ({ type: 'event', event: { type, data, seq: seq + 1, time: seq + 1, ...(type === 'tool/result' && { surfaceOp: 'append' }) } }) as SessionEventLikeEntry)
+  const entries = rows.map(([type, data], seq) => ({ type: 'event', event: { type, data, seq: seq + 1, time: seq + 1, ...(type === 'tool/result' && { surfaceOp: 'append' }), ...(type.startsWith('plugin:') && { ignorable: true }) } }) as SessionEventLikeEntry)
   assembler.replaceWindow(mode === 'live' ? [] : entries, false)
   assembler.activateTarget('chat')
   if (mode === 'live') {
@@ -184,9 +184,10 @@ it('recovers a self-contained historical settlement and ignores unfinished calls
 })
 
 it('renders signed body and title edits, all-added lines, and verbatim historical receipts', () => {
+  let revision = 0
   const change = (callId: string, field: string, data: object) => result(
     field === 'newExperience' ? 'remember_experience' : 'revise_experience', {}, '', {
-      callId, meta: { kind: 'role-team-change', revision: 4, summary: { en: 'Saved', zh: '已保存' },
+      callId, meta: { kind: 'role-team-change', revision: ++revision, summary: { en: 'Saved', zh: '已保存' },
         changes: [{ field, title: callId, body: 'Archived body', ...data }] },
     })
   render(<TrainingChangeCard t={t} receipts={trainingChanges([
@@ -216,4 +217,97 @@ it('M3 shows saved routing changes even when the experience body is unchanged', 
   expect(screen.getByText('+when: Filing a claim').dataset.sign).toBe('+')
   expect(screen.getByText(en.ui.memoryWhen)).toBeTruthy()
   expect(screen.queryByText(/load:|on_demand|Loading settings/)).toBeNull()
+})
+
+function mirrored(id: string, tool: string, input: object, text: string, failed = false): Entry[] {
+  return [
+    ['tool/call', { turn: 8, step: 1, callId: id, name: 'agy_tool',
+      arguments: JSON.stringify({ run: 'rt-training-bdd61fea', step: 1, tool, input }) }],
+    ['tool/result', { turn: 8, step: 1, message: {
+      role: 'tool', source: { kind: 'tool', callId: id }, isError: failed, content: [{ type: 'text', text }],
+    } }],
+  ]
+}
+
+const removal = { kind: 'role-team-change', revision: 12,
+  summary: { zh: '删除经验「Forms」 (-1 行)', en: 'Deleted experience “Forms” (-1 lines)' },
+  changes: [{ field: 'deletedExperience', title: 'Forms', body: 'Old lesson',
+    hunks: [{ start: 1, lines: ['-Old lesson'] }], routingHunks: [{ start: 1, lines: ['-when: Filing'] }] }] }
+
+it.each(['live', 'replay'] as const)('binds a durable change without a tool result to its own turn (%s)', mode => {
+  const { snapshot, otherTurn } = history(8, [
+    ['plugin:role-team/training-change', { callId: 'rt-12', receipt: removal }],
+    ['plugin:role-team/training-change', { callId: 'invalid', receipt: { ...removal, changes: [] } }],
+  ], mode)
+  expect(snapshot.nodes.turnDataSource(8, 'role-team-training-change').getSnapshot()).toHaveLength(1)
+  const card = within(screen.getByRole('region'))
+  expect(card.getByText('v12')).toBeTruthy()
+  expect(card.getByText(en.ui.deletedExperience, { selector: 'b' })).toBeTruthy()
+  expect(card.getByText('Forms')).toBeTruthy()
+  expect(card.getByText('-Old lesson')).toBeTruthy()
+  expect(card.getByText('-when: Filing')).toBeTruthy()
+  otherTurn()
+  expect(screen.queryByRole('region')).toBeNull()
+})
+
+it.each(['live', 'replay'] as const)('deduplicates the same write across session, native, PTC and AGY (%s)', mode => {
+  history(8, [
+    ['tool/call', { turn: 8, step: 1, callId: 'native', name: 'delete_experience', arguments: '{"memoryId":"forms"}' }],
+    ['plugin:role-team/training-change', { callId: 'native', receipt: removal }],
+    ['tool/result', { turn: 8, step: 1, meta: removal, message: { role: 'tool',
+      source: { kind: 'tool', callId: 'native' }, content: [{ type: 'text', text: removal.summary.zh }] } }],
+    ...dispatch('bridge', 1, 'delete_experience', { memoryId: 'forms' }, {
+      meta: { ...removal, changes: [{ field: 'deletedExperience', title: 'Partial', body: 'Old lesson' }] },
+    }),
+    ...mirrored('agy-call', 'delete_experience', { memoryId: 'forms' }, removal.summary.zh),
+  ], mode)
+  const card = screen.getByRole('region')
+  expect(card.querySelectorAll('details')).toHaveLength(1)
+  expect(card.textContent).toContain('-Old lesson')
+  expect(card.textContent).not.toContain('Partial')
+})
+
+it('accepts an unprefixed receipt from an older client and rejects malformed record data', () => {
+  history(8, [
+    ['role-team/training-change', { callId: 'legacy', receipt: removal }],
+    ['plugin:role-team/training-change', { receipt: { ...removal, revision: 99 } }],
+  ])
+  const card = screen.getByRole('region')
+  expect(card.querySelectorAll('details')).toHaveLength(1)
+  expect(card.textContent).not.toContain('v99')
+})
+
+it('recovers historical AGY confirmations in either language using paired call IDs and inputs', () => {
+  history(8, [
+    ...mirrored('a', 'update_role', { name: 'Unchanged', body: 'New instructions' }, '更新正文 (+1/-0 行)'),
+    ...mirrored('b', 'update_role', { name: 'Reviewer', summary: 'Review', body: 'Not edited' }, '更新名称；更新职责简介'),
+    ...mirrored('c', 'remember_experience', { title: 'First', body: 'Saved lesson' }, '新增经验 (+1/-0 行) [note-123]'),
+    ...mirrored('d', 'revise_experience', { body: 'Changed lesson' }, 'Revised experience (+1/-1 lines)'),
+    ...mirrored('e', 'delete_experience', { memoryId: 'forms' }, removal.summary.en),
+    ...mirrored('f', 'update_role', { body: 'Archived' }, '已保存「Editor」的角色设定。'),
+  ])
+  const card = screen.getByRole('region')
+  expect(card.querySelectorAll('details')).toHaveLength(7)
+  for (const value of ['New instructions', 'Reviewer', 'Review', 'Saved lesson', 'Changed lesson', 'Forms', 'Archived'])
+    expect(card.textContent).toContain(value)
+  expect(card.textContent).not.toMatch(/Unchanged|Not edited/)
+})
+
+it('rejects broken arguments, failed, unrelated, unpaired and no-op mirror calls', () => {
+  const args = { body: 'Do not show' }
+  const bad = mirrored('broken', 'remember_experience', args, 'Added experience')
+  bad[0][1].arguments = '{'
+  history(8, [
+    ...bad,
+    ...mirrored('wrong', 'other', args, '新增经验'),
+    ...mirrored('mismatch', 'update_role', args, '新增经验'),
+    ...mirrored('failed-text', 'remember_experience', args, '新增经验失败'),
+    ...mirrored('failed', 'remember_experience', args, 'Added experience', true),
+    ...mirrored('error', 'remember_experience', args, 'Error: Added experience'),
+    ...mirrored('no', 'update_role', args, '已保存，无新改动。'),
+    ...mirrored('nothing', 'update_role', args, 'Already saved.'),
+    mirrored('call', 'update_role', args, '')[0],
+    mirrored('other-id', 'update_role', args, 'Updated instructions')[1],
+  ])
+  expect(screen.queryByRole('region')).toBeNull()
 })

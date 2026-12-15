@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+- Target DeepSeek Harness 0.3.0-rc.2.
+- Allow explicit deletion of a saved experience in coaching. Show the title before manual deletion and return the memory ID when saving a lesson.
+- Record coaching changes in session events so native, PTC and bridged calls share one change card. Recover confirmed changes from older AGY sessions.
+
 ## [0.6.0-rc.1] - 2026-12-14
 
 - Target DeepSeek Harness 0.3.0-rc.1 and align the Cordis and Schemastery peer dependencies with the RC host. Keep plugin 0.6.0-alpha.1 on DSH 0.3.0-alpha.1.

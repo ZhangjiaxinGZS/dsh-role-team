@@ -10,6 +10,7 @@ afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(
 it.each([
   [`v${next}`, next, true],
   [next + '-beta.12', next + '-beta.12', true],
+  ['0.6.0-rc.1', '0.6.0-rc.1', false],
   ['0.6.0-beta.12', '0.6.0-beta.12', false],
   [pkg.version, pkg.version, false],
   [pkg.version + '+build.7', pkg.version + '+build.7', false],

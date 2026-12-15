@@ -96,7 +96,7 @@ export function Documents({
 }) {
   const { call, t } = useUi()
   const [version, refresh] = useState(0)
-  const [entry, setEntry] = useState<{ id: string; file: FileContents; remove: boolean }>()
+  const [entry, setEntry] = useState<{ id: string; meta: MemoryMeta; file: FileContents; remove: boolean }>()
   const localGuard = useRef<ProfileGuard['current']>(null)
   const profileGuard = guard ?? localGuard
   const [panel, setPanel] = useState<{ mode: 'read' } | { mode: 'edit'; initial: FileContents | null } | { mode: 'history'; hash: string }>({ mode: 'read' })
@@ -298,7 +298,7 @@ export function Documents({
       {entry &&
         (entry.remove ? (
           <Modal title={t('deleteMemory')} locked={action.busy} close={() => setEntry(undefined)}>
-            <p>{t('deleteHint')}</p>
+            <p>{t('deleteHint')} <strong>{entry.meta.title}</strong></p>
             <Notice>{action.error}</Notice>
             <button
               disabled={action.busy}

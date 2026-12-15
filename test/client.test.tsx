@@ -3301,6 +3301,12 @@ it('edits legacy memory with just a title and a trigger, without a load selector
   })
   harness(call).mount(<Documents roleId="editor" revision={1} changed={() => {}} />)
   await screen.findByText('Sign here')
+  fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · ' + meta.title }))
+  fireEvent.click(await screen.findByText(en.ui.deleteMemory, { selector: '[role="menuitem"]' }))
+  const confirm = within(screen.getByRole('dialog', { name: en.ui.deleteMemory }))
+  expect(confirm.getByText(meta.title)).toBeTruthy()
+  fireEvent.click(confirm.getByRole('button', { name: en.ui.close }))
+  expect(call.mock.calls.some(([method]) => method === 'deleteDocument')).toBe(false)
   const open = async () => {
     fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · ' + meta.title }))
     fireEvent.click(await screen.findByText(en.ui.edit, { selector: '[role="menuitem"]' }))

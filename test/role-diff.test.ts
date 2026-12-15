@@ -1,7 +1,17 @@
 import { expect, it } from 'vitest'
-import { experienceDiff, roleDiff } from '../src/shared/role-diff.js'
+import { deletedExperienceDiff, experienceDiff, roleDiff } from '../src/shared/role-diff.js'
 
 const meta = { id: 'editor', name: 'Editor' }
+
+it('records the removed title, body and trigger without adding a blank line', () => {
+  const before = { title: 'Forms', when: 'Filing', body: 'one\ntwo\n' }
+  expect(deletedExperienceDiff(before)).toMatchObject({
+    summary: { zh: '删除经验「Forms」 (-2 行)', en: 'Deleted experience “Forms” (-2 lines)' },
+    changes: [{ field: 'deletedExperience', title: 'Forms', body: before.body,
+      hunks: [{ lines: ['-one', '-two'] }], routingHunks: [{ lines: ['-when: Filing'] }] }],
+  })
+  expect(deletedExperienceDiff({ title: 'Old', body: 'one' }).changes[0].routingHunks).toEqual([])
+})
 
 it('reports sections, compact disjoint hunks and independent line counts in both languages', () => {
   const base = '## Existing\nold\n' + 'keep\n'.repeat(12)

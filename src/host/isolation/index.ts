@@ -10,7 +10,7 @@ import { scopeParentOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 
-export const trainingTools = ['update_role', 'remember_experience', 'revise_experience'] as const
+export const trainingTools = ['update_role', 'remember_experience', 'revise_experience', 'delete_experience'] as const
 
 function inside(base: string, target: string) {
   const tail = relative(base, target)

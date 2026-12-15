@@ -26,6 +26,7 @@ export function TrainingChangeCard({ receipts, t, language = 'en' }: Pick<Ui, 't
           <b>{t('memoryTitle')}</b><DiffLines hunks={change.titleHunks} />
         </div> : null}
         {'savedText' in change ? <div className="rt-saved-text">{change.savedText || '—'}</div>
+          : change.field === 'deletedExperience' && !change.hunks ? null
           : 'body' in change && !change.hunks ? <div className="rt-saved-text">{change.body}</div>
           : <DiffLines hunks={change.hunks ?? []} />}
       </details>
