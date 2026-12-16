@@ -556,6 +556,7 @@ it('delivers charter and parent brief independently, restores once, and withdraw
   expect(notices(a)).toHaveLength(1)
   expect(notices(b)).toHaveLength(1)
   expect(JSON.stringify(messages(b))).toContain('Group instructions')
+  expect(notices(d)).toHaveLength(0)
   expect(JSON.stringify(messages(d))).not.toContain('Top-level agreement')
   compactNotice(b, notices(b)[0].seq)
   await human(b); await human(b)
@@ -722,7 +723,7 @@ it.each(['zh', 'en'] as const)('keeps evidence, review authority and silent noti
     ? ['承接工作并掌握依据的人决定结果并负责', '只凭新证据改判', '原始事实或来源、可引用的依据、正式更正或需求变更',
       '职位、分歧、他人改判或对齐压力都不算证据', '被质询时重查依据', '支持质询就修正', '支持原结论就引用依据说明为何维持',
       '不同负责人的结果在同一共享依赖上冲突时，由共同上级依据双方证据裁决', '不同事项的结论有别不算冲突',
-      '跨分支沟通仅限真实依赖、交接或负责人主动提问', '同级或下行无需行动的知会、任务中非阻塞进度', 'intent: "notice"，不会唤醒对方', '向直属上级交差直接结束本轮自动结算，勿另发上行 notice']
+      '跨分支沟通仅限真实依赖、交接或负责人主动提问', '仅向同级或下属发送无需行动的知会、非阻塞进度', 'intent: "notice"，不会唤醒对方', '向直属上级交差直接结束本轮自动结算，禁止上行 notice']
     : ['assignee with the evidence decides and owns the result', 'Revise only with new evidence',
       'primary facts or sources, citations, formal corrections or changed requirements',
       'Rank, disagreement, others’ revisions and pressure to conform do not count', 'When challenged, recheck your sources',
@@ -730,7 +731,7 @@ it.each(['zh', 'en'] as const)('keeps evidence, review authority and silent noti
       'If owners’ results conflict on a shared dependency, their common supervisor decides based on evidence from both sides',
       'Different findings on separate items do not conflict',
       'Contact other branches only for real dependencies, handoffs or owner-initiated questions',
-      'passive peer or downward updates and non-blocking progress', 'Finish your turn to report completion to your parent automatically. Skip the extra upward notice.']
+      'only for passive updates and non-blocking progress to peers or direct reports', 'Finish your turn to report completion to your parent automatically. Never send a notice to your parent.']
   const management = locale === 'zh'
     ? ['交付完整性、格式和验收标准', '只裁决共享依赖冲突',
       '未要求复核时，不主动复核成员结论或要求对齐', '有具体反证时，附证据向负责人提问，由其决定', '严禁代改或用职位施压',
@@ -868,12 +869,14 @@ it.each(['zh', 'en'] as const)('limits charter and group brief writes to substan
     : ['only for material changes to user-facing goals, team-wide constraints or acceptance criteria, phase or direction, or key cross-group decisions',
       'Keep routine progress out']
   const group = locale === 'zh'
-    ? ['任务分工、归属边界、交付形式或交接规则实际变化时', '严禁复写其中的全局阶段、参数或红线', '不要在每轮确认时重写简报']
-    : ['group assignments, ownership, deliverable formats, or handoffs change',
-      'team-wide phases, parameters, and constraints without copying them', 'Skip routine confirmations']
+    ? ['任务分工、归属边界、交付形式、交接规则或执行要求实际变化时', '不要在每轮确认时重写简报']
+    : ['group assignments, ownership, deliverable formats, handoffs, or requirements change', 'Skip routine confirmations']
+  const translation = locale === 'zh'
+    ? ['直属下属看不到全队总纲', '本组直接相关的红线、规格文件路径、验收口径与交接约定', '勿只写“见总纲”']
+    : ['direct reports cannot see the charter', 'constraints, spec file paths, acceptance criteria and handoffs', 'Do not just write “see the charter”']
   const optional = locale === 'zh'
-    ? ['两层团队或简单任务', '只维护总纲，不要空壳双写', '多分支或确有直属交接细则时']
-    : ['a two-level team or simple task', 'maintain only the charter', 'as needed for multiple branches or specific handoffs']
+    ? ['严禁复写其中的全局阶段、参数或红线', '两层团队或简单任务', '只维护总纲，不要空壳双写', '多分支或确有直属交接细则时']
+    : ['team-wide phases, parameters, and constraints without copying them', 'a two-level team or simple task', 'maintain only the charter', 'as needed for multiple branches or specific handoffs']
   const staleRefresh = locale === 'zh' ? '派发新一波并行任务前，若简报滞后先刷新' : 'Refresh a stale brief before the next parallel batch'
   expect(delegationTemplate[locale]).toContain(staleRefresh)
   for (const policy of [{ mode: 'delegate' }, { mode: 'balanced' }, { mode: 'custom', customText: 'shared rule' }] as const) {
@@ -881,7 +884,15 @@ it.each(['zh', 'en'] as const)('limits charter and group brief writes to substan
     const supervisor = federatedPolicyRules(policy, locale, 'supervisor').text
     expect(leader).not.toContain(staleRefresh)
     for (const part of charter) expect(leader).toContain(part)
-    for (const part of optional) expect(leader).toContain(part)
+    for (const part of optional) {
+      expect(leader).toContain(part)
+      expect(supervisor).not.toContain(part)
+    }
+    for (const part of translation) {
+      expect(supervisor).toContain(part)
+      expect(leader).not.toContain(part)
+      expect(descriptions.get('update_scoped_brief')).toContain(part)
+    }
     for (const part of group) {
       expect(leader).toContain(part)
       expect(supervisor).toContain(part)

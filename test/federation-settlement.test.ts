@@ -475,13 +475,18 @@ it('settles normally after the parent answers a question in the same turn', asyn
 it.each([
   ['complete', '检查完成，已核实全部三项库存及履约条件。', '检查完成，已核实全部三项库存及履约条件。', true],
   ['progress', '正在检查', '检查完成，新结果为库存不足。', false],
-])('preserves the wake and closes the edge after a %s notice', async (_, text, body, folded) => {
+])('preserves the wake and closes the edge after a legacy %s notice', async (_, text, body, folded) => {
   await send('parent', 'a', 'assign')
-  await send('a', 'parent', 'notice', text, 'notice')
+  // An older host already delivered this upward notice. Replay its durable receipt only.
+  const rows = await ledger('deliveries')
+  rows.push({ ...rows[0], from: binding('a'), to: binding('parent'), relation: 'parent', intent: 'notice',
+    deliveryId: 'notice', textHash: federationDigest(text), requestedMode: 'inject', confirmationOrder: 2 })
+  await writeFile(join(directory, 'deliveries-' + federationDigest(run.runId) + '.json'), JSON.stringify(rows))
+  restart()
   await settle('a', 'completed', body, 1, [
     { type: 'tool/call', seq: 4, data: { name: 'send_message', callId: 'notice', arguments: JSON.stringify({ intent: 'notice', message: text }) } } as SessionEvent,
   ])
-  expect(parentModes()).toEqual(['inject', 'followup'])
+  expect(parentModes()).toEqual(['followup'])
   expect(JSON.stringify(deliveries.at(-1)!.message)).toContain(folded ? '已完成，详见本轮上行同步。' : body)
   expect((await ledger('delegations')).edges).toHaveLength(0)
 })

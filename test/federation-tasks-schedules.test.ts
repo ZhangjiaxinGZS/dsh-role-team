@@ -191,6 +191,7 @@ describe('federated task board', () => {
       [['src/api/auth.ts'], ['write scopes overlap with api']],
       [['src/apis'], []],
     ])
+    expect((await projected()).tasks.map(t => t.externalWriteConflict)).toEqual([true, false, false])
     expect((await board.managementView(run)).tasks[0]).toMatchObject({
       writeScopes: ['src/api'], writeScopeWarnings: ['write scopes overlap with auth', 'write scopes overlap with hidden'],
     })
@@ -199,7 +200,10 @@ describe('federated task board', () => {
     expect((await new TeamTaskStore(root).read(run)).tasks[1].writeScopes).toEqual(['src/api/auth.ts'])
     await board.transition(run, 'auth', 'b', 'completed', 5)
     expect((await projected()).tasks.every(t => t.writeScopeWarnings.length === 0)).toBe(true)
-    await board.editTask(run, 'api', 'a', new Set(), { writeScopes: [] }, 6)
+    expect((await projected()).tasks[0]).toHaveProperty('externalWriteConflict', true)
+    await board.transition(run, 'hidden', 'remote', 'completed', 6)
+    expect((await projected()).tasks[0]).toHaveProperty('externalWriteConflict', false)
+    await board.editTask(run, 'api', 'a', new Set(), { writeScopes: [] }, 7)
     expect((await board.managementView(run)).tasks[0]).toMatchObject({ writeScopes: [], writeScopeWarnings: [] })
 
     await writeFile(join(root, 'tasks-legacy.json'), JSON.stringify({
@@ -226,7 +230,7 @@ describe('federated task board', () => {
     const projection = () => board.projectTasksForSeat(run, 'leaf', new Set(['manager']))
     const initial = await projection()
     expect(initial.tasks).toEqual([{ taskId: 'mine', title: 'mine title', ownerSeatId: 'leaf', status: 'pending',
-      needsHandoff: false, ready: false, externalBlocked: true, blockedBy: [], writeScopes: [], writeScopeWarnings: [],
+      needsHandoff: false, ready: false, externalBlocked: true, blockedBy: [], writeScopes: [], writeScopeWarnings: [], externalWriteConflict: false,
       allowedActions: ['edit', 'set_dependencies', 'delete'] }])
     expect((await board.read(run)).tasks[2].blockedBy).toHaveLength(2)
     await expect(board.transition(run, 'mine', 'leaf', 'in_progress', 3)).rejects.toThrow(

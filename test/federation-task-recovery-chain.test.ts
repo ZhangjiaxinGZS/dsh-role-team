@@ -87,15 +87,16 @@ function tools(id: string) {
 }
 
 const gate = 'task-1', delivery = 'task-2', review = 'task-3'
+const noConflicts = { writeScopeWarnings: [], externalWriteConflict: false }
 const denied = { code: 'ADDRESS_UNAVAILABLE' }
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'task-recovery-chain-'))
   await open()
   await coordinator.createFederatedTeam({ runId, operationId: 'create', draft })
   const m = tools('M')
-  await expect(m.create('approval', 'M')).resolves.toEqual({ taskId: gate, revision: 1 })
-  await expect(m.create('publish', 'D', [gate])).resolves.toEqual({ taskId: delivery, revision: 2 })
-  await expect(m.create('review', 'X', [delivery])).resolves.toEqual({ taskId: review, revision: 3 })
+  await expect(m.create('approval', 'M')).resolves.toEqual({ taskId: gate, revision: 1, ...noConflicts })
+  await expect(m.create('publish', 'D', [gate])).resolves.toEqual({ taskId: delivery, revision: 2, ...noConflicts })
+  await expect(m.create('review', 'X', [delivery])).resolves.toEqual({ taskId: review, revision: 3, ...noConflicts })
   await m.update(gate, 'complete')
   await tools('D').update(delivery, 'claim')
   await m.update(gate, 'reopen')
@@ -241,7 +242,7 @@ it.each(['before-board', 'before-checkpoint'] as const)('fences surviving tools 
   expect((await disk()).revision).toBe(7)
   // No deferred write under old authority: X must hand off, M can now edit the returned task.
   await expect(tools('X').update(review, 'edit', { title: 'newer' })).rejects.toThrow(/requires handoff/)
-  await expect(tools('M').update(delivery, 'edit', { title: 'newer', expectedRevision: 7 })).resolves.toEqual({ revision: 8 })
+  await expect(tools('M').update(delivery, 'edit', { title: 'newer', expectedRevision: 7 })).resolves.toEqual({ revision: 8, ...noConflicts })
   const saved = await disk()
   await expect(coordinator.undoOperation(runId, reorg.operationId)).rejects.toMatchObject({ code: 'UNDO_CONFLICT' })
   expect(await disk()).toEqual(saved)

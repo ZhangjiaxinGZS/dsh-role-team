@@ -1,5 +1,5 @@
 import type { LeaderPolicy } from './index.js'
-import { charterUpdateGuidance, groupBriefUpdateGuidance, leadGroupBriefGuidance } from './federation-briefs.js'
+import { charterUpdateGuidance, groupBriefUpdateGuidance, leadGroupBriefGuidance, supervisorGroupBriefGuidance } from './federation-briefs.js'
 
 export const dispatchDeliveryRule = {
   zh: '若联系或派发工具报错、缺失或未确认送达，必须如实汇报失败，严禁宣称已通知或对方正在执行。',
@@ -58,8 +58,8 @@ export const delegationTemplate = {
 }
 
 const communicationRules = {
-  zh: '跨分支沟通仅限真实依赖、交接或负责人主动提问。无需礼貌性回复“收到”。同级或下行无需行动的知会、任务中非阻塞进度用 send_message 的 intent: "notice"，不会唤醒对方。向直属上级交差直接结束本轮自动结算，勿另发上行 notice。',
-  en: 'Contact other branches only for real dependencies, handoffs or owner-initiated questions. Skip courtesy replies. Use send_message with intent: "notice" for passive peer or downward updates and non-blocking progress. Finish your turn to report completion to your parent automatically. Skip the extra upward notice.',
+  zh: '跨分支沟通仅限真实依赖、交接或负责人主动提问。无需礼貌性回复“收到”。仅向同级或下属发送无需行动的知会、非阻塞进度时用 send_message 的 intent: "notice"，不会唤醒对方。向直属上级交差直接结束本轮自动结算，禁止上行 notice。',
+  en: 'Contact other branches only for real dependencies, handoffs or owner-initiated questions. Skip courtesy replies. Use send_message with intent: "notice" only for passive updates and non-blocking progress to peers or direct reports. Finish your turn to report completion to your parent automatically. Never send a notice to your parent.',
 }
 
 const memberRules = {
@@ -88,8 +88,8 @@ const scopedBriefRules = {
 }
 
 const supervisorRules = {
-  zh: '派单不清、缺口径或受阻时向直属上级确认。用户直接交办时可直接问用户，完成后向直属上级同步结果。并行推进职责内不依赖待回结果的工作，不重复下属工作，明确要求的独立复核除外。仅在仍缺必要结果且无事可推进时结束本轮，等待宿主 Fan-In 唤醒。此时仅暂停，不交终稿。收到新输入就重新判断依赖。收齐必要结果并完成本组验收（交付完整性、格式和验收标准）后，才向直属上级交付汇总终稿，禁止把局部完成当作最终 report。收到 delegations_pending 时按依赖继续工作或等待，勿当作通信故障重试或声称已送达。中途进展仅在团队内同步。' + scopedBriefRules.zh,
-  en: 'Ask your direct supervisor about unclear assignments, missing criteria or blockers. Clarify direct user requests with the user and report results to your supervisor. In parallel, do your own work that does not depend on pending results. Avoid duplicating delegated work except for required independent reviews. End the turn to await host Fan-In only when required results are pending and nothing can progress. Pause without a final report. Reassess dependencies on new input. Deliver the consolidated report to your supervisor only after all required results arrive and your group checks completeness, format and acceptance criteria. Never present partial progress as the final report. On delegations_pending, continue independent work or wait. Do not retry it as a delivery failure or claim delivery. Keep interim progress internal. ' + scopedBriefRules.en,
+  zh: '派单不清、缺口径或受阻时向直属上级确认。用户直接交办时可直接问用户，完成后向直属上级同步结果。并行推进职责内不依赖待回结果的工作，不重复下属工作，明确要求的独立复核除外。仅在仍缺必要结果且无事可推进时结束本轮，等待宿主 Fan-In 唤醒。此时仅暂停，不交终稿。收到新输入就重新判断依赖。收齐必要结果并完成本组验收（交付完整性、格式和验收标准）后，才向直属上级交付汇总终稿，禁止把局部完成当作最终 report。收到 delegations_pending 时按依赖继续工作或等待，勿当作通信故障重试或声称已送达。中途进展仅在团队内同步。' + scopedBriefRules.zh + supervisorGroupBriefGuidance.zh,
+  en: 'Ask your direct supervisor about unclear assignments, missing criteria or blockers. Clarify direct user requests with the user and report results to your supervisor. In parallel, do your own work that does not depend on pending results. Avoid duplicating delegated work except for required independent reviews. End the turn to await host Fan-In only when required results are pending and nothing can progress. Pause without a final report. Reassess dependencies on new input. Deliver the consolidated report to your supervisor only after all required results arrive and your group checks completeness, format and acceptance criteria. Never present partial progress as the final report. On delegations_pending, continue independent work or wait. Do not retry it as a delivery failure or claim delivery. Keep interim progress internal. ' + scopedBriefRules.en + ' ' + supervisorGroupBriefGuidance.en,
 }
 
 const supervisorDelegation = {

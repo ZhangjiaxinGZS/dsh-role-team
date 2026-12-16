@@ -394,18 +394,30 @@ it.each([undefined, 'assign', 'question', 'handoff', 'report', 'notice'] as cons
   expect(Object.hasOwn(input, 'intent')).toBe(intent !== undefined)
 })
 
-it('parks notices in every direction and only acknowledges confirmed parking', async () => {
+it('rejects upward notices and only marks confirmed idle deliveries as queued', async () => {
   const { services, send } = fixture()
-  for (const [from, agent] of [['a', 'WorkerB'], ['a', 'Manager'], ['manager', 'WorkerA']]) {
+  for (const agent of ['manager', 'Manager']) {
+    await expect(testScope(services, 'a').call('send_message', { agent, message: 'FYI', intent: 'notice' }))
+      .rejects.toThrow(/notice.*question.*end your turn|notice.*question.*结束本轮/)
+  }
+  expect(send).not.toHaveBeenCalled()
+  for (const [from, agent] of [['a', 'WorkerB'], ['manager', 'WorkerA']]) {
     const { call } = testScope(services, from)
     await expect(call('send_message', { agent, message: 'FYI', intent: 'notice' }))
-      .resolves.toMatchObject({ accepted: true, parked: true, recipientWoken: false })
+      .resolves.toMatchObject({ status: 'confirmed', accepted: true, parked: true, recipientWoken: false,
+        deliveryEffect: 'queued_without_wake' })
   }
+  const running = testScope(services)
+  running.children.set(sid('a'), { status: 'running' })
+  const live = await running.call('send_message', { agent: 'WorkerA', message: 'FYI', intent: 'notice' })
+  expect(live).toMatchObject({ status: 'confirmed', recipientWoken: false })
+  expect(live).toHaveProperty('deliveryEffect', 'queued_for_running_turn')
   expect(send.mock.calls.map(([input]) => input.mode)).toEqual(['inject', 'inject', 'inject'])
   send.mockResolvedValueOnce({ status: 'unconfirmed' })
   const result = await testScope(services).call('send_message', { agent: 'WorkerA', message: 'FYI', intent: 'notice' })
   expect(result).toMatchObject({ status: 'unconfirmed', accepted: false })
   expect(result).not.toHaveProperty('parked')
+  expect(result).not.toHaveProperty('deliveryEffect')
 })
 
 it('steers peers, parents and children alike', async () => {

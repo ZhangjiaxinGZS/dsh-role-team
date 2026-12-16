@@ -1986,13 +1986,44 @@ const idleResult = (name: string) => ({
   reason: 'delegations_idle', allSettled: false, timedOut: false, activeDelegations: [name], idleDelegations: [name],
 })
 
+it('redacts multiple cross-branch write conflicts on create, edit, claim, list and get', async () => {
+  const team = await wavePair('operator-a', true)
+  const leaf = hostAgent(team, 'delegate'), manager = hostAgent(team, 'operator-a'), remote = hostAgent(team, 'operator-b')
+  const run = async (agent: HostAgent, name: string, args: Record<string, unknown>) => {
+    const result = await hostTool(agent, { name, args })
+    expect(result.isError, hostText(result.content)).toBeFalsy()
+    return result.value
+  }
+  for (const title of ['private-alpha', 'private-beta'])
+    await run(remote, 'team_task_create', { title, writeScopes: ['src/' + title] })
+  await run(manager, 'team_task_create', { title: 'visible', writeScopes: ['src/local'] })
+  const warnings = { writeScopeWarnings: ['write scopes overlap with task-3'], externalWriteConflict: true }
+  const taskId = 'task-4'
+  expect(await run(leaf, 'team_task_create', { title: 'integrate', writeScopes: ['src'] }))
+    .toEqual({ taskId, revision: 4, ...warnings })
+  expect(await run(leaf, 'team_task_update', { taskId, action: 'edit', writeScopes: ['src/local'] }))
+    .toEqual({ revision: 5, writeScopeWarnings: warnings.writeScopeWarnings, externalWriteConflict: false })
+  expect(await run(leaf, 'team_task_update', { taskId, action: 'edit', writeScopes: ['./src/'] }))
+    .toEqual({ revision: 6, ...warnings })
+  expect(await run(leaf, 'team_task_update', { taskId, action: 'claim' })).toEqual({ revision: 7, ...warnings })
+  const detail = await run(leaf, 'team_task_get', { taskId })
+  const list = await run(leaf, 'team_task_list', {})
+  expect(detail).toMatchObject({ task: { taskId, ...warnings } })
+  expect(list).toMatchObject({ tasks: [{ taskId: 'task-3' }, { taskId, ...warnings }] })
+  expect(JSON.stringify([detail, list])).not.toMatch(/private-|task-[12]|Operator B|operator-b|externalWriteConflictCount/)
+  expect(await run(manager, 'team_task_update', { taskId, action: 'reassign', owner: 'Operator A' }))
+    .toEqual({ revision: 8, externalWriteConflict: false,
+      writeScopeWarnings: ['task-1', 'task-2', 'task-3'].map(id => 'write scopes overlap with ' + id) })
+})
+
 it('persists an idle notice across host restarts and claims it exactly once with a real assignment', async () => {
   const team = await wavePair()
   const chief = hostAgent(team, 'chief'), child = hostAgent(team, 'operator-a')
   const parent = rootBinding(team.seats.find(s => s.seatId === 'chief')!)
   const note = 'FYI: the staging data was refreshed.'
   const result = await hostTool(chief, hostMessage('Operator A', note, 'notice'))
-  expect(result.value).toMatchObject({ status: 'confirmed', accepted: true, parked: true, recipientWoken: false })
+  expect(result.value).toMatchObject({ status: 'confirmed', accepted: true, parked: true, recipientWoken: false,
+    deliveryEffect: 'queued_without_wake' })
   expect(child.inbox.nextStep).toHaveLength(1)
   expect(child.inbox.nextStep[0].source).toMatchObject({
     deliveryMode: 'inject', intent: 'notice', causality: 'notice', deliveryKind: 'direct', relation: 'child',
@@ -2061,7 +2092,12 @@ it.each([
     await ready.promise
     if (work) expect(await readFile(path, 'utf8')).toBe('42')
     expect(await settlement.activeDelegationsOf(parent.runId, parent)).toHaveLength(1)
-    expect(chief.inbox.nextStep.map(m => hostText(m.content))).toEqual(notice ? ['FYI: ready for delivery.'] : [])
+    expect(chief.inbox.nextStep).toEqual([])
+    if (notice) {
+      const result = child.session.ownEvents().filter(e => e.type === 'tool/result').at(-1)!
+      expect(result.data.message.isError).toBe(true)
+      expect(hostText(result.data.message.content)).toMatch(/notice.*question.*end your turn/)
+    }
     expect(chief.status).toBe('idle')
     expect(hostReports(chief)).toHaveLength(0)
   } finally {
@@ -2093,11 +2129,11 @@ it('keeps a peer-only turn silent when a downward notice is read alongside the p
 })
 
 it.each(['question', 'settlement'])('keeps a running wait intact until a real %s arrives after a notice', async wake => {
-  const team = await wavePair()
-  const chief = hostAgent(team, 'chief'), child = hostAgent(team, 'operator-a')
-  const parent = rootBinding(team.seats.find(s => s.seatId === 'chief')!)
+  const team = await wavePair('operator-a', true)
+  const chief = hostAgent(team, 'operator-a'), child = hostAgent(team, 'delegate'), peer = hostAgent(team, 'operator-b')
+  const parent = rootBinding(team.seats.find(s => s.seatId === 'operator-a')!)
   const { settlement } = federationRuntime()
-  const progress = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<void>()
   const note = 'FYI: halfway through the verification.'
   child.ctx.tools.register({
     name: 'finish_verification', description: 'Finish the verification.',
@@ -2109,18 +2145,16 @@ it.each(['question', 'settlement'])('keeps a running wait intact until a real %s
   model.script = async request => {
     if (request.sessionId === chief.id) {
       switch (chiefStep++) {
-        case 0: return { calls: [hostMessage('Operator A', 'Verify.', 'assign')] }
+        case 0: return { calls: [hostMessage('Delegate', 'Verify.', 'assign')] }
         case 1: return { calls: [hostWait] }
         default: return { text: 'Chief read both messages.' }
       }
     }
+    if (request.sessionId !== child.id) return { text: 'Received.' }
     switch (childStep++) {
       case 0:
-        await progress.promise
-        return { calls: [hostMessage('Chief', note, 'notice')] }
-      case 1:
         await finish.promise
-        return wake === 'question' ? { calls: [hostMessage('Chief', 'Which version?', 'question')] }
+        return wake === 'question' ? { calls: [hostMessage('Operator A', 'Which version?', 'question')] }
           : { calls: [{ name: 'finish_verification' }] }
       default: return { text: 'Verification finished.' }
     }
@@ -2128,10 +2162,12 @@ it.each(['question', 'settlement'])('keeps a running wait intact until a real %s
   const run = prompt(chief.id, 'Coordinate verification.')
   try {
     await vi.waitFor(() => expect(hostToolCalls(chief, 'wait_agent')).toHaveLength(1))
-    progress.resolve()
-    await vi.waitFor(() => expect(childStep).toBe(2))
+    await vi.waitFor(() => expect(childStep).toBe(1))
+    const receipt = await hostTool(peer, hostMessage('Operator A', note, 'notice'))
+    expect(receipt.value).toMatchObject({ status: 'confirmed', recipientWoken: false })
+    expect(receipt.value).toHaveProperty('deliveryEffect', 'queued_for_running_turn')
     await stabilityElapsed()
-    expect(chief.inbox.nextStep.map(m => hostText(m.content))).toContain(note)
+    expect(chief.inbox.nextStep.some(m => hostText(m.content).includes(note))).toBe(true)
     expect(hostWaitResults(chief)).toEqual([])
     expect(chiefStep).toBe(2)
     expect(await settlement.activeDelegationsOf(parent.runId, parent)).toHaveLength(1)
@@ -2145,7 +2181,6 @@ it.each(['question', 'settlement'])('keeps a running wait intact until a real %s
     expect(chief.session.ownEvents().filter(e => e.type === 'turn/start')).toHaveLength(1)
     expect(await settlement.activeDelegationsOf(parent.runId, parent)).toHaveLength(0)
   } finally {
-    progress.resolve()
     finish.resolve()
     await Promise.allSettled([run, child.whenIdle()])
     await settlement.flush()
@@ -2187,12 +2222,12 @@ it('detects three-level idle delegations with only parked notices, including a n
   const wait = observeHostWait(chief)
   await new Promise(resolve => setTimeout(resolve, 60))
   expect((await hostTool(manager, hostMessage('Delegate', 'Noted.', 'notice'))).value).toMatchObject({ parked: true })
-  expect((await hostTool(leaf, hostMessage('Operator A', 'No new work.', 'notice'))).value).toMatchObject({ parked: true })
-  expect((await hostTool(manager, hostMessage('Chief', 'Update only.', 'notice'))).value).toMatchObject({ parked: true })
+  expect((await hostTool(chief, hostMessage('Operator A', 'No new work.', 'notice'))).value).toMatchObject({ parked: true })
+  expect(chief.inbox.nextStep).toEqual([])
   await expect(wait.result).resolves.toEqual(idleResult('Operator A'))
   expect(model.requests).toHaveLength(steps)
   expect((await settlement.openSubtreeOf(parent)).edgeIds.size).toBe(2)
-  for (const seat of [chief, manager, leaf]) {
+  for (const seat of [manager, leaf]) {
     expect(seat.status).toBe('idle')
     expect(seat.inbox.nextStep.at(-1)?.source).toMatchObject({ intent: 'notice', deliveryMode: 'inject' })
   }

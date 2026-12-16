@@ -41,12 +41,23 @@ export function writeScopesOverlap(a: string, b: string): boolean {
   return a === b || a.startsWith(b + '/') || b.startsWith(a + '/')
 }
 
+export function projectWriteConflicts(task: FederationTask, candidates: readonly FederationTask[],
+  visible: (other: FederationTask) => boolean) {
+  const writeScopeWarnings: string[] = []
+  let externalWriteConflict = false
+  if (task.status !== 'completed' && task.writeScopes?.length) {
+    for (const other of candidates) {
+      if (other.taskId === task.taskId || other.status === 'completed' ||
+          !task.writeScopes.some(a => other.writeScopes?.some(b => writeScopesOverlap(a, b)))) continue
+      if (visible(other)) writeScopeWarnings.push('write scopes overlap with ' + other.taskId)
+      else externalWriteConflict = true
+    }
+  }
+  return { writeScopeWarnings, externalWriteConflict }
+}
+
 export function writeScopeWarnings(task: FederationTask, candidates: readonly FederationTask[]): string[] {
-  if (task.status === 'completed' || !task.writeScopes?.length) return []
-  const scopes = task.writeScopes
-  return candidates.filter(other => other.taskId !== task.taskId && other.status !== 'completed' &&
-    scopes.some(a => other.writeScopes?.some(b => writeScopesOverlap(a, b))))
-    .map(other => 'write scopes overlap with ' + other.taskId)
+  return projectWriteConflicts(task, candidates, () => true).writeScopeWarnings
 }
 
 export function mayManageTask(task: FederationTask, authority: TaskAuthority, handoff = false) {
@@ -139,7 +150,7 @@ export function projectTasksForSeat(board: FederationTaskBoard, viewerSeatId: st
       externalBlocked: external.has(task.taskId),
       blockedBy: blockers.filter(taskVisible).map(b => b.taskId),
       writeScopes: [...(task.writeScopes ?? [])],
-      writeScopeWarnings: writeScopeWarnings(task, visibleTasks),
+      ...projectWriteConflicts(task, board.tasks, taskVisible),
       allowedActions: allowedTaskActions(task, authority, ready, hasDependents.has(task.taskId)),
     }
   })

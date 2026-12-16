@@ -33,12 +33,17 @@ export const charterUpdateGuidance = {
   en: 'Update the charter only for material changes to user-facing goals, team-wide constraints or acceptance criteria, phase or direction, or key cross-group decisions. Keep routine progress out.',
 }
 export const groupBriefUpdateGuidance = {
-  zh: '仅在本组任务分工、归属边界、交付形式或交接规则实际变化时更新小组简报。引用总纲，严禁复写其中的全局阶段、参数或红线。不要在每轮确认时重写简报。',
-  en: 'Update only when group assignments, ownership, deliverable formats, or handoffs change. Refer to the charter for team-wide phases, parameters, and constraints without copying them. Skip routine confirmations.',
+  zh: '仅在本组任务分工、归属边界、交付形式、交接规则或执行要求实际变化时更新小组简报。不要在每轮确认时重写简报。',
+  en: 'Update only when group assignments, ownership, deliverable formats, handoffs, or requirements change. Skip routine confirmations.',
 }
 export const leadGroupBriefGuidance = {
-  zh: '两层团队或简单任务没有独立的组内路径或交接细则时，只维护总纲，不要空壳双写。多分支或确有直属交接细则时，才按需写小组简报。',
-  en: 'For a two-level team or simple task without distinct group paths or handoffs, maintain only the charter. Add a brief as needed for multiple branches or specific handoffs.',
+  zh: '引用总纲，严禁复写其中的全局阶段、参数或红线。两层团队或简单任务没有独立的组内路径或交接细则时，只维护总纲，不要空壳双写。多分支或确有直属交接细则时，才按需写小组简报。',
+  en: 'Refer to the charter for team-wide phases, parameters, and constraints without copying them. For a two-level team or simple task without distinct group paths or handoffs, maintain only the charter. Add a brief as needed for multiple branches or specific handoffs.',
+}
+
+export const supervisorGroupBriefGuidance = {
+  zh: '直属下属看不到全队总纲。过滤无关全局信息，只把本组直接相关的红线、规格文件路径、验收口径与交接约定转成可执行要求写进小组简报，勿只写“见总纲”。',
+  en: 'Your direct reports cannot see the charter. Translate only your group’s relevant constraints, spec file paths, acceptance criteria and handoffs into actionable instructions in the brief. Omit unrelated global details. Do not just write “see the charter”.',
 }
 
 export const charterWritingGuide = {
@@ -46,8 +51,8 @@ export const charterWritingGuide = {
   en: 'The charter belongs to the team and passes automatically to the next team lead. Use short Markdown bullets, ideally 150–300 words or CJK characters, maximum 500. Cover only user-facing overall goals, the current phase or direction, team-wide constraints and acceptance criteria, and key cross-group decisions. Keep goals and constraints that still apply. Omit group implementation details, code, function or API names, parameters, metrics, checklists and logs. ' + charterUpdateGuidance.en,
 }
 export const groupBriefWritingGuide = {
-  zh: '小组简报归属当前管理席位。用 Markdown 短句分条，建议 200–400 字/词，上限 800。只写直属分工、关键工作区路径或文档链接、交付与交接约定。严禁抄入长检查清单、参数表、函数名清单或临时进程 ID。' + groupBriefUpdateGuidance.zh + '总队长：' + leadGroupBriefGuidance.zh,
-  en: 'The group brief belongs to the current managing seat. Use short Markdown bullets, ideally 200–400 words or CJK characters, maximum 800. Cover only direct assignments, key workspace paths or document links, and deliverable and handoff agreements. Omit long checklists, parameter tables, lists of function names and temporary process IDs. ' + groupBriefUpdateGuidance.en + ' For the team lead: ' + leadGroupBriefGuidance.en,
+  zh: '小组简报归属当前管理席位。用 Markdown 短句分条，建议 200–400 字/词，上限 800。写明直属分工、关键工作区路径或文档链接、交付与交接约定。严禁抄入长检查清单、参数表、函数名清单或临时进程 ID。' + groupBriefUpdateGuidance.zh + '总队长：' + leadGroupBriefGuidance.zh + '中层主管：' + supervisorGroupBriefGuidance.zh,
+  en: 'The group brief belongs to the current managing seat. Use short Markdown bullets, ideally 200–400 words or CJK characters, maximum 800. Cover direct assignments, key workspace paths or document links, and deliverable and handoff agreements. Omit long checklists, parameter tables, lists of function names and temporary process IDs. ' + groupBriefUpdateGuidance.en + ' For the team lead: ' + leadGroupBriefGuidance.en + ' For group supervisors: ' + supervisorGroupBriefGuidance.en,
 }
 export const scopedBrief = z.strictObject({
   runId: z.string().min(1),

@@ -8,7 +8,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import { charterWritingGuide, groupBriefWritingGuide } from '../../shared/federation-briefs.js'
 import { FederationError, type FederatedSeat } from '../../shared/federation.js'
-import { federationTask } from '../../shared/federation-tasks.js'
+import { federationTask, projectWriteConflicts, taskVisibleToSeat, type FederationTask } from '../../shared/federation-tasks.js'
 import { isDirectNoticeSource, type ToolWorkEffect } from '../../shared/message-taxonomy.js'
 import { inferScheduleScope, scheduleChange, scheduleDraft, scheduleScope } from '../../shared/schedules.js'
 import type { Input } from '../../shared/runtime.js'
@@ -18,7 +18,7 @@ import type { ActiveDelegation } from './settlement.js'
 import type { FederationStore } from './store.js'
 import { mayManageTask, type TeamTaskStore } from './tasks.js'
 import type { ScopedBriefStore } from './briefs.js'
-import { messageIntent, ReportNotReady, rootBinding, type FederationMessage, type DeliveryReceipt, type RootBinding } from './transport.js'
+import { messageIntent, rejectUpwardNotice, ReportNotReady, rootBinding, type FederationMessage, type DeliveryReceipt, type RootBinding } from './transport.js'
 import { isDescendantOf, projectNeighborhood } from './topology.js'
 
 type ScheduleEdit = Omit<Input<'changeTeamSchedule'>, 'runId' | 'expectedUpdatedAt'> & { expectedUpdatedAt?: string | null }
@@ -425,6 +425,14 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     if (n.parent) ids.add(n.parent.seatId)
     return ids
   }
+  const conflictReceipt = (seats: FederatedSeat[]) => {
+    const fields = { writeScopeWarnings: [] as string[], externalWriteConflict: false }
+    const ids = visibleSeatIds(seats)
+    const project = (task: FederationTask, candidates: readonly FederationTask[]) => {
+      Object.assign(fields, projectWriteConflicts(task, candidates, other => taskVisibleToSeat(other, seatId, ids)))
+    }
+    return { fields, project }
+  }
   const assignable = (seats: FederatedSeat[]) => seats.filter(s => s.seatId === seatId || isDescendantOf(seats, s.seatId, seatId))
   const subtreeOf = (seats: FederatedSeat[]) => new Set(assignable(seats).filter(s => s.seatId !== seatId).map(s => s.seatId))
   const visibleTasks = (seats: FederatedSeat[], ids = visibleSeatIds(seats)) =>
@@ -459,10 +467,11 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     return turn.openTurnStartSeq === null ? null : { live, turn: turn.lastTurn }
   }
 
-  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice for non-actionable peer or downward FYIs and nonblocking progress. Finish your turn for automatic delivery to your parent, skipping a final notice. Omitted intent defaults to assign for direct reports and question for other neighbors.',
+  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice only for non-actionable updates to peers or direct reports. For your parent, ask a question or finish your turn for automatic delivery. Omitted intent defaults to assign for direct reports and question for other neighbors.',
     async (args, { seats, self }, exec) => {
       const { parent, siblings, children } = projectNeighborhood(seats, seatId)
       const toSeatId = resolveAddress(args.agent, parent ? [parent, ...siblings, ...children] : children)
+      if (args.intent === 'notice' && parent?.seatId === toSeatId) rejectUpwardNotice(language)
       const mode = args.intent === 'notice' ? 'inject' : 'steer'
       let receipt
       try {
@@ -480,11 +489,14 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       } catch (error) {
         if (!(error instanceof ReportNotReady)) throw error
         return { accepted: false, status: 'not_sent', reason: 'delegations_pending',
-          guidance: 'Do not retry now. Wait for and review child results, then deliver one consolidated final. Use question for blockers or notice for progress.' }
+          guidance: 'Do not retry now. Wait for and review child results, then deliver one consolidated final. Use question for blockers.' }
       }
       const accepted = receipt.status === 'confirmed'
+      const notice = args.intent === 'notice' && accepted
+      const running = notice && scope.agents.get(seats.find(s => s.seatId === toSeatId)!.currentSessionId as SessionId)?.status === 'running'
       return { deliveryId: exec.callId, status: receipt.status, accepted,
-        ...(args.intent === 'notice' && accepted && { parked: true, recipientWoken: false }) }
+        ...(notice && { parked: true, recipientWoken: false,
+          deliveryEffect: running ? 'queued_for_running_turn' : 'queued_without_wake' }) }
     })
   tool('list_agents', language === 'zh'
     ? '查看当前邻域地址和用于打断的运行标记。直属下属的完成回报由宿主自动送达，无需轮询 list_agents。可用 wait_agent 等待（若可用），或结束本轮等待回报。'
@@ -532,10 +544,11 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
         const page = await visibleTasks(seats)
         if (args.blockedBy.some(dep => !page.tasks.some(t => t.taskId === dep))) return unavailable()
       }
+      const warnings = conflictReceipt(seats)
       const created = await tasks.createAllocatedTask(runId, { title: args.title, description: args.description, ownerSeatId: owner,
-        assignedBySeatId: seatId, blockedBy: args.blockedBy, writeScopes: args.writeScopes }, args.expectedRevision)
+        assignedBySeatId: seatId, blockedBy: args.blockedBy, writeScopes: args.writeScopes }, args.expectedRevision, warnings.project)
       services.onTasksChanged?.()
-      return created
+      return { ...created, ...warnings.fields }
     })
   tool('team_task_list', 'Read local tasks and readiness computed on the complete dependency graph. Filter by status, owner seat ID or unique name, and readiness.',
     (args, { seats }) => projected(seats, args))
@@ -547,10 +560,11 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
   tool('team_task_update', 'Claim, complete, release, reassign, edit, set dependencies, reopen or delete a task. Pass title, description or writeScopes to edit, blockedBy to set_dependencies, or an owner seat ID or unique name to reassign. The board revision is optional.',
     async (args, { seats }) => {
       const { taskId, action, expectedRevision } = args
+      const warnings = action === 'edit' || action === 'claim' || action === 'reassign' ? conflictReceipt(seats) : undefined
       const updated = async (write: Promise<number>) => {
         const revision = await write
         services.onTasksChanged?.()
-        return { revision }
+        return { revision, ...warnings?.fields }
       }
       if (args.owner !== undefined && action !== 'reassign') throw new Error('owner requires reassign')
       if ((args.title !== undefined || args.description !== undefined) && action !== 'edit') throw new Error('title and description require edit')
@@ -564,19 +578,19 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
         const owner = resolveAddress(args.owner, assignable(seats))
         const task = (await tasks.read(runId)).tasks.find(t => t.taskId === taskId)
         if (!task || !mayManageTask(task, authority, true)) return unavailable()
-        return updated(tasks.reassign(runId, taskId, owner, authority, expectedRevision))
+        return updated(tasks.reassign(runId, taskId, owner, authority, expectedRevision, warnings?.project))
       }
       const task = (await tasks.read(runId)).tasks.find(t => t.taskId === taskId) ?? unavailable()
       const status = { claim: 'in_progress', complete: 'completed', release: 'pending' } as const
       if (action === 'claim' || action === 'complete' || action === 'release') {
         if (!(task.ownerSeatId === seatId || action === 'release' && task.needsHandoff && task.assignedBySeatId === seatId)) return unavailable()
-        return updated(tasks.transition(runId, taskId, seatId, status[action], expectedRevision, visibleSeatIds(seats)))
+        return updated(tasks.transition(runId, taskId, seatId, status[action], expectedRevision, visibleSeatIds(seats), warnings?.project))
       }
       if (!mayManageTask(task, authority, action === 'edit')) return unavailable()
       switch (action) {
         case 'edit': return updated(tasks.editTask(runId, taskId, seatId, subtree, {
           title: args.title, description: args.description, writeScopes: args.writeScopes,
-        }, expectedRevision))
+        }, expectedRevision, warnings?.project))
         case 'reopen': return updated(tasks.reopenTask(runId, taskId, seatId, subtree, expectedRevision))
         case 'delete': return updated(tasks.deleteTask(runId, taskId, seatId, subtree, expectedRevision))
         case 'set_dependencies': {

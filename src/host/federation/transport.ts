@@ -30,6 +30,12 @@ export type MessageIntent = z.infer<typeof messageIntent>
 /** No splice has occurred. The sender must review its children's results first. */
 export class ReportNotReady extends Error {}
 
+export function rejectUpwardNotice(locale?: 'zh' | 'en'): never {
+  throw new Error(locale === 'zh'
+    ? '不能向直属上级发送 notice。需要答复请使用 question，汇报结果请结束本轮，由系统自动结算。'
+    : 'Cannot send notice to your parent. Use question for a reply or end your turn for automatic settlement.')
+}
+
 export function queueByKey<T>(queues: Map<string, Promise<unknown>>, key: string, work: () => Promise<T>) {
   const current = (queues.get(key) ?? Promise.resolve()).catch(() => {}).then(work)
   queues.set(key, current)
@@ -210,6 +216,7 @@ export class FederationTransport {
       (sender.parentSeatId !== receiver.seatId || !sameRoot(parent, to)))) unavailable()
     const relation = sender.parentSeatId === receiver.seatId ? 'parent' :
       receiver.parentSeatId === sender.seatId ? 'child' : 'sibling'
+    if (!parent && relation === 'parent' && m.intent === 'notice') rejectUpwardNotice(m.locale)
     return { to, relation, topologyRevision: run.topologyRevision, senderName: sender.displayName } as const
   }
 

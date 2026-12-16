@@ -41,10 +41,15 @@ type TaskDraft = Pick<FederationTask, 'title' | 'description' | 'ownerSeatId' | 
   writeScopes?: readonly string[]
 }
 
+// Project the receipt from the same locked board revision as the mutation.
+type ProjectMutation = (task: FederationTask, tasks: readonly FederationTask[]) => void
+
 function insertTask(board: FederationTaskBoard, input: TaskDraft & { taskId: string }) {
-  board.tasks.push(federationTask.parse({ ...input, blockedBy: [...new Set(input.blockedBy)],
-    writeScopes: normalizeScopes(input.writeScopes ?? []), status: 'pending', needsHandoff: false }))
+  const task = federationTask.parse({ ...input, blockedBy: [...new Set(input.blockedBy)],
+    writeScopes: normalizeScopes(input.writeScopes ?? []), status: 'pending', needsHandoff: false })
+  board.tasks.push(task)
   taskDependencyOrder(board.tasks)
+  return task
 }
 
 function boardName(runId: string) {
@@ -143,7 +148,7 @@ export class TeamTaskStore {
     return this.edit(runId, expectedRevision, board => insertTask(board, input))
   }
 
-  async createAllocatedTask(runId: string, input: TaskDraft, expectedRevision?: number) {
+  async createAllocatedTask(runId: string, input: TaskDraft, expectedRevision?: number, project?: ProjectMutation) {
     let taskId!: string
     const revision = await this.edit(runId, expectedRevision, board => {
       let maximum = 0n
@@ -154,7 +159,8 @@ export class TeamTaskStore {
         if (sequence > maximum) maximum = sequence
       }
       taskId = 'task-' + (maximum + 1n)
-      insertTask(board, { ...input, taskId })
+      const task = insertTask(board, { ...input, taskId })
+      project?.(task, board.tasks)
     })
     return { taskId, revision }
   }
@@ -176,7 +182,8 @@ export class TeamTaskStore {
   }
 
   editTask(runId: string, id: string, callerSeatId: string, callerSubtreeSeatIds: ReadonlySet<string>,
-    patch: { title?: string; description?: string; writeScopes?: readonly string[] }, expectedRevision?: number) {
+    patch: { title?: string; description?: string; writeScopes?: readonly string[] }, expectedRevision?: number,
+    project?: ProjectMutation) {
     return this.edit(runId, expectedRevision, board => {
       const task = taskById(board, id)
       if (!mayManageTask(task, { callerSeatId, callerSubtreeSeatIds }, true)) throw new Error('Not the task owner or supervisor')
@@ -187,6 +194,7 @@ export class TeamTaskStore {
       if (patch.title !== undefined) task.title = patch.title.trim()
       if (patch.description !== undefined) task.description = patch.description.trim()
       if (patch.writeScopes !== undefined) task.writeScopes = normalizeScopes(patch.writeScopes)
+      project?.(task, board.tasks)
     })
   }
 
@@ -210,7 +218,7 @@ export class TeamTaskStore {
   }
 
   transition(runId: string, id: string, callerSeatId: string, next: FederationTask['status'], expectedRevision?: number,
-    visibleSeatIds?: ReadonlySet<string>) {
+    visibleSeatIds?: ReadonlySet<string>, project?: ProjectMutation) {
     return this.edit(runId, expectedRevision, board => {
       const task = taskById(board, id)
       const supervisorReleasing = task.needsHandoff && next === 'pending' && callerSeatId === task.assignedBySeatId
@@ -233,10 +241,12 @@ export class TeamTaskStore {
       if (task.needsHandoff) task.ownerSeatId = task.assignedBySeatId
       task.status = next
       task.needsHandoff = false
+      project?.(task, board.tasks)
     })
   }
 
-  reassign(runId: string, id: string, toSeatId: string, authority: TaskAuthority, expectedRevision?: number) {
+  reassign(runId: string, id: string, toSeatId: string, authority: TaskAuthority, expectedRevision?: number,
+    project?: ProjectMutation) {
     return this.edit(runId, expectedRevision, board => {
       const task = taskById(board, id)
       const { callerSeatId, callerSubtreeSeatIds: subtree } = authority
@@ -251,6 +261,7 @@ export class TeamTaskStore {
       task.assignedBySeatId = callerSeatId
       task.status = 'pending'
       task.needsHandoff = false
+      project?.(task, board.tasks)
     })
   }
 
