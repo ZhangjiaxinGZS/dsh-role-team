@@ -107,8 +107,8 @@ async function training(team: TeamRuntime, roleId = mine) {
   const scope = { tools: { register: (t: ToolDefinition) => handlers.set(t.name, t) },
     on: (_name: string, callback: typeof onEvent) => { onEvent = callback } } as unknown as Context
   const context = await installTeamReview(team, agent, { ...row, roleId }, scope)
-  const mention = (id = runId, admitted = true, suffix = '') => {
-    onEvent(agent.session, { type: 'user/message', seq: 1, surfaceOp: 'append', data: {
+  const mention = (id = runId, admitted = true, suffix = '', time = Date.now()) => {
+    onEvent(agent.session, { type: 'user/message', seq: 1, time, surfaceOp: 'append', data: {
       source: { kind: 'user', principal: { kind: 'owner' }, ...(admitted && { rpcId: 'rpc' }) },
       content: [{ type: 'text', text: reviewMention(id, id) + suffix }] } } as unknown as SessionEvent)
   }
@@ -319,4 +319,42 @@ it('marks only the identified federated seat when multiple generations share the
     { seatId: 'A', generations: [expect.objectContaining({ isSelf: false }), expect.objectContaining({ isSelf: false })] },
     b(true), { seatId: 'C' },
   ] })
+})
+
+it('pins a single seat to its mentioned generation and unions only explicit seat grants', async () => {
+  const { team, history, observeSession } = fixture()
+  history.find(g => g.sessionId === session('A', 2))!.roleId = mine
+  const review = await training(team)
+  review.mention(runId, true, ' · Member “Name-A” (seatId: A)')
+  await expect(review.transcript({ seatId: 'B' })).rejects.toThrow('access denied')
+  await expect(review.transcript({ seatId: 'A', generation: 1 })).rejects.toThrow('access denied')
+  await expect(review.overview(runId, { sessionId: session('A', 1) })).rejects.toThrow('access denied')
+  expect(observeSession).not.toHaveBeenCalled()
+  expect(await review.overview()).toMatchObject({ seats: expect.arrayContaining([
+    expect.objectContaining({ seatId: 'A', isSelf: true, generations: [
+      expect.objectContaining({ generation: 1, isSelf: false }), expect.objectContaining({ generation: 2, isSelf: true }),
+    ] }),
+  ]) })
+  expect(await review.overview(runId, { sessionId: session('A', 2) })).toMatchObject({ seats: [
+    { seatId: 'A', generations: [expect.objectContaining({ isSelf: false }), expect.objectContaining({ isSelf: true })] },
+    { seatId: 'B', isSelf: false }, { seatId: 'C', isSelf: false },
+  ] })
+  expect(await review.transcript()).toMatchObject({ seatId: 'A', generation: 2 })
+  review.mention(runId, true, '（seatId: B）')
+  expect(await review.transcript()).toMatchObject({ seatId: 'B', generation: 1 })
+  expect(await review.transcript({ seatId: 'A' })).toMatchObject({ generation: 2 })
+  await expect(review.transcript({ seatId: 'C' })).rejects.toThrow('access denied')
+  review.mention()
+  expect(await review.transcript({ seatId: 'A', generation: 1 })).toMatchObject({ generation: 1 })
+})
+
+it('replays a pre-reset mention against its original generation without granting the successor', async () => {
+  const { team, history } = fixture()
+  history.find(g => g.sessionId === session('A', 1))!.createdAt = '2025-01-01T00:00:00.000Z'
+  const review = await training(team)
+  review.mention(runId, true, ' (seatId: missing)')
+  await expect(review.transcript()).rejects.toThrow('access denied')
+  review.mention(runId, true, ' (seatId: A)', Date.parse(timestamp) - 1)
+  expect(await review.transcript()).toMatchObject({ seatId: 'A', generation: 1 })
+  await expect(review.transcript({ generation: 2 })).rejects.toThrow('access denied')
 })

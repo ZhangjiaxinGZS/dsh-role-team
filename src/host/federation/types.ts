@@ -49,7 +49,7 @@ export interface FederatedRuntimeView {
     text: string
     expectedHash: string | null
     expectedBindingRevision?: number | null
-  }): Promise<{ ok: boolean; brief?: ScopedBrief; error?: string }>
+  }, expectedTopologyRevision?: number): Promise<{ ok: boolean; brief?: ScopedBrief; error?: string }>
   resetFederatedSeat(input: {
     runId: string
     seatId: string

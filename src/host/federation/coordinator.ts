@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import lockfile from 'proper-lockfile'
+import { lockFederationPath } from './lock.js'
 import { z } from 'zod'
 import { BRIEF_RAW_LIMIT, GROUP_BRIEF_UNIT_LIMIT, countBriefUnits } from '../../shared/brief-length.js'
 import { scopedBrief, type ScopedBrief } from '../../shared/federation-briefs.js'
@@ -238,7 +238,7 @@ export class FederationCoordinator {
         await directory(briefs, true)
         const dir = join(briefs, runId)
         await directory(dir, true)
-        const release = await lockfile.lock(dir, { retries: { retries: 40, minTimeout: 10, maxTimeout: 200 } })
+        const release = await lockFederationPath(dir)
         try { return await work(journal, save, tx) } finally { await release() }
       }))
   }

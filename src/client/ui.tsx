@@ -78,7 +78,16 @@ export function useUi() {
   if (!ctx) throw new Error('Missing role team client')
   return ctx
 }
+export const topologyConflictCode = 'TOPOLOGY_REVISION_CONFLICT'
+export function isTopologyConflict(error: unknown) {
+  // unwrap preserves the remote code on cause even when the message is localized.
+  const cause = error instanceof Error ? error.cause : undefined
+  return (error instanceof Error && error.message === topologyConflictCode) ||
+    [error, cause].some(e => e && typeof e === 'object' && 'code' in e && e.code === topologyConflictCode)
+}
+
 export function teamError(t: Ui['t'], code?: string, details?: unknown): string | undefined {
+  if (code === topologyConflictCode) return t('orgTreeRevisionConflict')
   if (code === 'BRIEF_TARGET_MUST_HAVE_REPORTS') return t('orgTreeLeafBriefReject')
   if (code === 'ADDRESS_UNAVAILABLE') return t('teamAddressUnavailable')
   if (code === 'TEAM_BUSY_REORG_BLOCKED') {

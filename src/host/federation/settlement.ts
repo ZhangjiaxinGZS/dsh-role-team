@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
 import type { FederatedSeat } from '../../shared/federation.js'
 import {
@@ -31,6 +31,10 @@ type Delegations = Map<string, Delegation>
 export type ActiveDelegation = { id: string; toSeatId: string; toDisplayName: string; toSessionId: string; toGeneration: number }
 type DelegationsChanged = { runId: string; parentSessionId: string; remaining: number }
 type PendingDelegationChange = { event?: DelegationsChanged; deliveryIds: Set<string>; unread: Set<string> }
+
+function settlementKey(from: RootBinding, seq: number) {
+  return JSON.stringify([from.runId, from.seatId, from.generation, from.sessionId, seq])
+}
 
 function countDelegations(edges: Iterable<Delegation>) {
   const counts = new Map<string, number>()
@@ -579,6 +583,58 @@ export class FederationSettlement {
     }
   }
 
+  // Snapshot only the journal under lock. Never load a session or deliver under that
+  // lock: resolving the parent may itself bind a settlement observer.
+  recoverPending(scope: Context, runId: string, parent?: RootBinding) {
+    return this.track(this.replayPending(scope, runId, parent))
+  }
+
+  private async replayPending(scope: Context, runId: string, parent?: RootBinding) {
+    const rows = await this.settlementJournal(runId, async reports => reports.filter(r =>
+      r.parent && (!parent || sameRoot(r.parent, parent)) && (r.status === 'pending' || (!parent && r.action === 'wake'))))
+    const seats = new Map(this.transport.store.read(runId).seats
+      .filter(s => s.status === 'active' && !this.options.isArchived?.(s.currentSessionId))
+      .map(s => [s.currentSessionId, s]))
+    const parents = new Map<string, RootBinding>()
+    const pending = new Map<string, Set<string>>()
+    for (const row of rows) {
+      const target = row.parent && seats.get(row.parent.sessionId)
+      if (!target || !row.parent || !sameRoot(rootBinding(target), row.parent)) continue
+      parents.set(row.parent.sessionId, row.parent)
+      if (row.status !== 'pending') continue
+      try {
+        const [, , , id, seq] = JSON.parse(row.key)
+        const child = seats.get(id)
+        if (!child || child.parentSeatId !== target.seatId || row.key !== settlementKey(rootBinding(child), seq)) continue
+        const keys = pending.get(id) ?? new Set<string>()
+        keys.add(row.key)
+        pending.set(id, keys)
+      } catch (error) { this.options.onReconcileError?.(error) }
+    }
+    // Read only pending senders, without activating them. Release all observations
+    // before submitting the batch to the regular serialized, deduplicating path.
+    const turns: Array<Parameters<FederationSettlement['settle']>> = []
+    for (const [id, keys] of pending) {
+      try {
+        const from = rootBinding(seats.get(id)!)
+        const sessionId = SessionId(id)
+        using cut = await scope.sessionQuery.observeSession(sessionId, { projectionMode: 'none' })
+        const { inheritedEventCount, header } = cut
+        const session: RootLog = { id: sessionId, header, isOwnSeq: seq => seq >= inheritedEventCount }
+        const events = await cut.data.readEvents(inheritedEventCount, cut.persistedEventCount)
+        for (const event of events) {
+          if (event.type === 'turn/end' && keys.delete(settlementKey(from, event.seq)))
+            turns.push([from, session, events, event])
+        }
+        if (keys.size) throw new Error('Missing source turn for pending settlement: ' + id)
+      } catch (error) { this.options.onReconcileError?.(error) }
+    }
+    await Promise.all(turns.map(args => this.settle(...args).then(result => {
+      if (result?.status !== 'confirmed') this.options.onReconcileError?.(new Error('Unconfirmed settlement for ' + args[0].sessionId))
+    }, error => this.options.onReconcileError?.(error))))
+    return parents
+  }
+
   /** Call with a seat-owned scope. Subscribe before observing the cut, including on hot reload. */
   bind(scope: Context, binding: RootBinding, session: Session, onError: (error: unknown) => void) {
     return this.track(this.observe(scope, binding, session, onError))
@@ -634,7 +690,7 @@ export class FederationSettlement {
     if (start?.type !== 'turn/start' || start.data.turn !== end.data.turn) return
     const events = history.filter(e => e.seq >= start.seq && e.seq < end.seq && session.isOwnSeq(e.seq))
     if (events.some(e => e.type === 'turn/end')) return
-    const key = JSON.stringify([from.runId, from.seatId, from.generation, from.sessionId, end.seq])
+    const key = settlementKey(from, end.seq)
     const parent = seats.find(s => s.status === 'active' && s.seatId === self.parentSeatId)
     // Freeze at turn/end, before another turn can claim an unread final or a prior batch can finish.
     const arriving = this.pendingDelegationChanges.get(from.runId)?.get(from.sessionId)?.unread

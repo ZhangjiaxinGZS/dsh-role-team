@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { dirname, join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-compaction'
@@ -25,7 +25,7 @@ import { FederationCoordinator } from './coordinator.js'
 import { FederationMetadataStore, type FederationMetadata } from './meta.js'
 import { FederationStore } from './store.js'
 import { FederationSettlement } from './settlement.js'
-import { FederationTransport, nativeFederationHost, rootBinding, sameRoot, type RootBinding } from './transport.js'
+import { FederationTransport, nativeFederationHost, deliveryKey, rootBinding, sameRoot, type RootBinding } from './transport.js'
 import { federatedToolEffect, installFederatedTools } from './tools.js'
 import { installFederatedPrompt } from './prompt-sync.js'
 import { projectNeighborhood, validateTopology } from './topology.js'
@@ -47,20 +47,35 @@ function isParked({ source }: UserMessage) {
 
 // AgentLoop clears pending input on normal disposal. A claim is only complete once
 // user/message is committed, and a hard crash may instead leave the original splice pending.
-function restoreParkedNotices(agent: Agent, events: readonly SessionEvent[]) {
-  const { session, inbox } = agent
-  if (!session.firstLiveSeq || agent.status !== 'idle') return
+function unclaimed(runId: string, events: readonly SessionEvent[], live = Infinity) {
   const pending = new Map<UserMessage['id'], UserMessage>()
   for (const event of events) {
-    if (!session.isOwnSeq(event.seq)) continue
-    if (event.type === 'agent/inbox/spliced' && event.seq < session.firstLiveSeq) {
-      for (const message of event.data.inserted)
-        if (isDirectNoticeSource(message.source)) pending.set(message.id, message)
+    if (event.type === 'agent/inbox/spliced' && event.seq < live) {
+      for (const message of event.data.inserted) {
+        const { source } = message
+        if (isDirectNoticeSource(source) || (source.kind === 'agent-message' &&
+          'deliveryKind' in source && source.deliveryKind === 'settlement' &&
+          'deliveryId' in source && typeof source.deliveryId === 'string' &&
+          'federationKey' in source && source.federationKey === deliveryKey(runId, 'settlement', source.deliveryId)))
+          pending.set(message.id, message)
+      }
     } else if (event.type === 'user/message') pending.delete(event.data.id)
   }
-  for (const message of inbox.nextStep) pending.delete(message.id)
-  for (const message of inbox.nextTurn) pending.delete(message.id)
-  for (const message of pending.values()) agent.inject(message)
+  return [...pending.values()]
+}
+
+function restoreInbox(agent: Agent, pending: UserMessage[]) {
+  if (agent.status !== 'idle' || !pending.length) return
+  const queued = new Set([...agent.inbox.nextStep, ...agent.inbox.nextTurn].map(m => m.id))
+  for (const message of pending) {
+    if (!queued.has(message.id)) agent.send(message, isParked(message) ? 'next-step' : 'next-turn', false)
+  }
+  // RC.2 restores the queue but does not kick the driver. Steering a context
+  // notice wakes it without adding a second turn or reinserting a live report.
+  if (pending.some(m => !isParked(m))) agent.steer(createUserMessage({
+    source: { kind: 'team-fan-in-ready', form: 'notice' },
+    content: [{ type: 'text', text: 'Resume the pending team report.' }],
+  }))
 }
 
 function hasOpenCompaction(events: readonly SessionEvent[], session: Session): boolean {
@@ -174,6 +189,7 @@ export class FederationRuntime implements FederatedRuntimeView {
   private readonly permissionChanges = new WeakMap<Agent['session'], number>()
   private permissionChangeOrder = 0
   private disposed = false
+  private recovered = false
   private get ctx() {
     return this.team.native.ctx
   }
@@ -490,6 +506,12 @@ export class FederationRuntime implements FederatedRuntimeView {
       this.initializingPermissions.delete(id)
     }
   }
+  private async hasUnclaimedReport(parent: RootBinding) {
+    using cut = await this.ctx.sessionQuery.observeSession(SessionId(parent.sessionId), { projectionMode: 'none' })
+    const events = await cut.data.readEvents(cut.inheritedEventCount, cut.persistedEventCount)
+    return unclaimed(parent.runId, events).some(m => !isParked(m))
+  }
+
   async startupRecover() {
     await this.metadata.load()
     await this.store.recover()
@@ -509,8 +531,19 @@ export class FederationRuntime implements FederatedRuntimeView {
       await this.initialBriefs(team.run.runId)
       await this.team.native.attachLeader(this.legacyRun(team))
       await this.syncLeaderTitle(team.run.runId, root.currentSessionId, true)
+      const parents = await this.settlement.recoverPending(this.ctx, team.run.runId)
+      for (const parent of parents.values()) {
+        const id = SessionId(parent.sessionId)
+        if (this.ctx.agents.get(id)) continue // live sessions restore during attach
+        try {
+          // Inspect without activating cold seats whose reports were already claimed.
+          const unread = await this.hasUnclaimedReport(parent)
+          if (unread) await this.team.native.root(id)
+        } catch (error) { this.ctx.logger.warn(String(error)) }
+      }
       await this.reconcile(team.run.runId)
     }
+    this.recovered = true
     this.ctx.on('workspace/session-archived', ({ sessionId }) => {
       const found = this.findTeamBySession(sessionId)
       if (this.disposed || found?.team.meta.status !== 'active' || found.seat.currentSessionId !== sessionId) return
@@ -743,12 +776,15 @@ export class FederationRuntime implements FederatedRuntimeView {
     })
   }
 
-  async saveScopedBrief(x: Input<'saveScopedBrief'>) {
+  async saveScopedBrief(x: Input<'saveScopedBrief'>, expectedTopologyRevision?: number) {
     this.active(x.runId)
     federationMethods.saveScopedBrief[0].parse(x)
     try {
       return await this.store.transact(async () => {
-        const n = projectNeighborhood(this.store.read(x.runId).seats, x.ownerSeatId)
+        const { run, seats } = this.store.read(x.runId)
+        if (expectedTopologyRevision !== undefined && run?.topologyRevision !== expectedTopologyRevision)
+          throw new ScopedBriefError('BRIEF_CONFLICT')
+        const n = projectNeighborhood(seats, x.ownerSeatId)
         if (!n.children.length) throw new ScopedBriefError('BRIEF_TARGET_MUST_HAVE_REPORTS')
         const store = this.coordinator.briefs
         const own = (await store.list(x.runId)).find((b) => !b.archived && b.ownerSeatId === x.ownerSeatId)
@@ -1049,7 +1085,6 @@ export class FederationRuntime implements FederatedRuntimeView {
           let hasModelHistory = false
           if (session.seq > 0) {
             using cut = await this.ctx.sessionQuery.observeSession(agent.id, { projectionMode: 'none' })
-            restoreParkedNotices(agent, cut.events)
             selection = cut.events.findLast(event => event.type === 'model/selection')?.data
             hasModelHistory = !!selection || cut.events.some(event => event.type === 'request/header')
           }
@@ -1166,6 +1201,16 @@ export class FederationRuntime implements FederatedRuntimeView {
           agent.session,
           (e) => this.ctx.logger.warn(String(e)),
         ).catch(e => this.ctx.logger.warn(String(e)))
+        if (active()) {
+          if (agent.session.firstLiveSeq && agent.status === 'idle') {
+            const session = agent.session
+            const history = await session.readEvents(session.inheritedEventCount)
+            if (active()) restoreInbox(agent, unclaimed(runId, history, session.firstLiveSeq))
+          }
+          // Never await a delivery resolving this very agent inside agent/created.
+          if (this.recovered && agent.session.firstLiveSeq && team.seats.some(s => s.parentSeatId === seat.seatId))
+            void this.settlement.recoverPending(this.ctx, runId, caller).catch(e => this.ctx.logger.warn(String(e)))
+        }
       },
     })
     this.mounts.set(agent.id, fiber)

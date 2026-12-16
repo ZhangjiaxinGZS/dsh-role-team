@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
-import lockfile from 'proper-lockfile'
+import { lockFederationPath } from './lock.js'
 import { z } from 'zod'
 import { BRIEF_RAW_LIMIT, GROUP_BRIEF_UNIT_LIMIT, CHARTER_UNIT_LIMIT, countBriefUnits } from '../../shared/brief-length.js'
 import { briefTargetError, planBriefDelivery, scopedBrief, teamCharter, type BriefActorRole, type TeamCharter, type BriefCursor, type BriefSeat, type ScopedBrief } from '../../shared/federation-briefs.js'
@@ -132,7 +132,7 @@ export class ScopedBriefStore {
     const text = checkedText(input.text, updatedBy, CHARTER_UNIT_LIMIT)
     const dir = await this.dir(runId, true)
     if (!dir) throw new Error('Charter directory unavailable')
-    const release = await lockfile.lock(dir, { retries: { retries: 40, minTimeout: 10, maxTimeout: 200 } })
+    const release = await lockFederationPath(dir)
     try {
       const previous = await this.charterRecord(dir, runId)
       const visible = previous?.text ? previous : null
@@ -169,7 +169,7 @@ export class ScopedBriefStore {
   private async mutate(runId: string, update: (rows: ScopedBrief[]) => ScopedBrief) {
     const dir = await this.dir(runId, true)
     if (!dir) throw new Error('Scoped brief directory unavailable')
-    const release = await lockfile.lock(dir, { retries: { retries: 40, minTimeout: 10, maxTimeout: 200 } })
+    const release = await lockFederationPath(dir)
     try {
       const rows = await this.rows(dir, runId)
       const result = update(rows)

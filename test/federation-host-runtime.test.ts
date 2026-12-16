@@ -1,6 +1,6 @@
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import Schedule from '@deepseek-ai/dsh-schedule'
-import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
@@ -2078,6 +2078,93 @@ it('redacts multiple cross-branch write conflicts on create, edit, claim, list a
     .toEqual({ revision: 8, externalWriteConflict: false,
       writeScopeWarnings: ['task-1', 'task-2', 'task-3'].map(id => 'write scopes overlap with ' + id) })
 })
+
+it('rechecks the DSH Go topology inside the write transaction before creating a brief', async () => {
+  const { run: { runId, topologyRevision } } = await wavePair()
+  const runtime = federationRuntime()
+  const before = await runtime.listBriefs(runId)
+  expect(await runtime.saveScopedBrief({ runId, ownerSeatId: 'chief', expectedHash: null,
+    text: 'Obsolete draft' }, topologyRevision - 1)).toEqual({ ok: false, error: 'BRIEF_CONFLICT' })
+  expect(await runtime.listBriefs(runId)).toEqual(before)
+})
+
+it.each(['before send', 'unconfirmed splice', 'after splice', 'after disposal'])(
+  'recovers a sealed report %s without opening the sender and claims it only once', async point => {
+    const team = await wavePair()
+    const chief = hostAgent(team, 'chief'), child = hostAgent(team, 'operator-a')
+    const { settlement, transport } = federationRuntime()
+    const send = transport.sendSettlements.bind(transport)
+    const sessions = ctx.sessions as unknown as { flush(session: Session): Promise<boolean> }
+    const flush = sessions.flush.bind(sessions)
+    const durable = vi.spyOn(sessions, 'flush').mockImplementation(async session => {
+      const ok = await flush(session)
+      return point === 'unconfirmed splice' && session.id === chief.id ? false : ok
+    })
+    const hold = Promise.withResolvers<void>()
+    const maintenance = chief.runMaintenance(() => hold.promise)
+    const outbound = vi.spyOn(transport, 'sendSettlements').mockImplementationOnce(async messages => {
+      if (point !== 'before send') {
+        const result = await send(messages)
+        if (point !== 'after splice') return result
+      }
+      throw new Error('simulated crash before committing settlement status')
+    })
+    const logs = join(folder, 'logs'), snapshot = join(folder, 'snapshot')
+    try {
+      model.reply = 'DONE-W'
+      if (point === 'unconfirmed splice' || point === 'after disposal') await prompt(child.id, 'Finish work')
+      else {
+        const assigned = await hostTool(chief, hostMessage('Operator A', 'Finish work', 'assign'))
+        expect(assigned.isError).toBeFalsy()
+        await child.whenIdle()
+      }
+      await settlement.flush()
+      expect(outbound).toHaveBeenCalledTimes(1)
+      expect(chief.inbox.nextTurn).toHaveLength(point === 'before send' ? 0 : 1)
+      expect(await flush(child.session)).toBe(true)
+      if (point === 'unconfirmed splice')
+        expect(await outbound.mock.results[0].value).toMatchObject([{ status: 'unconfirmed' }])
+      // Snapshot before normal dispose would durably cancel the queued report.
+      if (point.endsWith('splice')) await cp(logs, snapshot, { recursive: true })
+    } finally {
+      chief.cancel({ kind: 'disposed' })
+      hold.resolve()
+      await maintenance
+      durable.mockRestore()
+      outbound.mockRestore()
+    }
+    await ctx.fiber.dispose()
+    if (point.endsWith('splice')) {
+      await rm(logs, { recursive: true })
+      await cp(snapshot, logs, { recursive: true })
+    }
+    const restart = async () => {
+      await boot()
+      await service.getFederatedTeam({ runId: team.run.runId })
+      await federationRuntime().settlement.flush()
+      expect(ctx.agents.get(child.id)).toBeUndefined()
+    }
+    await restart()
+    const restored = hostAgent(team, 'chief')
+    await restored.whenIdle()
+    await federationRuntime().settlement.flush()
+    const claims = async (agent: HostAgent) => (await agent.session.readEvents(agent.session.inheritedEventCount)).filter(e =>
+      e.type === 'user/message' && e.data.source.kind === 'agent-message' && hostText(e.data.content).includes('DONE-W'))
+    expect(await claims(restored)).toHaveLength(1)
+    const parent = rootBinding(team.seats.find(s => s.seatId === 'chief')!)
+    expect(await federationRuntime().settlement.activeDelegationsOf(parent.runId, parent)).toEqual([])
+    expect(new Set(hostReports(restored).map(m => m.id)).size).toBe(1)
+    if (point !== 'after disposal') expect(hostReports(restored)).toHaveLength(1)
+    expect(model.requests.map(r => r.sessionId)).toEqual([chief.id])
+    await ctx.fiber.dispose()
+    await restart()
+    await ctx.sessionController.resolveAgent(chief.id)
+    const again = hostAgent(team, 'chief')
+    await again.whenIdle()
+    expect(await claims(again)).toHaveLength(1)
+    expect([...again.inbox.nextStep, ...again.inbox.nextTurn]).toEqual([])
+    expect(model.requests).toHaveLength(0)
+  }, 15_000)
 
 it('persists an idle notice across host restarts and claims it exactly once with a real assignment', async () => {
   const team = await wavePair()

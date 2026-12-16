@@ -174,7 +174,11 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
 
   const saveBrief = (panel: PanelId): Action => async (scope, { value, locale }) => {
     const t = words(locale), input = save.safeParse(value)
+    // DSH Go hides thrown handler errors. Keep the conflict within its 40-character
+    // toast limit and never refresh or replace the submitted draft on conflict.
+    const conflict = { toast: t('简报或组织已变更，未保存。请复制草稿后重新打开。', 'Conflict. Copy draft and reopen brief.') }
     const team = input.success && actionTeam(panel, scope, input.data.runId)
+    if (input.success && input.data.topologyRevision !== undefined && (!team || team.run.status !== 'active')) return conflict
     if (!team || team.run.status !== 'active' || !input.success) throw new Error(t('当前团队或简报版本无效。', 'Invalid team or brief version.'))
     // A GET may obtain a newly built view before its shared stream has received that revision.
     if (team.engine === 'native-tree-v1' && (input.data.topologyRevision !== undefined || input.data.shownVersion !== (input.data.expectedHash ?? 'empty')))
@@ -187,21 +191,21 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
     let result
     if (team.engine === 'federated-roots-v1') {
       const brief = await mobileBrief(runtime, team)
-      if (brief.webOnly) throw new Error(webBriefNote(locale))
+      if (brief.webOnly) return { toast: t('未保存。请复制草稿后在网页工作台编辑。', 'Copy draft. Use the web workbench.') }
       const currentTeam = actionTeam(panel, scope, input.data.runId)
       const { ownerSeatId, topologyRevision, briefId, expectedBindingRevision, expectedHash, shownVersion } = input.data
       if (!currentTeam || currentTeam.run.status !== 'active' || currentTeam.run.runId !== team.run.runId ||
         currentTeam.topologyRevision !== topologyRevision || team.topologyRevision !== topologyRevision ||
         ownerSeatId !== team.run.leaderSeatId || !('briefId' in brief.args) || brief.args.briefId !== briefId ||
         brief.args.expectedBindingRevision !== expectedBindingRevision || brief.args.expectedHash !== expectedHash || brief.version !== shownVersion)
-        throw new Error(t('简报已变更，请复制草稿后刷新。', 'Brief changed. Copy your draft and reopen.'))
+        return conflict
       result = await runtime.federation!.saveScopedBrief({ runId: team.run.runId, ownerSeatId, briefId,
-        expectedBindingRevision, expectedHash, text })
+        expectedBindingRevision, expectedHash, text }, topologyRevision)
     } else {
       result = await runtime.briefs.save(team.run.runId, text, input.data.expectedHash, 'user')
     }
-    // Flutter marks a successful form submission clean, including a toast-only response.
-    // A failed invoke keeps the local draft dirty across subsequent remote data updates.
+    if (!result.ok && team.engine === 'federated-roots-v1') return conflict
+    // Preserve the native editor’s dirty-draft handling.
     if (!result.ok) throw new Error(t('简报已变更，请复制草稿后刷新。', 'Brief changed. Copy your draft and reopen.'))
     return [{ toast: t('简报已保存。', 'Brief saved.') }, { refresh: panel }]
   }

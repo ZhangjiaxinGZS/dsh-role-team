@@ -676,6 +676,7 @@ it.each([zh.ui, en.ui])('renders controlled RC.2 business failures in the active
   expect(localize('TEAM_BUSY_REORG_BLOCKED', { blockingSeatNames: ['A', 'B'] }))
     .toThrow(labels.orgTreeBusyBanner.replace('{names}', 'A' + labels.liveTreeNameSeparator + 'B'))
   expect(localize('TEAM_BUSY_REORG_BLOCKED')).toThrow(labels.liveTreeBusyNotice)
+  expect(localize('TOPOLOGY_REVISION_CONFLICT')).toThrow(labels.orgTreeRevisionConflict)
   expect(localize('ADDRESS_UNAVAILABLE')).toThrow(labels.teamAddressUnavailable)
   expect(localize('BRIEF_TARGET_MUST_HAVE_REPORTS')).toThrow(labels.orgTreeLeafBriefReject)
   for (const code of ['BRIEF_TARGET_OCCUPIED', 'BRIEF_CONFLICT']) {

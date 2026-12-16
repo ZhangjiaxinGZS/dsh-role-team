@@ -38,13 +38,13 @@ export function buildPromoteDebriefPrompt(language: 'en' | 'zh', teamTitle: stri
   const mention = { title: teamTitle, ref: reviewMention(teamTitle, runId) }
   if (language === 'zh') return {
     prefix: '请复盘你在 ', mention,
-    suffix: ` 中的工作（seatId: ${seatId}）。用 inspect_team_overview 了解全队背景，用 read_team_transcript 读本席位记录。必要时按 generation 回读，或查队长及相关成员记录。
+    suffix: ` 中的工作（seatId: ${seatId}）。用 inspect_team_overview 了解全队背景，用 read_team_transcript 读取本席位记录。本次单席引用仅授权读取引用时该席位对应代次（generation）的会话。如需与队长或其他成员对比，请先让用户另行引用相应席位或整队。
 
 只沉淀本角色可跨项目复用的内容，不归入他人职责或经验，不写具体案例、一次性项目名或临时路径。检查简介、正文和长期经验。需改简介或正文时，用一次 update_role 填写 summary（一句话职责简介）与 body（职责、判断标准与协作方式），保留适用设定，常驻约束写进 body。确有可复用的方法或避坑经验时才用 remember_experience，附简短 title 和具体适用场景 when，没有就跳过。简述三项各改了什么或为何无需更新。`,
   }
   return {
     prefix: 'Review your work in ', mention,
-    suffix: ` (seatId: ${seatId}). Use inspect_team_overview for team context and read_team_transcript for your seat. Check earlier records by generation or consult the lead and relevant teammates as needed.
+    suffix: ` (seatId: ${seatId}). Use inspect_team_overview for team context and read_team_transcript for your seat. This seat reference grants access only to its session at the referenced generation. To compare with the lead or other members, ask the user to also reference those seats or the whole team.
 
 Keep only this role’s reusable work. Exclude others’ duties and lessons, specific cases, one-off project names and temporary paths. Assess all three items. If either profile field needs revision, send both summary (one-sentence purpose) and body (duties, decision criteria and collaboration) in one update_role call. Keep valid guidance and put standing constraints in body. Use remember_experience only for transferable methods or pitfalls, with a short title and a specific when trigger. Skip it if none. Briefly report each change or why none was needed.`,
   }

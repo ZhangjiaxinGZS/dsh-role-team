@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { lstat } from 'node:fs/promises'
-import lockfile from 'proper-lockfile'
+import { lockFederationPath } from './lock.js'
 import { z } from 'zod'
 import { directory, missing, readFileText, stageText } from '../role-store/files.js'
 import {
@@ -16,7 +16,7 @@ export async function withFederationFile<S, T>(root: string, name: string, empty
   parse: (value: unknown) => S, work: (state: S, save: () => Promise<void>) => Promise<T>) {
   await directory(root, true)
   const path = join(root, name)
-  const release = await lockfile.lock(path, { realpath: false, retries: { retries: 40, minTimeout: 10, maxTimeout: 200 } })
+  const release = await lockFederationPath(path, false)
   try {
     const file = await readFileText(path)
     const state = file ? parse(JSON.parse(file.text)) : empty()

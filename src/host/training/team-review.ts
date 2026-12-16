@@ -218,14 +218,10 @@ async function federatedBriefs(view: FederatedRuntimeView, runId: string, seats:
 async function overview(team: TeamRuntime, review: ReviewTeam, roleId: string, target: { seatId?: string; sessionId?: string }, signal: AbortSignal) {
   const { run, seats, generations: history, federation } = review
   const { runId } = run
-  const roleSeats = new Set([...seats, ...history].filter(s => s.roleId === roleId).map(s => s.seatId))
-  const sessionSeatId = target.sessionId && (
-    history.find(g => g.sessionId === target.sessionId)?.seatId ??
-    seats.find(s => s.currentSessionId === target.sessionId)?.seatId
-  )
-  const selfSeatId = target.sessionId
-    ? (target.seatId === undefined || target.seatId === sessionSeatId ? sessionSeatId : undefined)
-    : target.seatId ?? (roleSeats.size === 1 ? roleSeats.values().next().value : undefined)
+  const matching = history.filter(g => g.roleId === roleId && (!target.seatId || g.seatId === target.seatId))
+  const onlySeat = new Set(matching.map(g => g.seatId)).size === 1
+  const self = target.sessionId ? matching.find(g => g.sessionId === target.sessionId)
+    : onlySeat ? matching.reduce((a, b) => a.generation > b.generation ? a : b) : undefined
   const summary = federation ? await federatedBriefs(federation, runId, seats)
     : { brief: (await team.briefs.read(runId))?.text.slice(0, 4000) ?? '' }
   const tasks = new Map<string, { subject: string; status: string }>()
@@ -249,10 +245,10 @@ async function overview(team: TeamRuntime, review: ReviewTeam, roleId: string, t
         if (error instanceof Error && 'code' in error && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return null
         throw error
       })
-      generations.push({ generation: g.generation, sessionId: g.sessionId, totalTurns, ...(federation && { roleId: g.roleId, isSelf: g.seatId === selfSeatId && g.roleId === roleId }) })
+      generations.push({ generation: g.generation, sessionId: g.sessionId, totalTurns, ...(federation && { roleId: g.roleId, isSelf: g === self }) })
     }
     roster.push({ seatId: s.seatId, displayName: s.displayName, roleId: s.roleId, status: s.status,
-      isLeader: s.seatId === run.leaderSeatId, isSelf: generations.find(g => g.generation === s.currentGeneration)?.isSelf ?? (s.roleId === roleId && (!federation || s.seatId === selfSeatId)), currentSessionId: s.currentSessionId,
+      isLeader: s.seatId === run.leaderSeatId, isSelf: federation ? self?.sessionId === s.currentSessionId : s.roleId === roleId, currentSessionId: s.currentSessionId,
       currentGeneration: s.currentGeneration, generations })
   }
   const result = { runId, title: run.title, status: run.status, workspaceCwd: run.workspaceCwd, ...summary, seats: roster }
@@ -265,7 +261,9 @@ async function overview(team: TeamRuntime, review: ReviewTeam, roleId: string, t
 }
 
 export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Training, scope: Context = agent.ctx) {
-  const grants = new Map<string, { principal?: Principal; seatId?: string }>()
+  // Seat mentions pin the source session, even if this training is reopened
+  // after a reset. A bare team mention authorizes team-wide review.
+  const grants = new Map<string, { principal?: Principal; all: boolean; sessions: Map<string, ReviewGeneration>; last?: ReviewGeneration }>()
   function observe(e: SessionEvent) {
     if (e.type !== 'user/message' || e.surfaceOp !== 'append' || e.sourceEventSeqs?.length) return
     const source = e.data.source
@@ -277,12 +275,21 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
         const review = reviewTeam(team, m.runId)
         if (canRead(team, review, source.principal)) {
           const prior = grants.get(m.runId)
-          const remainder = block.text.slice(m.end).split(/\r?\n/u, 1)[0]
-          const seatId = /^[^@\r\n]*?[（(]seatId: ([^)）]+)[)）]/u.exec(remainder)?.[1]
-          grants.set(m.runId, {
-            principal: prior && !prior.principal ? undefined : source.principal,
-            seatId: review.seats.some(s => s.seatId === seatId) ? seatId : prior?.seatId,
-          })
+          const next = nextReviewMention(block.text, m.end)
+          const remainder = block.text.slice(m.end, next?.start).split(/\r?\n/u, 1)[0]
+          const seatId = /[（(]seatId:\s*([^)）]+)[)）]/u.exec(remainder)?.[1].trim()
+          if (!seatId && /[（(]seatId:/u.test(remainder)) continue
+          // The UI supplies a seat ID, not a generation. Use the timestamp of the
+          // admitted user message, never the seat's generation at replay time.
+          const sourceSeat = seatId && review.seats.find(s => s.seatId === seatId)
+          const last = sourceSeat ? review.generations.filter(g => g.seatId === seatId &&
+            (!g.createdAt || Date.parse(g.createdAt) <= e.time) && (!g.archivedAt || Date.parse(g.archivedAt) > e.time))
+            .sort((a, b) => b.generation - a.generation)[0] : undefined
+          if (seatId && !last) continue
+          const sessions = prior?.sessions ?? new Map<string, ReviewGeneration>()
+          if (last) sessions.set(last.sessionId, last)
+          grants.set(m.runId, { principal: prior && !prior.principal ? undefined : source.principal,
+            all: !seatId || !!prior?.all, sessions, last })
         }
       }
     }
@@ -298,7 +305,7 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
     const overviewTool = name === 'inspect_team_overview'
     scope.tools.register({ name,
       description: overviewTool ? 'Inspect all seats, generations, tasks and the brief in a team explicitly mentioned by the user (read only). Federated teams also return the team charter and scoped briefs by supervisor. Supply seatId or sessionId to identify the reviewed seat when a role is shared.'
-        : 'Read a page of conversation from one seat in a team explicitly mentioned by the user. Defaults to its leader and current generation. Supply generation to read an earlier session of that seat; fromTurn is 1-based, limit is 1–15. Pass tail: true (without fromTurn) to read the most recent limit turns directly.',
+        : 'Read a page of conversation from one seat in a team explicitly mentioned by the user. Seat mentions authorize only the referenced sessions. Defaults to the referenced seat or the team leader for a whole-team mention. Supply generation for authorized history; fromTurn is 1-based, limit is 1–15. Pass tail: true (without fromTurn) to read the most recent limit turns directly.',
       parameters: { ...z.toJSONSchema(overviewTool ? overviewInput : transcriptInput) },
       output: { schema: overviewTool ? overviewOutput : transcriptOutput, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       execute: async (args, exec) => {
@@ -309,18 +316,24 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
         const authorized = exec.agent === agent && !!grant
           && team.training.current(row.roleId).some(r => r.trainingId === row.trainingId)
         const review = authorized ? reviewTeam(team, runId) : undefined
-        if (!canRead(team, review, grant?.principal))
+        if (!grant || !canRead(team, review, grant.principal))
           throw new Error(english ? 'Team review access denied. Mention this team with @ in this coaching chat.' : '无权读取该团队。请先在当前培养对话中用 @ 引用该团队。')
+        const sessionId = 'sessionId' in input ? input.sessionId : undefined
+        const specific = sessionId ? grant.sessions.get(sessionId)
+          : seatId ? [...grant.sessions.values()].findLast(g => g.seatId === seatId) : grant.last
+        const denied = () => new Error(english ? 'Seat review access denied. Mention this seat or the whole team first.'
+          : '无权复盘该席位或代次。请先引用相应席位或整个团队。')
+        if (!grant.all && (!specific || (seatId && seatId !== specific.seatId))) throw denied()
         if (overviewTool) return overview(team, review, row.roleId, {
-          seatId: seatId ?? ('sessionId' in input ? undefined : grant?.seatId),
-          sessionId: 'sessionId' in input ? input.sessionId : undefined,
+          seatId: seatId ?? specific?.seatId, sessionId: sessionId ?? (grant.all ? undefined : specific?.sessionId),
         }, exec.signal)
         const { fromTurn, limit = 5, tail = false, generation: requestedGeneration } = transcriptInput.parse(args)
         const { run, seats } = review
-        const seat = seats.find(s => s.seatId === (seatId ?? run.leaderSeatId))
+        const seat = seats.find(s => s.seatId === (seatId ?? (grant.all ? run.leaderSeatId : specific?.seatId)))
         if (!seat) throw new Error(english ? 'Seat does not belong to the mentioned team.' : '该席位不属于所引用的团队。')
-        const generation = requestedGeneration ?? seat.currentGeneration
+        const generation = requestedGeneration ?? (!grant.all && specific ? specific.generation : seat.currentGeneration)
         const history = review.generations.find(g => g.seatId === seat.seatId && g.generation === generation)
+        if (!grant.all && (!history || !grant.sessions.has(history.sessionId))) throw denied()
         if (!history) throw new Error(english ? 'Seat generation not found.' : '未找到该席位代次。')
         return withEvents(team, history.sessionId, (events, start) =>
           transcript(events, start, fromTurn, limit, seat.seatId, generation, tail), exec.signal)

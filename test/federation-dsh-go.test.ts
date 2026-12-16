@@ -154,15 +154,18 @@ it.each(['workbench', 'overview'])('pins leader, brief ID, content and binding r
     values: { [surface === 'workbench' ? 'data.form.text' : 'data.' + key + '.text']: 'Revision' } } })
   await submit(original)
   expect(f.fed.saveScopedBrief).toHaveBeenCalledWith({ runId: 'fed', ownerSeatId: 'lead', briefId: 'b1', expectedHash: 'a'.repeat(64),
-    expectedBindingRevision: 2, text: 'Revision' })
+    expectedBindingRevision: 2, text: 'Revision' }, 3)
   f.briefs[0].bindingRevision++
   f.fed.changes.emit('changed', 'brief', 'fed')
   await vi.waitFor(() => expect(version()).not.toBe(original))
-  await expect(submit(original)).rejects.toThrow(/draft/)
-  await expect(submit(version())).rejects.toThrow(/draft/)
+  await expect(submit(original)).resolves.toEqual({ toast: 'Conflict. Copy draft and reopen brief.' })
+  await expect(submit(version())).resolves.toEqual({ toast: 'Conflict. Copy draft and reopen brief.' })
   f.briefs[0].bindingRevision--
+  f.team.run.topologyRevision++
+  await expect(submit(original)).resolves.toEqual({ toast: 'Conflict. Copy draft and reopen brief.' })
+  f.team.run.topologyRevision--
   f.briefs[0].briefId = 'b2'
-  await expect(submit(original)).rejects.toThrow(/draft/)
+  await expect(submit(original)).resolves.toEqual({ toast: 'Conflict. Copy draft and reopen brief.' })
   expect(f.fed.saveScopedBrief).toHaveBeenCalledTimes(1)
 })
 
@@ -182,7 +185,7 @@ it.each(['another supervisor', 'a leaf leader'])('routes brief editing to the we
   await vi.waitFor(() => expect(current().briefNote).toContain('web workbench'))
   expect(JSON.stringify(current())).not.toContain('Private supervisor brief')
   await expect(panel.actions!.save(target, { locale: 'en', value: { ...args, shownVersion, values: { 'data.form.text': 'stale' } } }))
-    .rejects.toThrow(/web workbench/)
+    .resolves.toEqual({ toast: expect.stringContaining('web workbench') })
   expect(f.fed.saveScopedBrief).not.toHaveBeenCalled()
 })
 
@@ -237,8 +240,8 @@ it('creates a missing leader brief with empty binding preconditions and rejects 
   const value = { ...args, shownVersion: model().version, values: { 'data.form.text': 'First plan' } }
   await panel.actions!.save(scope, { locale: 'en', value })
   expect(f.fed.saveScopedBrief).toHaveBeenCalledWith({ runId: 'fed', ownerSeatId: 'lead', text: 'First plan',
-    briefId: null, expectedHash: null, expectedBindingRevision: null })
+    briefId: null, expectedHash: null, expectedBindingRevision: null }, 3)
   f.briefs.push(oldBrief)
-  await expect(panel.actions!.save(scope, { locale: 'en', value })).rejects.toThrow(/draft/)
+  await expect(panel.actions!.save(scope, { locale: 'en', value })).resolves.toEqual({ toast: 'Conflict. Copy draft and reopen brief.' })
   expect(f.fed.saveScopedBrief).toHaveBeenCalledTimes(1)
 })

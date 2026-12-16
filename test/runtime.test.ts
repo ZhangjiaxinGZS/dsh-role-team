@@ -2583,6 +2583,14 @@ it.each(['en', 'zh'] as const)('delivers the %s collaboration contract and allow
     ? ['whiteboard', 'short Markdown bullets', '300–500', 'hard limit of 1000', 'agreed rules and user constraints', 'settled trade-offs', 'open questions', 'one-sentence conclusion', 'Never copy checklists', 'temporary process or snapshot IDs', 'keep goals, rules and decisions that still apply']
     : ['白板速览', '短句分条', '300–500', '硬上限 1000', '团队共定的规矩与用户红线', '已拍板的关键取舍', '待决项', '只写一句结论', '严禁抄入检查清单', '临时进程或快照 ID', '保留仍生效的目标、规矩与决定']
   const system = JSON.stringify(request(member.currentSessionId).messages.filter(m => m.role === 'system'))
+  const leaderSystem = JSON.stringify(request(root.id).messages.filter(m => m.role === 'system'))
+  const initiative = en
+    ? ['omissions and hidden assumptions', 'without waiting to be asked', 'verify and report back']
+    : ['遗漏和隐含前提', '不等追问', '验证并反馈']
+  for (const phrase of initiative) {
+    expect(system.split(phrase)).toHaveLength(2)
+    expect(leaderSystem).not.toContain(phrase)
+  }
   for (const anchor of anchors) {
     expect(system).toContain(anchor)
     expect(briefTool?.description).toContain(anchor)
@@ -2635,6 +2643,10 @@ it.each(['en', 'zh'] as const)('keeps sample acceptance checks in the %s delegat
   const notice = (leaderPolicy: NonNullable<typeof run.leaderPolicy>) =>
     policyNotice({ ...run, locale, leaderPolicy }, null)!.content
   const delegate = JSON.stringify(notice({ mode: 'delegate' }))
+  const professionalChecks = locale === 'en'
+    ? ['Specify the goal', 'choose their own lines of inquiry, tools and verification steps', 'challenge key assumptions', 'Close gaps or qualify the conclusion']
+    : ['写明目标', '自主选择探索方向、工具和验证步骤', '质疑关键假设', '补齐缺口或限定结论']
+  for (const phrase of professionalChecks) expect(delegate).toContain(phrase)
   const rules = locale === 'en'
     ? ['distinct scope, deliverable format and location', 'verifiable acceptance criteria', 'Check a sample or first milestone',
       'against the goal and brief', 'irreversible external actions, major criteria disputes or a requested preview',

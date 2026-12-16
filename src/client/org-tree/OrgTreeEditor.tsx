@@ -2,6 +2,8 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties
 import type { Input } from '../../shared/runtime.js'
 import type { RoleTeamRpc } from '../../shared/index.js'
 import {
+  isTopologyConflict,
+  topologyConflictCode,
   Modal,
   Notice,
   PathInput,
@@ -103,6 +105,7 @@ function Editor(props: EditorProps) {
   const catalog = useLoad('presets', async () => (create && presets ? presets.list() : []))
   const scheduleTitle = (id: string) => base?.schedules.find((row) => row.scheduleId === id)?.title || id
   const [live, setLive] = useState(base)
+  const [expired, setExpired] = useState(false)
   const [briefMoves, setBriefMoves] = useState<BriefMove[]>([])
   const [schedules, setSchedules] = useState<ScheduleChange[]>([])
   const published = props.roles.filter((r) => r.revision != null)
@@ -140,6 +143,9 @@ function Editor(props: EditorProps) {
   }
   const reset = (d: Detail) => {
     epoch.current++
+    setExpired(false)
+    setSelected(undefined)
+    setAddAt(undefined)
     setBase(d)
     setLive(d)
     setTree(fromDetail(d))
@@ -185,7 +191,9 @@ function Editor(props: EditorProps) {
     }
   }, [base, call])
   const busyIds = [...new Set([...(live?.busySeatIds ?? []), ...(live?.pendingApprovalSeatIds ?? [])])]
-  const stale = !!(base && live && signature(base) !== signature(live))
+  const topologyChanged = expired || base?.run.topologyRevision !== live?.run.topologyRevision
+  const stale = topologyChanged || !!(base && live && signature(base) !== signature(live))
+  const staleNotice = topologyChanged ? t('orgTreeRevisionConflict') : t('conflict')
   const blocked = action.busy || !!busyIds.length || stale || live?.meta.status === 'archived'
   const name = (id: string | null) =>
     tree.seats.find((s) => s.seatId === id)?.displayName ??
@@ -702,6 +710,20 @@ function Editor(props: EditorProps) {
     if (lead) visit(lead, 0)
     return rows
   }
+  function runReorg(work: () => Promise<void>) {
+    return action.run(async () => {
+      try {
+        await work()
+      } catch (e) {
+        if (!base || !isTopologyConflict(e)) throw e
+        // Close the stale confirmation first. A failed refresh must leave editing locked.
+        setPreview(undefined)
+        setExpired(true)
+        reset(await call('getFederatedTeam', { runId: base.run.runId }))
+        throw new Error(t('orgTreeRevisionConflict'))
+      }
+    })
+  }
   async function submit() {
     if (blocked || incomplete) return
     if (props.mode === 'create') {
@@ -721,7 +743,7 @@ function Editor(props: EditorProps) {
       props.onCreated(await call('createFederatedTeam', { ...payload, operationId: op(payload) }))
     } else if (base) {
       const p = await call('previewTeamReorg', { runId: props.runId, draft: topology(tree, base), schedules })
-      if (p.revision !== base.run.topologyRevision) throw new Error('TOPOLOGY_REVISION_CONFLICT')
+      if (p.revision !== base.run.topologyRevision) throw new Error(topologyConflictCode)
       if (p.busySeatIds.length) {
         setLive({ ...base, busySeatIds: p.busySeatIds })
         return
@@ -745,7 +767,7 @@ function Editor(props: EditorProps) {
   const lead = tree.seats.find((s) => s.seatId === tree.leader)
   const busyWarning = busyIds.length
     ? t('orgTreeBusyBanner').replace('{names}', () => busyIds.map(name).join(t('liveTreeNameSeparator'))) : undefined
-  const dialogWarning = busyWarning ?? (stale ? t('conflict') : undefined)
+  const dialogWarning = busyWarning ?? (stale ? staleNotice : undefined)
   const undo = base?.undoableOperationIds.at(-1)
   const showTray = !!parked || drag?.kind === 'seat' || trayExpanded
   const leaderZone = showLeaderDrop && !pointer.pointerOnly && (
@@ -784,9 +806,9 @@ function Editor(props: EditorProps) {
         {live?.meta.status === 'archived' && <p>{t('policyArchived')}</p>}
         {(stale || action.error) && base && (
           <div>
-            {stale && t('conflict')}{' '}
-            <button disabled={action.busy} onClick={() => (dirty ? setDiscard(true) : reload())}>
-              {t('refresh')}
+            {stale && staleNotice}{' '}
+            <button disabled={action.busy} onClick={() => (dirty && !topologyChanged ? setDiscard(true) : reload())}>
+              {t(topologyChanged && dirty ? 'orgTreeDiscardStale' : 'refresh')}
             </button>
           </div>
         )}
@@ -948,7 +970,7 @@ function Editor(props: EditorProps) {
               !!preview ||
               (create ? !(title.trim() && cwd.trim()) : !dirty)
             }
-            onClick={() => action.run(submit)}
+            onClick={() => runReorg(submit)}
           >
             {t(create ? 'create' : 'orgTreePreviewButton')}
           </button>
@@ -1059,7 +1081,7 @@ function Editor(props: EditorProps) {
             <button disabled={action.busy} onClick={() => setPreview(undefined)}>
               {t('cancel')}
             </button>
-            <button className="rt-primary" disabled={blocked} onClick={() => action.run(confirm)}>
+            <button className="rt-primary" disabled={blocked} onClick={() => runReorg(confirm)}>
               {t('orgTreeConfirmCommit')}
             </button>
           </footer>

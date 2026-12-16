@@ -4160,9 +4160,9 @@ it.each(['en', 'zh'] as const)('prefills a localized team chip and a complete ro
   expect(nextReviewMention(draft.prefix + sentRef + draft.suffix, 0)).toMatchObject({ label: title, runId, start: span.start })
   expect(text.split('\n')).toEqual([expect.stringMatching(/\S/), '', expect.stringMatching(/\S/)])
   const requirements = language === 'zh'
-    ? ['全队背景', '队长及相关成员', '只沉淀本角色', '不归入他人职责或经验', '具体案例、一次性项目名或临时路径',
+    ? ['全队背景', '仅授权读取引用时该席位对应代次', '另行引用相应席位或整队', '只沉淀本角色', '不归入他人职责或经验', '具体案例、一次性项目名或临时路径',
       '一次 update_role', '判断标准与协作方式', '没有就跳过', '为何无需更新']
-    : ['team context', 'lead and relevant teammates', 'only this role’s', 'others’ duties and lessons',
+    : ['team context', 'only to its session at the referenced generation', 'reference those seats or the whole team', 'only this role’s', 'others’ duties and lessons',
       'specific cases, one-off project names and temporary paths', 'one update_role call', 'decision criteria',
       'Skip it if none', 'why none was needed']
   for (const term of [seatId, 'inspect_team_overview', 'read_team_transcript', 'generation', 'update_role', 'summary',

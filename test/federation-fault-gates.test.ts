@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -105,7 +107,7 @@ function log(id: string, inherited = 0, origin?: 'subagent') {
 function cut(id: string, inherited = 0) {
   const own = events(id)
   return {
-    events: own,
+    header: {}, events: own, data: { readEvents: async (start: number) => own.slice(start) },
     inheritedEventCount: inherited,
     cursor: own.at(-1)?.seq ?? -1,
     [Symbol.dispose]() {},
@@ -265,6 +267,15 @@ it.each(['end persisted', 'parent enqueued', 'parent claimed', 'sender accounted
     }
     for (let i = 0; i < 2; i++) {
       await restartMail()
+      if (point !== 'end persisted') {
+        const observeSession = vi.fn(async (id: string) => cut(id))
+        const scope = { sessionQuery: { observeSession } } as unknown as Context
+        await settlement.recoverPending(scope, runId, binding('Y'))
+        expect(observeSession).not.toHaveBeenCalled()
+        await settlement.recoverPending(scope, runId, binding('X'))
+        expect(observeSession).toHaveBeenCalledTimes(i === 0 ? 1 : 0)
+        expect(await ledger('settlements')).toMatchObject([{ status: 'confirmed' }])
+      }
       expect(await replay()).toEqual([])
     }
     const key = JSON.stringify([runId, 'author', 1, source, history.at(-1)!.seq])
@@ -780,3 +791,25 @@ it('scans acceptance only to recover an ambiguous receipt, never for fresh deliv
   expect(accepted).toHaveBeenCalledTimes(1)
   expect(enqueue).toHaveBeenCalledTimes(2)
 })
+
+it('C/D recovers immediately after SIGKILL leaves coordinator, brief and schedule locks', async () => {
+  const paths = [join(dir, 'coordinator-' + runId + '.json'), join(dir, 'briefs', runId), join(dir, 'schedule-bindings.json')]
+  const writer = spawn(process.execPath, ['-e', `
+    const lock = require('proper-lockfile')
+    void (async () => {
+      for (const path of process.argv.slice(1)) await lock.lock(path, { realpath: false })
+      process.send('ready')
+      setInterval(() => {}, 1000)
+    })()
+  `, ...paths], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
+  const exit = once(writer, 'exit')
+  try {
+    expect(await Promise.race([once(writer, 'message'), exit])).toEqual(['ready', undefined])
+    expect(paths.every(path => existsSync(path + '.lock'))).toBe(true)
+  } finally {
+    writer.kill('SIGKILL')
+    await exit
+  }
+  await Promise.all([coordinator.recover(runId), coordinator.schedules.list(runId)])
+  expect(paths.filter(path => existsSync(path + '.lock'))).toEqual([])
+}, 25_000)

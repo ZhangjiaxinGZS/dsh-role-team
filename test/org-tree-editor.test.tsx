@@ -16,7 +16,7 @@ import {
   topology,
   validate,
 } from '../src/client/org-tree/model.js'
-import { Client, type FederatedTeamDetail as Detail, type Ui, type Seat } from '../src/client/ui.js'
+import { Client, unwrap, type FederatedTeamDetail as Detail, type Ui, type Seat } from '../src/client/ui.js'
 import type { OrgTreeEditorProps } from '../src/client/org-tree/types.js'
 import en from '../locales/en-US.json' with { type: 'json' }
 
@@ -440,7 +440,7 @@ it('stages resource migration together with removal and requires an explicit new
     ),
   )
 })
-it('rejects an obsolete preview revision and preserves the draft when refresh is cancelled', async () => {
+it('discards an obsolete preview revision and reloads the latest server topology', async () => {
   const { call } = setup()
   await screen.findByRole('button', { name: 'chief' })
   sendMove('peer', 'manager')
@@ -449,11 +449,10 @@ it('rejects an obsolete preview revision and preserves the draft when refresh is
     method === 'previewTeamReorg' ? { revision: 4, busySeatIds: [] } : refresh(method, input),
   )
   fireEvent.click(button(l.orgTreePreviewButton))
-  await screen.findByText('TOPOLOGY_REVISION_CONFLICT')
+  await screen.findByText(l.orgTreeRevisionConflict)
   expect(screen.queryByRole('dialog', { name: l.orgTreePreviewTitle })).toBeNull()
-  fireEvent.click(button(l.refresh))
-  fireEvent.click(button(l.cancel))
-  expect(within(row('manager').parentElement!).getByRole('button', { name: 'peer' })).toBeTruthy()
+  expect(button(l.orgTreePreviewButton)).toHaveProperty('disabled', true)
+  expect(within(row('manager').parentElement!).queryByRole('button', { name: 'peer' })).toBeNull()
   expect(call.mock.calls.filter(([m]) => m === 'commitTeamReorg')).toHaveLength(0)
 })
 it('allows more than 5 levels by default when maxDepth is null and shows drag errors in a floating overlay', async () => {
@@ -1417,16 +1416,94 @@ it('cancels a schedule transfer and never offers reporting for a leader', async 
 })
 
 describe('draft conflict and removal handling', () => {
-  it('preserves the draft on conflicting revisions and discards to the latest server topology', async () => {
+  function rejectTopologyCommit() {
+    return unwrap({
+      ok: false, error: { code: 'TOPOLOGY_REVISION_CONFLICT', message: 'raw' },
+    } as Parameters<typeof unwrap>[0], k => l[k])
+  }
+
+  it('evicts a stale desktop drag after remote CAS rejection, including across remounts', async () => {
+    const d = team()
+    const first = await liveTree(d, false)
+    const read = first.call.getMockImplementation()!
+    const winner = team()
+    winner.run.topologyRevision++
+    winner.seats.find(s => s.seatId === 'manager')!.parentSeatId = 'peer'
+    let committed = false
+    first.call.mockImplementation(async (method, input) => {
+      if (method === 'commitTeamReorg') {
+        committed = true
+        return rejectTopologyCommit()
+      }
+      if (committed && method === 'getFederatedTeam') return winner
+      return read(method, input)
+    })
+    liveDrop(button('peer'), row('manager'))
+    fireEvent.click(button(l.liveTreeDraftConfirm))
+    await screen.findByText(l.orgTreeRevisionConflict)
+    expect(row('manager').style.getPropertyValue('--rt-depth')).toBe('2')
+    expect(row('peer').style.getPropertyValue('--rt-depth')).toBe('1')
+    expect(screen.queryByRole('button', { name: l.liveTreeDraftConfirm })).toBeNull()
+    expect(first.call.mock.calls.filter(([m]) => m === 'commitTeamReorg')).toHaveLength(1)
+    first.unmount()
+    await liveTree(winner, false)
+    expect(screen.queryByRole('button', { name: l.liveTreeDraftConfirm })).toBeNull()
+  })
+
+  it.each([false, true])('closes an expired editor confirmation and blocks stale retries (offline=%s)', async offline => {
+    const { call } = setup()
+    await screen.findByRole('button', { name: 'chief' })
+    sendMove('peer', 'manager')
+    fireEvent.click(button(l.orgTreePreviewButton))
+    const confirm = await screen.findByRole('dialog', { name: l.orgTreePreviewTitle })
+    const winner = team()
+    winner.run.topologyRevision++
+    winner.seats.find(s => s.seatId === 'manager')!.displayName = 'Updated'
+    call.mockImplementationOnce(async () => rejectTopologyCommit())
+      .mockImplementationOnce(async () => {
+        if (offline) throw Error('offline')
+        return winner
+      })
+    fireEvent.click(within(confirm).getByText(l.orgTreeConfirmCommit))
+    await screen.findByText(l.orgTreeRevisionConflict)
+    expect(screen.queryByRole('dialog', { name: l.orgTreePreviewTitle })).toBeNull()
+    expect(button(l.orgTreePreviewButton)).toHaveProperty('disabled', true)
+    if (offline) {
+      call.mockResolvedValueOnce(winner)
+      fireEvent.click(button(l.orgTreeDiscardStale))
+    }
+    await screen.findByRole('button', { name: 'Updated' })
+    expect(button(l.orgTreePreviewButton)).toHaveProperty('disabled', true)
+    expect(call.mock.calls.filter(([m]) => m === 'commitTeamReorg')).toHaveLength(1)
+  })
+
+  it('shows the full desktop removal impact before approval, even when transfers go to the lead', async () => {
+    const d = team()
+    d.seats.push(seat('analyst', 'manager'))
+    d.schedules[0].ownerSeatId = 'manager'
+    d.schedules.push({ ...d.schedules[0], scheduleId: 'ended', status: 'ended' },
+      { ...d.schedules[0], scheduleId: 'shared', scope: 'team' })
+    d.briefs.push({ ...brief('manager', 3), briefId: 'archived', archived: true })
+    const { call } = await liveTree(d, false)
+    fireEvent.click(button(l.orgTreeRemove + ' · manager'))
+    const footer = screen.getByRole('group', { name: l.liveTreeDraftPending })
+    expect(within(footer).getByText('Removing “manager” affects: Direct reports (2) will transfer to chief, Briefs to archive (1), Schedules (1) will transfer to chief')).toBeTruthy()
+    expect(call.mock.calls.some(([m]) => m === 'commitTeamReorg')).toBe(false)
+    fireEvent.click(button(l.liveTreeDraftCancel))
+    expect(row('manager')).toBeTruthy()
+    expect(row('worker').style.getPropertyValue('--rt-depth')).toBe('2')
+    expect(within(row('manager')).getByRole('button', { name: 'daily' })).toBeTruthy()
+  })
+
+  it('discards the live draft when the preflight detects a newer topology', async () => {
     const d = team(),
       { call } = await liveTree(d)
     liveDrop(button('peer'), row('manager'))
     d.run.topologyRevision++
     fireEvent.click(button(l.liveTreeDraftConfirm))
-    await waitFor(() => expect(button(l.liveTreeDraftConfirm)).toHaveProperty('disabled', true))
-    expect(row('peer').style.getPropertyValue('--rt-depth')).toBe('2')
+    await screen.findByText(l.orgTreeRevisionConflict)
+    expect(screen.queryByRole('button', { name: l.liveTreeDraftConfirm })).toBeNull()
     expect(call.mock.calls.some(([m]) => m === 'commitTeamReorg')).toBe(false)
-    fireEvent.click(button(l.liveTreeDraftCancel))
     expect(row('peer').style.getPropertyValue('--rt-depth')).toBe('1')
   })
 
@@ -1443,19 +1520,20 @@ describe('draft conflict and removal handling', () => {
     ).toBeTruthy()
   })
 
-  it('restores the loss warning after remount and archives the removed member’s brief only on approval', async () => {
+  it('restores the removal checklist after remount and archives the removed member’s brief only on approval', async () => {
     const d = team()
     const first = await liveTree(d)
     fireEvent.click(button(l.orgTreeMoreActions + ' · manager'))
     fireEvent.click(button(l.orgTreeRemove))
     expect(row('manager')).toBeNull()
     expect(screen.queryByRole('group', { name: l.orgTreePreviewTitle })).toBeNull()
-    expect(screen.getByText(l.liveTreeOrphanBriefLoss.replace('{names}', 'manager'))).toBeTruthy()
+    const checklist = 'Removing “manager” affects: Direct reports (1) will transfer to chief, Briefs to archive (1)'
+    expect(screen.getByText(checklist)).toBeTruthy()
     expect(first.call.mock.calls.some(([m]) => m === 'commitTeamReorg')).toBe(false)
     first.unmount()
     const { call } = setup({}, d, { mobile: false })
     const restored = await screen.findByRole('group', { name: l.liveTreeDraftPending })
-    await within(restored).findByText(l.liveTreeOrphanBriefLoss.replace('{names}', 'manager'))
+    await within(restored).findByText(checklist)
     const apply = within(restored).getByRole('button', { name: l.liveTreeDraftConfirm })
     await waitFor(() => expect(apply).toHaveProperty('disabled', false))
     fireEvent.click(apply)

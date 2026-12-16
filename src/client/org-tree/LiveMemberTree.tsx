@@ -14,7 +14,10 @@ import {
 import type { RoleTeamRpc } from '../../shared/index.js'
 import { canReport, ReportOption } from '../workbench/ReportOption.js'
 import { BriefConflictDialog } from './BriefConflictDialog.js'
-import { Notice, teamError, useAction, useUi, type Seat, type FederatedTeamDetail as Detail, type Ui } from '../ui.js'
+import {
+  isTopologyConflict, topologyConflictCode, Notice, teamError, useAction, useUi,
+  type Seat, type FederatedTeamDetail as Detail, type Ui,
+} from '../ui.js'
 import {
   briefChanges,
   projectBriefs,
@@ -780,18 +783,15 @@ function MemberTree(props: LiveMemberTreeProps) {
   }
   async function confirmDraft() {
     const approved = draft?.review
-    if (!draft || draft.submitting || drafts.get(props.runId) !== draft || blocked) return
+    if (!draft || draft.submitting || drafts.get(props.runId) !== draft || blocked || revisionConflict) return
     const pending = { ...draft, submitting: true }
     publishDraft(props.runId, pending)
     try {
       const base = await call('getFederatedTeam', { runId: props.runId })
       epoch.current++
       setDetail(base)
-      if (
-        base.run.topologyRevision !== draft.baseRevision ||
-        (approved && reviewStamp(approved.base) !== reviewStamp(base))
-      )
-        throw Error(t('conflict'))
+      if (base.run.topologyRevision !== draft.baseRevision) throw Error(topologyConflictCode)
+      if (approved && reviewStamp(approved.base) !== reviewStamp(base)) throw Error(t('conflict'))
       if (base.meta.status !== 'active' || base.busySeatIds.length || base.pendingApprovalSeatIds.length)
         throw Error(busyNotice(base))
       if (plan && briefStamp(plan.initial) !== briefStamp(base.briefs)) throw Error(t('briefConflict'))
@@ -812,7 +812,7 @@ function MemberTree(props: LiveMemberTreeProps) {
       const input = topology(draft.tree, base)
       const preview =
         approved?.preview ?? (await call('previewTeamReorg', { runId: props.runId, draft: input, schedules }))
-      if (preview.revision !== draft.baseRevision) throw Error(t('conflict'))
+      if (preview.revision !== draft.baseRevision) throw Error(topologyConflictCode)
       if (preview.busySeatIds.length) throw Error(busyNotice(base, preview.busySeatIds))
       const moves = plan?.moves ?? []
       const orphans = projectBriefs(base.briefs, moves).filter((b) => !b.archived && !children(draft.tree, b.ownerSeatId).length)
@@ -864,6 +864,25 @@ function MemberTree(props: LiveMemberTreeProps) {
       expand(true)
       publishDraft(props.runId)
       accepted(next, t('saved'))
+    } catch (e) {
+      if (!isTopologyConflict(e) || drafts.get(props.runId) !== pending) throw e
+      // Evict the shared draft before refreshing so neither finally nor a remount can resubmit it.
+      expand(true)
+      publishDraft(props.runId)
+      setPicker(undefined)
+      setConflict(undefined)
+      op.current.signature = ''
+      epoch.current++
+      try {
+        const latest = await call('getFederatedTeam', { runId: props.runId })
+        epoch.current++
+        setDetail(latest)
+        setFetchError('')
+        props.onChanged()
+      } catch (refreshError) {
+        setFetchError(String(refreshError))
+      }
+      throw Error(t('orgTreeRevisionConflict'))
     } finally {
       if (drafts.get(props.runId) === pending) publishDraft(props.runId, draft)
     }
@@ -1121,7 +1140,31 @@ function MemberTree(props: LiveMemberTreeProps) {
   }
   const stale = !!review && !!detail && reviewStamp(detail) !== reviewStamp(review.base)
   const separator = t('liveTreeNameSeparator')
-  const lostBriefs = draftOrphans.map(b => name(b.ownerSeatId)).join(separator)
+  const lostBriefs = draftOrphans.filter(b => tree?.seats.some(s => s.seatId === b.ownerSeatId))
+    .map(b => name(b.ownerSeatId)).join(separator)
+  // Compare the published seats with the final draft, including chained removals
+  // and explicit reassignments made after the first removal.
+  const removalBase = review?.base ?? detail
+  const removalNotices = draft && removalBase && !revisionConflict ? removalBase.seats.flatMap(seat => {
+    const id = seat.seatId
+    if (seat.status !== 'active' || draft.tree.seats.some(s => s.seatId === id)) return []
+    const parts: string[] = []
+    function transfers(label: string, destinations: string[]) {
+      const grouped = new Map<string, number>()
+      for (const dest of destinations) grouped.set(dest, (grouped.get(dest) ?? 0) + 1)
+      for (const [dest, n] of grouped) parts.push(t('liveTreeRemovalTransfer')
+        .replace('{items}', label.replace('{n}', String(n))).replace('{names}', () => name(dest)))
+    }
+    const reports = removalBase.seats.filter(s => s.status === 'active' && s.parentSeatId === id)
+    transfers(t('liveTreeRemovalReports'), reports.flatMap(s =>
+      draft.tree.seats.find(next => next.seatId === s.seatId)?.parentSeatId ?? []))
+    const archives = draftOrphans.filter(b => b.ownerSeatId === id)
+    if (archives.length) parts.push(t('liveTreeRemovalBriefs').replace('{n}', String(archives.length)))
+    const timers = (review?.schedules ?? draft.schedules).filter(m => m.fromSeatId === id)
+    transfers(t('liveTreeRemovalSchedules'), timers.map(m => m.toSeatId))
+    return parts.length ? [<p key={id}>{t('orgTreeRemovedImpact')
+      .replace('{summary}', () => parts.join(separator)).replace('{name}', () => name(id))}</p>] : []
+  }) : []
   const unfinishedTasks = review?.preview.removalResources.flatMap(r => r.tasks.map(task => task.title)).join(separator)
   const newSchedules = review?.schedules.slice(draft?.schedules.length).map(move => {
     const timer = review.base.schedules.find(s => s.scheduleId === move.scheduleId)
@@ -1264,7 +1307,7 @@ function MemberTree(props: LiveMemberTreeProps) {
             )}
           </header>
           {staleBriefs && <Notice>{t('briefConflict')}</Notice>}
-          {revisionConflict && <Notice>{t('conflict')}</Notice>}
+          {revisionConflict && <Notice>{t('orgTreeRevisionConflict')}</Notice>}
           {(over?.reason || error || action.error || fetchError || shownToast) && (
             <div
               className="rt-live-overlay-notice"
@@ -1600,12 +1643,13 @@ function MemberTree(props: LiveMemberTreeProps) {
           )}
           {draft && (
             <footer ref={footer} className="rt-live-draft" role="group" aria-label={t(review ? 'orgTreePreviewTitle' : 'liveTreeDraftPending')}>
-              {review && (
+              {(review || removalNotices.length > 0) && (
                 <div className="rt-live-draft-notices">
-                  {lostBriefs && <p>{t('liveTreeOrphanBriefLoss').replace('{names}', () => lostBriefs)}</p>}
+                  {removalNotices}
+                  {review && lostBriefs && <p>{t('liveTreeOrphanBriefLoss').replace('{names}', () => lostBriefs)}</p>}
                   {unfinishedTasks && <p>{t('liveTreeRemoveTasksNotice').replace('{tasks}', () => unfinishedTasks)}</p>}
                   {newSchedules && <p>{t('liveTreeRemoveSchedulesNotice').replace('{schedules}', () => newSchedules)}</p>}
-                  {stale && <Notice>{t('conflict')}</Notice>}
+                  {stale && !revisionConflict && <Notice>{t('conflict')}</Notice>}
                 </div>
               )}
               {draft.schedules.length > 0 && !review && <div className="rt-live-draft-notices">
@@ -1621,8 +1665,8 @@ function MemberTree(props: LiveMemberTreeProps) {
               <button data-primary="true" disabled={review ? blocked || stale || draft.submitting : frozen} onClick={() => runChange(confirmDraft)}>
                 {t(review ? 'liveTreeConfirmApply' : 'liveTreeDraftConfirm')}
               </button>
-              <button disabled={!!draft.submitting} onClick={review ? cancel : discard}>
-                {t(review ? 'cancel' : 'liveTreeDraftCancel')}
+              <button disabled={!!draft.submitting} onClick={review && !revisionConflict ? cancel : discard}>
+                {t(revisionConflict ? 'orgTreeDiscardStale' : review ? 'cancel' : 'liveTreeDraftCancel')}
               </button>
               {!review && <small className={lostBriefs ? 'rt-live-draft-warn' : undefined}>
                 {lostBriefs ? t('liveTreeOrphanBriefLoss').replace('{names}', () => lostBriefs) : t('liveTreeDraftPending')}

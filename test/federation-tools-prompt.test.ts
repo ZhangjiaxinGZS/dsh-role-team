@@ -743,14 +743,16 @@ it.each(['zh', 'en'] as const)('keeps evidence, review authority and silent noti
     ? ['承接工作并掌握依据的人决定结果并负责', '只凭新证据改判', '原始事实或来源、可引用的依据、正式更正或需求变更',
       '职位、分歧、他人改判或对齐压力都不算证据', '被质询时重查依据', '支持质询就修正', '支持原结论就引用依据说明为何维持',
       '不同负责人的结果在同一共享依赖上冲突时，由共同上级依据双方证据裁决', '不同事项的结论有别不算冲突',
-      '跨分支沟通仅限真实依赖、交接或负责人主动提问', '仅向同级或下属发送无需行动的知会、非阻塞进度', 'intent: "notice"，不会唤醒对方', '向直属上级交差直接结束本轮自动结算，禁止上行 notice']
+      '同级直联限同一直属上级下的成员', '请对方验证用 question，移交任务才用 handoff',
+      '跨分支的实际依赖、交接或提问，逐级上报请共同上级协调', '仅向同级或下属发送无需行动的知会、非阻塞进度', 'intent: "notice"，不会唤醒对方', '向直属上级交差直接结束本轮自动结算，禁止上行 notice']
     : ['assignee with the evidence decides and owns the result', 'Revise only with new evidence',
       'primary facts or sources, citations, formal corrections or changed requirements',
       'Rank, disagreement, others’ revisions and pressure to conform do not count', 'When challenged, recheck your sources',
       'Correct confirmed errors', 'cite the evidence to explain why your conclusion stands',
       'If owners’ results conflict on a shared dependency, their common supervisor decides based on evidence from both sides',
       'Different findings on separate items do not conflict',
-      'Contact other branches only for real dependencies, handoffs or owner-initiated questions',
+      'Contact peers directly only if you share an immediate supervisor', 'Use question to request verification and handoff only to transfer work',
+      'Route cross-branch dependencies, handoffs or questions up the chain to the common supervisor',
       'only for passive updates and non-blocking progress to peers or direct reports', 'Finish your turn to report completion to your parent automatically. Never send a notice to your parent.']
   const management = locale === 'zh'
     ? ['交付完整性、格式和验收标准', '只裁决共享依赖冲突',
