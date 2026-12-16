@@ -10,7 +10,7 @@
     <a href="#真有用还是烧钱玩具">实测数据</a> ·
     <a href="#1-分钟装上试试">立即安装</a> ·
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">社区讨论</a> ·
-    <span>v0.6.0-rc.2</span>
+    <span>v0.6.0-rc.3</span>
   </p>
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff&amp;label=npm" alt="npm 版本" /></a>
@@ -111,7 +111,7 @@
 
 ## 1 分钟装上试试
 
-本分支的 `0.6.0-rc.2` 适配 DeepSeek Harness `0.3.0-rc.2`，需要 Node.js `^24.22.3 || >=26.13.1`。DSH `0.3.0-alpha.1` 请保留插件 `0.6.0-alpha.1`。使用 DSH `0.2.2-rc.5` 时请继续使用原插件，参阅 [0.5.4 版说明](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4)。不同版本请使用独立的数据目录，避免让新版打开旧版会话。
+本分支的 `0.6.0-rc.3` 适配 DeepSeek Harness `0.3.0-rc.2`，需要 Node.js `^24.22.3 || >=26.13.1`。DSH `0.3.0-alpha.1` 请保留插件 `0.6.0-alpha.1`。使用 DSH `0.2.2-rc.5` 时请继续使用原插件，参阅 [0.5.4 版说明](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4)。不同版本请使用独立的数据目录，避免让新版打开旧版会话。
 
 在本地源码目录中运行以下命令。插件安装在临时 Web 配置中，服务只监听本机。
 

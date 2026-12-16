@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0-rc.3] - 2026-12-16
+
+- Team members now check assignments for missing information and hidden assumptions. When a finding affects a teammate, they share the evidence and ask that teammate to verify it.
+- In delegation mode, leaders set goals and acceptance criteria while specialists choose how to investigate and verify their work. Leaders check assumptions and evidence before presenting conclusions.
+
+- 成员接单后主动检查遗漏和隐含前提。发现影响同级工作的情况时，主动交接依据和待核问题，请对方验证并反馈。
+- 委派模式下，队长明确目标和验收标准，专责成员自主选择探索方向、工具和验证步骤。队长在提交结论前核查关键假设和证据，补齐缺口或说明适用边界。
+
+## [0.6.0-rc.2] - 2026-12-15
+
 - Target DeepSeek Harness 0.3.0-rc.2.
 - Allow explicit deletion of a saved experience in coaching. Show the title before manual deletion and return the memory ID when saving a lesson.
 - Record coaching changes in session events so native, PTC and bridged calls share one change card. Recover confirmed changes from older AGY sessions.
@@ -205,7 +215,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Multi-column and single-column Team Workspace supporting nested subteams (up to depth 8), `@member` mentions, native shared task boards, team-scoped schedules, per-seat model selection, and durable seat replacement (`resetSeat`).
   - Cross-session tool isolation and physical path fencing verified on both Web and macOS Electron Desktop profiles.
 
-[Unreleased]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.6.0-rc.3...HEAD
+[0.6.0-rc.3]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.6.0-rc.2...v0.6.0-rc.3
+[0.6.0-rc.2]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.6.0-rc.1...v0.6.0-rc.2
 [0.5.3]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.0...v0.5.1

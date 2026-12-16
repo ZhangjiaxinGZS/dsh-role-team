@@ -10,7 +10,7 @@
     <a href="#does-it-actually-pay-off">Benchmarks</a> ·
     <a href="#install-in-1-minute">Install</a> ·
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">Discussions</a> ·
-    <span>v0.6.0-rc.2</span>
+    <span>v0.6.0-rc.3</span>
   </p>
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff" alt="npm version" /></a>
@@ -111,7 +111,7 @@ Start with one trained role for a bounded task or static lookup. Use a team for 
 
 ## Install in 1 Minute
 
-This branch builds `0.6.0-rc.2` for DeepSeek Harness `0.3.0-rc.2` with Node.js `^24.22.3 || >=26.13.1`. For DSH `0.3.0-alpha.1`, keep plugin `0.6.0-alpha.1`. Keep the existing plugin on DSH `0.2.2-rc.5` and see the [0.5.4 release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4). Use separate data directories to keep the new host from opening existing sessions.
+This branch builds `0.6.0-rc.3` for DeepSeek Harness `0.3.0-rc.2` with Node.js `^24.22.3 || >=26.13.1`. For DSH `0.3.0-alpha.1`, keep plugin `0.6.0-alpha.1`. Keep the existing plugin on DSH `0.2.2-rc.5` and see the [0.5.4 release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4). Use separate data directories to keep the new host from opening existing sessions.
 
 Run these commands from the plugin checkout to load a local archive in a temporary Web profile on loopback.
 

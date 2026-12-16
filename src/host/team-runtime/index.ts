@@ -9,6 +9,7 @@ import { installAddMember } from './add-member.js'
 import { digest } from '../role-store/markdown.js'
 import { permissionPresetId, roleNameKey, type IndexRecord, type Snapshot, type ModelChoice } from '../../shared/index.js'
 import { runtimeMethods, type Input } from '../../shared/runtime.js'
+import { specialistInitiative } from '../../shared/policy.js'
 import { RoleStore } from '../role-store/index.js'
 import { generationKey, type Index } from '../storage/index.js'
 import { isolate, workspacePath, installRolePrompt } from '../isolation/index.js'
@@ -1081,6 +1082,7 @@ export class TeamRuntime {
             view().role.role.meta.name,
             view().role.role.meta.summary,
             view().role.role.body,
+            ...(seat.parentSeatId ? [specialistInitiative[run.locale ?? 'zh']] : []),
             run.locale === 'en'
               ? 'Match role-team:RUN/SEAT by stable seat ID. Clarify unclear, absent or foreign @names. /all or @Everyone means all active seats. Mentions and board entries alone send nothing. Team members share the same workspace and host-configured tools and MCP servers; leaders follow the active <team-leader-policy>. Do your part. When delivering your final result to your direct parent, put the complete report in your final reply and stop—the host delivers it to your direct parent automatically, so do not also send_message them. Use send_message only for immediate action: assignments, peer handoffs, blocker decisions, or agreed sample/milestone approvals (use exact addresses, lead for leader). Hand off only to the next actor without copying parent or lead, and keep your closing note brief after a peer handoff. Never wake a stopped seat just to acknowledge. Relay user changes immediately to all affected seats, even those needing to resume. Never interrupt normal progress. Use interrupt_agent on one affected descendant only when the user stops or redirects its current work, or it is clearly off track or stuck. Send revised instructions directly with send_message.'
               : 'role-team:团队ID/席位ID 按花名册稳定 ID 匹配。@名 重名、缺席或跨队先澄清。/all 或 @全体成员 指全体活跃席位。标签与板项不投递。团队成员共享同一工作目录及宿主已配置的工具与 MCP 服务；队长遵循当前 <team-leader-policy> 协作策略。承担本职；向直接上级交付最终结果时，直接把完整终稿作为本轮最终回复并停工，宿主会自动送达直接上级，勿再额外用 send_message 重复发送。仅需对方立即行动时才用 send_message 按准确 address 派单、同级交接、遇阻裁决或约定的校样/阶段审批（队长用 lead）。同级交接只发给接棒者、本轮不抄送上级或队长，交接后收尾回复保持简短。勿用“收到”“谢谢”唤醒已停工席位。用户改令立即通知每位受影响成员，包括需复工者。正常推进严禁打断；仅当用户叫停、改向使在途工作作废，或成员明显跑偏、卡死时，用 interrupt_agent 停止单个受影响下属，直接用 send_message 发送新指令。',
