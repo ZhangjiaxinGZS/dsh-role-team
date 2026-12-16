@@ -48,8 +48,8 @@ export function buildStaticSeatPrefix(roleSnapshot: Pick<Snapshot, 'role'>, _sea
   const { meta, body } = roleSnapshot.role
   return [locale === 'en' ? 'Work and reply in English.' : '请用中文协作与回复。', meta.name, meta.summary, body,
     locale === 'en'
-      ? 'Use the latest team-topology notice for local addresses and authority. Follow your direct supervisor’s current brief. End the turn with your complete final report. The host delivers it to your direct supervisor automatically, so do not send it again. Use send_message for assignments, peer handoffs (intent: "handoff"), or interim blockers and questions (intent: "question"). Upward messages default to questions and leave the delegation open. The team lead may use wait_agent to gather results in the same turn or end the turn for asynchronous Fan-In. Interrupt only on a stop, redirection or confirmed stall.'
-      : '按最新组织通知的地址和职权协作，遵循直属上级当前的简报。用完整终稿结束本轮，宿主会自动送达直属上级，无需重复发送。用 send_message 派单、同级交接（intent: "handoff"）或中途上报阻塞和请示（intent: "question"）。向上的消息默认是请示，不关闭委派。总队长可用 wait_agent 在同一轮收齐结果，也可结束本轮并等待宿主异步汇合。仅在叫停、改向或确认卡死时打断。',
+      ? 'Use the latest team-topology notice for local addresses and authority. The latest direct user instruction overrides older briefs and assignments. When redirecting work or changing hard constraints, supervisors must correct any conflicting group brief with update_scoped_brief before assigning via send_message. End the turn with your complete final report. The host delivers it to your direct supervisor automatically, so do not send it again. Use send_message for assignments, peer handoffs (intent: "handoff"), or interim blockers and questions (intent: "question"). Upward messages default to questions and leave the delegation open. The team lead may use wait_agent to gather results in the same turn or end the turn for asynchronous Fan-In. Interrupt only on a stop, redirection or confirmed stall.'
+      : '按最新组织通知的地址和职权协作。用户最新直接指令优先于旧简报和旧派单。主管改向或变更硬约束时，若小组简报有冲突，先用 update_scoped_brief 更正，再用 send_message 派单。用完整终稿结束本轮，宿主会自动送达直属上级，无需重复发送。用 send_message 派单、同级交接（intent: "handoff"）或中途上报阻塞和请示（intent: "question"）。向上的消息默认是请示，不关闭委派。总队长可用 wait_agent 在同一轮收齐结果，也可结束本轮并等待宿主异步汇合。仅在叫停、改向或确认卡死时打断。',
     dispatchDeliveryRule[locale],
   ].filter(Boolean).join('\n')
 }
@@ -81,7 +81,7 @@ export function planTopologySuffix(previous: TopologyCursor | null, snapshot: Sn
     : addedReports ? (en ? 'You have new direct reports.' : '你有新的直属下属。') : null
   const authority = leader ? (en ? 'Team lead.' : '当前为总队长。') : (en ? 'Report to the listed parent.' : '向列出的直属上级汇报。')
   const rights = childIds.length ? (en ? 'Reassign within your subtree, maintain your own brief, interrupt direct reports only.'
-    : '可在本子树改派任务、维护自己的简报、打断直属下属。') : (en ? 'No delegation, brief-writing or interrupt authority.' : '当前无改派、写简报或打断权限。')
+    : '可在本子树改派任务、维护自己的简报、打断直属下属。') : (en ? 'No team delegation, brief-writing or interrupt authority.' : '无团队派单、写简报或打断团队成员的权限。')
   const names = new Map<string, number>()
   for (const { displayName } of [ownAddress, ...n.children, ...n.siblings, ...(n.parent ? [n.parent] : [])])
     names.set(displayName, (names.get(displayName) ?? 0) + 1)
@@ -303,11 +303,14 @@ export class SeatPromptJournal {
       charterVisible ? briefs.readCharter(self.runId) : null,
       self.parentSeatId || hasReports ? briefs.list(self.runId) : [],
     ])
+    const priority = en
+      ? 'Background only. In a conflict, follow the latest direct user instruction or assignment from your direct supervisor.\n'
+      : '仅供协作参考。若有冲突，以本轮用户最新直接指令或直属上级最新派单为准。\n'
     const previousCharter = this.charter.previous(receipt => receipt)
     const delivery = planCharterDelivery(previousCharter.cursor, charter, previousCharter.evicted)
     if (delivery.notice) {
       const text = delivery.notice === 'load'
-        ? (en ? 'Current team charter:\n' : '当前团队总纲：\n') + charter!.text
+        ? priority + (en ? 'Current team charter:\n' : '当前团队总纲：\n') + charter!.text
         : en ? 'Withdraw the previous team charter.' : '撤回先前的团队总纲及其约束。'
       notices.push(createUserMessage({ source: { kind: 'team-charter', form: 'notice', cursor: delivery.cursor,
         summary: boundContextSummary(en ? 'Team charter' : '团队总纲') }, content: [{ type: 'text', text }] }))
@@ -318,7 +321,7 @@ export class SeatPromptJournal {
     if (planned.notices.length) {
       const text = planned.notices.map(n => n.kind === 'withdraw'
         ? (en ? 'Withdraw the previous supervisor’s brief.' : '撤回原上级简报及其约束。')
-        : (en ? 'Current direct supervisor’s brief:\n' : '当前直属上级简报：\n') + n.text).join('\n')
+        : priority + (en ? 'Current direct supervisor’s brief:\n' : '当前直属上级简报：\n') + n.text).join('\n')
       notices.push(createUserMessage({ source: { kind: 'team-scoped-brief', form: 'notice', cursor: planned.cursor,
         summary: boundContextSummary(en ? 'Direct supervisor’s brief' : '直属上级简报') }, content: [{ type: 'text', text }] }))
     }

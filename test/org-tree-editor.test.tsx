@@ -317,12 +317,18 @@ it.each(['replace', 'merge'] as const)(
     )
   },
 )
-it('moves a schedule immediately, renders the new owner, then conditionally undoes the operation', async () => {
+it('confirms a schedule move with one-hop reporting and undoes the operation', async () => {
   const { call, onChanged } = setup()
   await screen.findByRole('button', { name: 'chief' })
   const data = dragTag('chief', 'daily')
   expect(data.types).toEqual([mime.schedule])
   fireEvent.drop(row('worker'), { dataTransfer: data })
+  const dialog = within(screen.getByRole('dialog', { name: l.orgTreeMoveSchedule }))
+  expect(call.mock.calls.some(([method]) => method === 'moveTeamAttachment')).toBe(false)
+  const report = dialog.getByRole('checkbox', { name: l.scheduleReportOnce }) as HTMLInputElement
+  expect(report.checked).toBe(false)
+  fireEvent.click(report)
+  fireEvent.click(dialog.getByText(l.orgTreeConfirmCommit))
   await waitFor(() =>
     expect(within(row('worker')).getByText('daily', { exact: false, selector: '.rt-org-grip' })).toBeTruthy(),
   )
@@ -331,6 +337,7 @@ it('moves a schedule immediately, renders the new owner, then conditionally undo
     scheduleId: 'daily',
     fromSeatId: 'chief',
     toSeatId: 'worker',
+    reportToParent: true,
     expectedBindingRevision: 4,
   })
   fireEvent.click(button(l.orgTreeUndo))
@@ -419,6 +426,7 @@ it('stages resource migration together with removal and requires an explicit new
   fireEvent.change(screen.getByRole('combobox', { name: l.orgTreeMoveSchedule + ' · daily' }), {
     target: { value: 'seat:worker' },
   })
+  fireEvent.click(button(l.orgTreeConfirmCommit))
   fireEvent.click(button(l.orgTreePreviewButton))
   const confirm = await screen.findByRole('dialog', { name: l.orgTreePreviewTitle })
   expect(call.mock.calls.some(([name]) => name === 'moveTeamAttachment')).toBe(false)
@@ -427,7 +435,7 @@ it('stages resource migration together with removal and requires an explicit new
     expect(call).toHaveBeenCalledWith(
       'commitTeamReorg',
       expect.objectContaining({
-        schedules: [{ scheduleId: 'daily', fromSeatId: 'peer', toSeatId: 'worker', expectedBindingRevision: 4 }],
+        schedules: [{ scheduleId: 'daily', fromSeatId: 'peer', toSeatId: 'worker', expectedBindingRevision: 4, reportToParent: false }],
       }),
     ),
   )
@@ -550,6 +558,7 @@ it('opens a single attachment destination picker on demand and closes it after t
   expect(screen.queryByRole('combobox', { name: briefLabel })).toBeNull()
   const move = screen.getByRole('combobox', { name: scheduleLabel })
   fireEvent.change(move, { target: { value: 'seat:worker' } })
+  fireEvent.click(button(l.orgTreeConfirmCommit))
   await waitFor(() => expect(onChanged).toHaveBeenCalledOnce())
   expect(
     within(row('worker')).getByRole('button', { name: scheduleLabel }).getAttribute('aria-expanded'),
@@ -902,15 +911,15 @@ describe('live member tree', () => {
     try {
       for (const action of [l.orgTreeAddChild, l.orgTreeRename, l.orgTreeRemove]) {
         fireEvent.click(button(action + ' · worker'))
-        expect(notice()).toBe(l.liveTreeBusyNotice)
+        expect(notice()).toBe(l.orgTreeBusyBanner.replace('{names}', 'chief'))
         expect(screen.queryByRole('textbox')).toBeNull()
         act(() => vi.advanceTimersByTime(1000))
       }
       fireEvent.click(schedule)
-      expect(notice()).toBe(l.liveTreeBusyNotice)
+      expect(notice()).toBe(l.orgTreeBusyBanner.replace('{names}', 'chief'))
       expect(screen.queryByRole('combobox')).toBeNull()
       act(() => vi.advanceTimersByTime(2599))
-      expect(notice()).toBe(l.liveTreeBusyNotice)
+      expect(notice()).toBe(l.orgTreeBusyBanner.replace('{names}', 'chief'))
       act(() => vi.advanceTimersByTime(1))
       expect(notice()).toBeUndefined()
       for (const source of [worker, schedule]) {
@@ -918,16 +927,16 @@ describe('live member tree', () => {
         pointer(window, 'pointermove', 15)
         expect(notice()).toBeUndefined()
         pointer(window, 'pointermove', 16)
-        expect(notice()).toBe(l.liveTreeBusyNotice)
+        expect(notice()).toBe(l.orgTreeBusyBanner.replace('{names}', 'chief'))
         expect(document.querySelector('.rt-live-ghost')).toBeNull()
         pointer(window, 'pointerup', 16)
         fireEvent.click(source)
         expect(select).not.toHaveBeenCalled()
-        expect(notice()).toBe(l.liveTreeBusyNotice)
+        expect(notice()).toBe(l.orgTreeBusyBanner.replace('{names}', 'chief'))
         act(() => vi.advanceTimersByTime(2600))
       }
       expect(fireEvent.dragStart(schedule)).toBe(false)
-      expect(notice()).toBe(l.liveTreeBusyNotice)
+      expect(notice()).toBe(l.orgTreeBusyBanner.replace('{names}', 'chief'))
       expect(screen.queryByText(l.liveTreeDraftConfirm)).toBeNull()
       expect(call.mock.calls.every(([method]) => method === 'getFederatedTeam')).toBe(true)
     } finally {
@@ -1269,7 +1278,8 @@ it('pins the charter and team timers to the draft leader while group briefs and 
   const charter = within(row('peer')).getByRole('button', { name: l.charterTab })
   const group = within(row('chief')).getByRole('button', { name: l.groupBriefTab })
   const teamTimer = within(row('peer')).getByRole('button', { name: l.liveTreeTeamScheduleTag + ' · weekly' })
-  for (const source of [charter, group, teamTimer]) {
+  expect(group.hasAttribute('data-tree-drag-source')).toBe(true)
+  for (const source of [charter, teamTimer]) {
     expect(source.hasAttribute('data-tree-drag-source')).toBe(false)
     pointer(source, 'pointerdown', 0)
     pointer(window, 'pointermove', 10)
@@ -1320,13 +1330,90 @@ it('restores a collapsed canvas branch after pointer cancellation and keeps HTML
   }
 })
 
-it('keeps the live header free of undo even when the server reports undoable operations', async () => {
+it('offers undo for the latest committed operation on desktop, never during an unsaved draft', async () => {
   const d = team()
   d.undoableOperationIds = ['older', 'latest']
-  await liveTree(d)
-  const header = document.querySelector<HTMLElement>('.rt-live-panel header')!
-  expect(header.querySelector('strong')?.textContent).toBe(l.members)
-  expect(within(header).queryAllByRole('button')).toHaveLength(0)
+  const { call } = await liveTree(d, false)
+  const undo = button(l.orgTreeUndo) as HTMLButtonElement
+  liveDrop(button('peer'), row('manager'))
+  expect(undo.disabled).toBe(true)
+  fireEvent.click(button(l.liveTreeDraftCancel))
+  fireEvent.click(undo)
+  await screen.findByText(l.orgTreeUndoDone)
+  expect(call).toHaveBeenCalledWith('undoTeamReorg', { runId: expect.any(String), operationId: 'latest' })
+})
+
+it.each(['replace', 'merge'] as const)('guards desktop brief drops and commits %s only with both versions', async mode => {
+  vi.stubGlobal('PointerEvent', MouseEvent)
+  const { call } = await liveTree(team(), false)
+  const source = within(row('manager')).getByRole('button', { name: l.groupBriefTab })
+  const release = holdOver(source, 'worker', .5)
+  expect(row('worker').dataset.drop).toBe('invalid')
+  release()
+  expect(screen.getByRole('alert').textContent).toContain(l.orgTreeLeafBriefReject)
+  holdOver(source, 'chief', .5)()
+  const conflict = () => within(screen.getByRole('dialog', { name: l.orgTreeBriefConflictTitle }))
+  expect(conflict().getByText(l.orgTreeMergedPreview).nextElementSibling?.textContent).toBe('chief notes\n\nmanager notes')
+  fireEvent.click(conflict().getByText(l.cancel))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.queryByText(l.liveTreeDraftConfirm)).toBeNull()
+  holdOver(source, 'chief', .5)()
+  fireEvent.click(conflict().getByText(mode === 'merge' ? l.orgTreeBriefMerge : l.orgTreeBriefReplace))
+  expect(call.mock.calls.map(([method]) => method)).toEqual(['getFederatedTeam'])
+  expect(within(row('manager')).queryByText(l.groupBriefTab)).toBeNull()
+  fireEvent.click(button(l.liveTreeDraftConfirm))
+  await screen.findByText(l.saved)
+  expect(call).toHaveBeenCalledWith('commitTeamReorg', expect.objectContaining({ briefs: [{
+    briefId: 'brief-manager', expectedHash: 'hash-manager', expectedBindingRevision: 1,
+    targetSeatId: 'chief', expectedTargetHash: 'hash-chief', expectedTargetBindingRevision: 2, conflictMode: mode,
+  }] }))
+})
+
+it('rejects a reviewed desktop merge if a brief changed before the final submit', async () => {
+  const d = team()
+  const { call } = await liveTree(d, false)
+  liveDrop(within(row('manager')).getByRole('button', { name: l.groupBriefTab }), row('chief'))
+  fireEvent.click(button(l.orgTreeBriefMerge))
+  call.mockResolvedValueOnce({ ...d, briefs: [d.briefs[0], { ...d.briefs[1], hash: 'new' }] })
+  fireEvent.click(button(l.liveTreeDraftConfirm))
+  await screen.findAllByText(l.briefConflict)
+  expect(call.mock.calls.some(([method]) => method === 'commitTeamReorg')).toBe(false)
+  fireEvent.click(button(l.liveTreeDraftCancel))
+})
+
+it('keeps the reporting setting through repeated desktop drops and lets the user turn it off', async () => {
+  const d = team()
+  Object.assign(d.schedules[0], { ownerSeatId: 'peer', reportToParent: true })
+  const { call } = await liveTree(d, false)
+  liveDrop(button('daily'), row('manager'))
+  const option = () => screen.getByRole('checkbox') as HTMLInputElement
+  expect(option().checked).toBe(true)
+  fireEvent.click(option())
+  liveDrop(button('daily'), row('worker'))
+  expect(option().checked).toBe(false)
+  fireEvent.click(button(l.liveTreeDraftConfirm))
+  await screen.findByText(l.saved)
+  expect(call).toHaveBeenCalledWith('commitTeamReorg', expect.objectContaining({
+    schedules: [expect.objectContaining({ scheduleId: 'daily', toSeatId: 'worker', reportToParent: false })],
+  }))
+})
+
+it('cancels a schedule transfer and never offers reporting for a leader', async () => {
+  const d = team()
+  Object.assign(d.schedules[0], { ownerSeatId: 'peer', reportToParent: true })
+  const { call } = setup({}, d)
+  await screen.findByRole('button', { name: 'chief' })
+  fireEvent.drop(row('worker'), { dataTransfer: dragTag('peer', 'daily') })
+  const dialog = () => within(screen.getByRole('dialog', { name: l.orgTreeMoveSchedule }))
+  expect((dialog().getByRole('checkbox') as HTMLInputElement).checked).toBe(true)
+  fireEvent.click(dialog().getByText(l.cancel))
+  expect(call.mock.calls.some(([method]) => method === 'moveTeamAttachment')).toBe(false)
+  fireEvent.drop(row('chief'), { dataTransfer: dragTag('peer', 'daily') })
+  expect(dialog().queryByRole('checkbox')).toBeNull()
+  fireEvent.click(dialog().getByText(l.orgTreeConfirmCommit))
+  await waitFor(() => expect(call).toHaveBeenCalledWith('moveTeamAttachment', expect.objectContaining({
+    change: expect.objectContaining({ toSeatId: 'chief', reportToParent: false }),
+  })))
 })
 
 describe('draft conflict and removal handling', () => {

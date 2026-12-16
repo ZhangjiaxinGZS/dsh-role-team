@@ -736,7 +736,7 @@ export class FederationRuntime implements FederatedRuntimeView {
       if (!row) throw new Error('Schedule not bound to this team')
       const leaderSeatId = this.store.read(x.runId).run!.leaderSeatId
       const targetSeatId = x.scope === 'team' ? leaderSeatId : x.ownerSeatId ?? row.ownerSeatId
-      const operationId = digest(JSON.stringify([x.scheduleId, row.bindingRevision, x.scope, targetSeatId]))
+      const operationId = digest(JSON.stringify([x.scheduleId, row.bindingRevision, x.scope, targetSeatId, ...(x.reportToParent === undefined ? [] : [x.reportToParent])]))
       await this.coordinator.schedules.setScope({ ...x, operationId, targetSeatId, teamBusy: false, expectedBindingRevision: row.bindingRevision })
       this.emit('schedules', x.runId)
       return this.detail(x.runId)
@@ -1456,7 +1456,7 @@ export class FederationRuntime implements FederatedRuntimeView {
     return (await this.scheduler().catalog()).flatMap(task => {
       const binding = bindings.get(task.id)
       return binding && task.target.kind === 'session' && task.target.sessionId === binding.targetSessionId
-        ? [{ row: scheduleRow(task), binding }] : []
+        ? [{ row: { ...scheduleRow(task), reportToParent: binding.reportToParent }, binding }] : []
     })
   }
   async schedules(id: string) {
@@ -1495,7 +1495,7 @@ export class FederationRuntime implements FederatedRuntimeView {
       try {
         await this.coordinator.schedules.register({
           runId: x.runId,
-          ownerSeatId, scope,
+          ownerSeatId, scope, reportToParent: x.reportToParent,
           scheduleId: task.id,
         })
       } catch (error) {
@@ -1515,7 +1515,7 @@ export class FederationRuntime implements FederatedRuntimeView {
         }
       }
       this.emit('schedules', x.runId)
-      return scheduleRow(task)
+      return { ...scheduleRow(task), reportToParent: x.reportToParent ?? false }
     })
   }
   private async ownedSchedule(runId: string, id: string, ownerSeatId?: string) {
@@ -1543,6 +1543,8 @@ export class FederationRuntime implements FederatedRuntimeView {
       ...(x.prompt !== undefined && { prompt: x.prompt }),
       ...(x.timing && { timing: nativeTiming(x.timing) }),
     }
+    // Even a reporting-only edit must pass the native revision check and advance updatedAt.
+    if (x.reportToParent !== undefined && !Object.keys(patch).length) patch.title = s.title
     if ((x.action === 'update') !== !!Object.keys(patch).length) throw new Error('Invalid schedule edit')
     const result =
       x.action === 'run'
@@ -1557,6 +1559,8 @@ export class FederationRuntime implements FederatedRuntimeView {
                 },
           )
     if ('code' in result) throw new Error(result.code)
+    if (x.reportToParent !== undefined)
+      await this.coordinator.schedules.setReporting({ runId: x.runId, scheduleId: x.id }, x.reportToParent)
     if (x.action === 'delete' || x.action === 'pause' || x.action === 'resume')
       await this.coordinator.schedules.syncStatus(
         x.runId,

@@ -27,7 +27,7 @@ export const timing = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('every'), every_seconds: z.int().min(60) }),
   z.strictObject({ kind: z.literal('rrule'), rrule: text }),
 ])
-export const scheduleDraft = z.strictObject({ title: text.max(120), prompt: text, timing })
+export const scheduleDraft = z.strictObject({ title: text.max(120), prompt: text, timing, reportToParent: z.boolean().optional() })
 export const scheduleChange = z.strictObject({
   id: text,
   action: z.enum(['update', 'pause', 'resume', 'run', 'delete']),
@@ -35,6 +35,7 @@ export const scheduleChange = z.strictObject({
   title: text.max(120).optional(),
   prompt: text.optional(),
   timing: timing.optional(),
+  reportToParent: z.boolean().optional(),
 })
 export const scheduleRow = scheduleDraft.extend({
   id: text,

@@ -200,7 +200,17 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
     ...(reason !== 'completed' && { urgent: true }),
   })
   const silent: SettlementReport = { key, parent, action: 'silent', status: 'confirmed', text: '' }
-  if (reason !== 'completed') return wake('report', true)
+  // A one-hop notification cannot discharge unrelated work at the receiving supervisor.
+  if (!human && relay && relays.every(source => 'causality' in source && source.causality === 'notice')) return silent
+  if (!human && !relay && !scheduleIds.length && !close().length &&
+      inputs.some(e => e.data.source.kind === 'subagent-settled' && e.data.source.form === 'notice')) {
+    const inbox = collectInboxMessageIds(events)
+    if (!inputs.some(e => e.data.source.kind !== 'subagent-settled' && isInboundWorkMessage(e, inbox))) return silent
+  }
+  // Apply the same reporting policy to failed reminders, without closing a live assignment.
+  if (scheduleIds.length && listSchedules && !(await listSchedules()).some(row =>
+    row.reportToParent && row.ownerSeatId === turn.from.seatId && scheduleIds.includes(row.scheduleId))) return silent
+  if (reason !== 'completed') return scheduleIds.length ? wake('notice', false) : wake('report', true)
 
   // FYIs are non-work calls. They neither discharge nor defer the turn's settlement.
   const sent = receipts.filter(r => r.intent !== 'notice')
@@ -220,11 +230,7 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
       || ('senderSessionId' in source && source.senderSessionId === parent.sessionId) || ('relation' in source && source.relation === 'child'))
   })) return { ...silent, reference: question.deliveryId, closedDelegations: close() }
 
-  if (scheduleIds.length) {
-    if (listSchedules && !(await listSchedules()).some(row =>
-      row.reportToParent && row.ownerSeatId === turn.from.seatId && scheduleIds.includes(row.scheduleId))) return silent
-    return wake('notice', false)
-  }
+  if (scheduleIds.length) return wake('notice', false)
 
   // Reading a parked FYI alone is not an assignment.
   if (!human && !relay && inputs.some(e => isDirectNoticeSource(e.data.source))) {

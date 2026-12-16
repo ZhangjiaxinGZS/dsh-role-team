@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useImperativeHandle, useRef, useState, t
 import { BRIEF_RAW_LIMIT, BRIEF_UNIT_LIMIT, CHARTER_UNIT_LIMIT, GROUP_BRIEF_UNIT_LIMIT, countBriefUnits } from '../../shared/brief-length.js'
 import { resolveBriefAttribution, type BriefActorRole } from '../../shared/federation-briefs.js'
 import type { TeamBrief } from '../../shared/index.js'
-import { Modal, Notice, useAction, useLoad, useUi, type Run, type FederatedTeamDetail } from '../ui.js'
+import { Modal, Notice, teamError, useAction, useLoad, useUi, type Run, type FederatedTeamDetail } from '../ui.js'
 
 import { useFederatedPanelData, type FederatedPanelData } from './TaskBoard.js'
 
@@ -58,13 +58,13 @@ function ScopedBriefPanel({ run, guard, federation, section = 'charter', briefTa
     const result = await call('saveScopedBrief', { runId: run.runId, ownerSeatId: owner.seatId, text,
       briefId: base?.briefId ?? null, expectedHash: base?.hash ?? null, expectedBindingRevision: base?.bindingRevision ?? null })
     if (result.ok) return { ok: true }
-    if (result.error !== 'BRIEF_CONFLICT') throw new Error(result.error)
+    if (result.error !== 'BRIEF_CONFLICT') throw new Error(teamError(t, result.error) ?? result.error)
     return { ok: false, current: current(await read()) }
   }
   const saveCharter: Save = async (text, base) => {
     const result = await call('saveTeamCharter', { runId: run.runId, text, expectedHash: base?.hash ?? null })
     if (result.ok) return { ok: true }
-    if (result.error !== 'BRIEF_CONFLICT') throw new Error(result.error)
+    if (result.error !== 'BRIEF_CONFLICT') throw new Error(teamError(t, result.error) ?? result.error)
     return { ok: false, current: (await read()).charter ?? null }
   }
   const editorRun = { ...run, status: team.meta.status }

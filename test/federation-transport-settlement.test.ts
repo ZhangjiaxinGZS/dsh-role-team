@@ -408,6 +408,21 @@ it.each([false, true])('uses a native reminder ID and its reportToParent=%s bind
   expect(listSchedules).toHaveBeenCalledTimes(1)
 })
 
+it.each([false, true])('never cascades a reminder or closes unrelated work (reportToParent=%s)', async reportToParent => {
+  restart({ listSchedules: async () => [{ scheduleId: 'clock', ownerSeatId: 'x', reportToParent, status: 'active' as const }] })
+  await dispatch('root', 'a', 'upstream')
+  await dispatch('a', 'x', 'local')
+  const history = [start(), scheduleInput(2, renderReminderFraming(reminder('clock'))), assistant(7, [text('Progress')])]
+  expect(await settle('x', history, end('error'))).toMatchObject({ action: reportToParent ? 'wake' : 'silent' })
+  expect(received('a')).toHaveLength(reportToParent ? 2 : 1)
+  if (reportToParent) {
+    expect(inbound('a').source).toMatchObject({ causality: 'notice' })
+    expect(await finish('a', 2, inbound('a'), 'reviewed')).toMatchObject({ action: 'silent' })
+  }
+  expect(received('root')).toHaveLength(0)
+  expect(await openDelegations()).toHaveLength(2)
+})
+
 it('reports a reminder batch if an owned occurrence opted in and no direct parent report exists', async () => {
   const listSchedules = vi.fn(async () => [
     { scheduleId: 'quiet', ownerSeatId: 'x', reportToParent: false, status: 'active' as const },

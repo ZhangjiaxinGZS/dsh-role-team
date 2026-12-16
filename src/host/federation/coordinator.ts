@@ -35,7 +35,7 @@ export type BriefChange = {
   targetSeatId: string | null // null is explicit archive
   conflictMode?: 'replace' | 'merge'; expectedTargetHash?: string; expectedTargetBindingRevision?: number
 }
-export type ScheduleChange = { scheduleId: string; fromSeatId: string; toSeatId: string; expectedBindingRevision: number }
+export type ScheduleChange = { reportToParent?: boolean; scheduleId: string; fromSeatId: string; toSeatId: string; expectedBindingRevision: number }
 type Draft = TopologyDraft | { leaderSeatId: string }
 export type FederationReorg = {
   operationId: string; expectedTopologyRevision: number; draft: Draft
@@ -48,12 +48,12 @@ const id = z.string().min(1)
 const nodeSchema = topologyDraftSchema.shape.seats.element
 const briefPatch = z.object({ before: scopedBrief, after: scopedBrief })
 const taskPatch = z.object({ before: federationTask, after: federationTask })
-const scheduleChange = z.object({ scheduleId: id, fromSeatId: id, toSeatId: id, expectedBindingRevision: z.int().positive() })
+const scheduleChange = z.object({ reportToParent: z.boolean().optional(), scheduleId: id, fromSeatId: id, toSeatId: id, expectedBindingRevision: z.int().positive() })
 const stepSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('topology'), request: topologyRequestSchema }),
   z.object({ kind: z.literal('create'), node: nodeSchema }),
   z.object({ kind: z.literal('briefs'), changes: z.array(briefPatch) }),
-  z.object({ kind: z.literal('schedule'), change: scheduleChange }),
+  z.object({ kind: z.literal('schedule'), change: scheduleChange, previousReportToParent: z.boolean().optional() }),
   z.object({ kind: z.literal('tasks'), changes: z.array(taskPatch) }),
   z.object({ kind: z.literal('workspace'), from: id.nullable(), to: id }),
   z.object({ kind: z.literal('resetSchedules'), old: nodeSchema, next: nodeSchema }),
@@ -390,6 +390,8 @@ export class FederationCoordinator {
     }
     if (rows.some(s => s.status !== 'ended' && !nodes.some(n => n.seatId === s.ownerSeatId) &&
         !changes.some(m => m.scheduleId === s.scheduleId))) throw new Error('Move schedules before removing their owner')
+    return changes.map(change => ({ kind: 'schedule' as const, change,
+      previousReportToParent: rows.find(row => row.scheduleId === change.scheduleId)!.reportToParent }))
   }
 
   createFederatedTeam(input: { runId: string; operationId: string; draft: TopologyDraft; maxDepth?: number | null }) {
@@ -419,12 +421,12 @@ export class FederationCoordinator {
         }
       }
       const changes = planBriefChanges(await this.briefs.list(runId), request.briefs ?? [], p.draft.seats)
-      await this.checkSchedules(runId, p.draft.seats, moves, await this.schedules.list(runId))
+      const scheduleSteps = await this.checkSchedules(runId, p.draft.seats, moves, await this.schedules.list(runId))
       const steps: Step[] = [{ kind: 'topology', request: { runId, operationId: opKey(runId, request.operationId, 'topology'),
         expectedTopologyRevision: p.revision, change: { kind: 'draft', draft: p.draft } } }]
       for (const node of p.added) steps.push({ kind: 'create', node })
       if (changes.length) steps.push({ kind: 'briefs', changes })
-      for (const change of moves) steps.push({ kind: 'schedule', change })
+      steps.push(...scheduleSteps)
       return rows => {
         const taskChanges = planTaskChanges(rows, prior, p.draft)
         if (taskChanges.length) steps.push({ kind: 'tasks', changes: taskChanges })
@@ -442,8 +444,7 @@ export class FederationCoordinator {
         const changes = planBriefChanges(await this.briefs.list(runId), [request.change], nodes)
         return changes.length ? [{ kind: 'briefs', changes }] : []
       }
-      await this.checkSchedules(runId, nodes, [request.change], await this.schedules.list(runId))
-      return [{ kind: 'schedule', change: request.change }]
+      return this.checkSchedules(runId, nodes, [request.change], await this.schedules.list(runId))
     })
   }
 
@@ -494,9 +495,9 @@ export class FederationCoordinator {
       try { validateBriefOwners(briefs, nodes) } catch { return conflict() }
       if (reverseBriefs.length) steps.push({ kind: 'briefs', changes: reverseBriefs })
       const schedules = await this.schedules.list(runId)
-      const reverseMoves = original.steps.flatMap(step => step.kind === 'schedule' ? [{
+      const reverseMoves: ScheduleChange[] = original.steps.flatMap(step => step.kind === 'schedule' ? [{
         scheduleId: step.change.scheduleId, fromSeatId: step.change.toSeatId, toSeatId: step.change.fromSeatId,
-        expectedBindingRevision: step.change.expectedBindingRevision + 1,
+        expectedBindingRevision: step.change.expectedBindingRevision + 1, reportToParent: step.previousReportToParent,
       }] : [])
       const restoredLeader = nodes.find(n => n.parentSeatId === null)!.seatId
       for (const b of schedules) {
@@ -505,8 +506,7 @@ export class FederationCoordinator {
           reverseMoves.push({ scheduleId: b.scheduleId, fromSeatId: b.ownerSeatId, toSeatId: restoredLeader,
             expectedBindingRevision: b.bindingRevision })
       }
-      try { await this.checkSchedules(runId, nodes, reverseMoves, schedules) } catch { return conflict() }
-      steps.push(...reverseMoves.map(change => ({ kind: 'schedule' as const, change })))
+      try { steps.push(...await this.checkSchedules(runId, nodes, reverseMoves, schedules)) } catch { return conflict() }
       return rows => {
         const reversals = new Map<string, TaskPatch>()
         const restored = new Set(nodes.map(node => node.seatId))

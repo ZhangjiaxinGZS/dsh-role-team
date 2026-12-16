@@ -238,13 +238,13 @@ export class TeamSchedules {
     add(
       'team_schedule_create',
       'After explicit user confirmation of time, frequency and instructions, schedule delivery to this team leader.',
-      scheduleDraft.omit({ timing: true }).extend(timingFields),
+      scheduleDraft.omit({ reportToParent: true, timing: true }).extend(timingFields),
       ({ title, prompt, ...fields }) => this.create({ runId, ...scheduleDraft.parse({ title, prompt, timing: scheduleTiming(fields) }) }),
     )
     add(
       'team_schedule_change',
       'Manage one task from team_schedule_list using its latest updatedAt as expectedUpdatedAt.',
-      scheduleChange.omit({ timing: true, expectedUpdatedAt: true }).extend({
+      scheduleChange.omit({ reportToParent: true, timing: true, expectedUpdatedAt: true }).extend({
         ...toolTiming.partial().shape, expectedUpdatedAt: z.string().optional(),
       }),
       ({ id, action, title, prompt, expectedUpdatedAt, ...fields }) => this.change({

@@ -78,8 +78,27 @@ export function useUi() {
   if (!ctx) throw new Error('Missing role team client')
   return ctx
 }
-export function unwrap<T>(r: RemoteResult<T>): T {
-  if (!r.ok) throw new Error(r.error.message)
+export function teamError(t: Ui['t'], code?: string, details?: unknown): string | undefined {
+  if (code === 'BRIEF_TARGET_MUST_HAVE_REPORTS') return t('orgTreeLeafBriefReject')
+  if (code === 'ADDRESS_UNAVAILABLE') return t('teamAddressUnavailable')
+  if (code === 'TEAM_BUSY_REORG_BLOCKED') {
+    const names = details && typeof details === 'object' && 'blockingSeatNames' in details && details.blockingSeatNames
+    const list = Array.isArray(names) ? names.filter(n => typeof n === 'string' && n.trim()) : []
+    return list.length ? t('orgTreeBusyBanner').replace('{names}', () => list.join(t('liveTreeNameSeparator'))) : t('liveTreeBusyNotice')
+  }
+  if (code === 'BRIEF_CONFLICT' || code === 'BRIEF_TARGET_OCCUPIED') {
+    const parts = [t(code === 'BRIEF_CONFLICT' ? 'briefConflict' : 'briefTargetOccupied')]
+    for (const key of ['source', 'target'] as const) {
+      const item = details && typeof details === 'object' && Reflect.get(details, key)
+      if (typeof item?.preview === 'string' && item.preview.trim())
+        parts.push(t(key === 'source' ? 'briefSourcePreview' : 'briefTargetPreview') + ' · ' + item.preview)
+    }
+    return parts.join(' — ')
+  }
+}
+
+export function unwrap<T>(r: RemoteResult<T>, t?: Ui['t']): T {
+  if (!r.ok) throw new Error((t && teamError(t, r.error.code, r.error.details)) ?? r.error.message, { cause: r.error })
   return r.value
 }
 export function useAction() {

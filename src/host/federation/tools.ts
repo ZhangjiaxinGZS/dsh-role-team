@@ -359,6 +359,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       return nativeRunning()
     }
   }
+  let canSpawnPrivate = false
   function available(name: string) {
     const current = activeState()
     if (!current) return false
@@ -366,7 +367,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       case 'update_team_charter': return current.leaderSeatId === seatId && hasReports(current.seats)
       case 'update_scoped_brief':
       case 'interrupt_agent': return hasReports(current.seats)
-      case 'wait_agent': return hasReports(current.seats) || nativeRunning()
+      case 'wait_agent': return hasReports(current.seats) || canSpawnPrivate || nativeRunning()
       default: return true
     }
   }
@@ -529,8 +530,8 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       return { accepted: true }
     })
   tool('wait_agent', language === 'zh'
-    ? '仅等待直属下属和私有子代理完成工作，不等待上级或同级的答复。向上级或同级提问后，直接结束本轮等待来信，不要调用 wait_agent。全部结单即返回。上级指令、下属请示、异常或用户插话会打断等待。delegations_idle 表示仍有委派但全员停工，请向列出的下属确认阻塞。'
-    : 'Wait only for direct reports and private subagents to finish. This tool does not wait for replies from your supervisor or peers. After asking them a question, end the turn and await their reply without calling wait_agent. Returns when all work settles. Supervisor instructions, child questions, failures and user input interrupt the wait. On delegations_idle, check blockers with the listed reports.',
+    ? '仅等待直属下属和私有子代理完成工作，不等待上级或同级的答复。叶席可等待自己启动的原生私有子代理。向上级或同级提问后，直接结束本轮等待来信，不要调用 wait_agent。全部结单即返回。上级指令、下属请示、异常或用户插话会打断等待。delegations_idle 表示仍有委派但全员停工，请向列出的下属确认阻塞。'
+    : 'Wait only for direct reports and private subagents to finish. Leaf seats can wait for their own native subagents. This tool does not wait for replies from your supervisor or peers. After asking them a question, end the turn and await their reply without calling wait_agent. Returns when all work settles. Supervisor instructions, child questions, failures and user input interrupt the wait. On delegations_idle, check blockers with the listed reports.',
     async (_, { self }, exec) => {
       if (!reportedInput || reportedInput.rootCallId !== exec.rootCallId)
         reportedInput = { rootCallId: exec.rootCallId, ids: new Set() }
@@ -628,19 +629,32 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
 
   tool('team_schedule_list', 'List schedules owned by this seat, including their IDs and edit revisions.',
     async () => ({ schedules: await services.schedules.list() }))
-  tool('team_schedule_create', 'Schedule a prompt for this seat at the requested time or frequency. Only the current team leader may create team-wide schedules.',
-    async ({ title, prompt, scope, ...fields }, { leaderSeatId }) => {
+  tool('team_schedule_create', 'Schedule a prompt for this seat at the requested time or frequency. Only the current team leader may create team-wide schedules. Set reportToParent to send each result one hop to the direct supervisor (default false).',
+    async ({ title, prompt, scope, reportToParent, ...fields }, { leaderSeatId }) => {
       if (scope === 'team' && seatId !== leaderSeatId) throw new Error('Only the team leader may create team-wide schedules')
-      const draft = scheduleDraft.parse({ title, prompt, timing: scheduleTiming(fields) })
+      const draft = scheduleDraft.parse({ title, prompt, reportToParent, timing: scheduleTiming(fields) })
       return services.schedules.create({ ...draft, scope: scope ?? inferScheduleScope({ title, prompt, ownerSeatId: seatId, leaderSeatId }) })
     })
-  tool('team_schedule_change', 'Pause, resume, update, run or delete a schedule owned by this seat. Pass its latest updatedAt from team_schedule_list to guard against concurrent edits.',
-    async ({ id, action, title, prompt, expectedUpdatedAt, ...fields }) => {
+  tool('team_schedule_change', 'Pause, resume, update, run or delete a schedule owned by this seat. Use update to change reportToParent. Pass its latest updatedAt from team_schedule_list to guard against concurrent edits.',
+    async ({ id, action, title, prompt, expectedUpdatedAt, reportToParent, ...fields }) => {
       const timing = scheduleChange.shape.timing.parse(scheduleTiming(fields))
-      return { ok: await services.schedules.change({ id, action, title, prompt, timing, expectedUpdatedAt }) }
+      return { ok: await services.schedules.change({ id, action, title, prompt, timing, expectedUpdatedAt, reportToParent }) }
     })
 
   const maskInherited = () => {
+    // An inclusion predicate cannot re-enter the registry. Snapshot the effective
+    // (post-restriction) tool at install and on every tools/change instead.
+    canSpawnPrivate = !!native && !!readToolRegistry(() => {
+      const tools = scope.tools
+      if (tools.get?.('subagent', agent)) return true
+      if (!tools.get?.('run_code', agent)) return false
+      // RC.2 only lists run_code at a PTC root. Its public bindings() applies
+      // seat restrictions. The selector is optional and internal to RC.2:
+      // never infer access from run_code or the global subagent service alone.
+      type Root = { bindings?: (scope: Agent) => readonly ToolDefinition[] }
+      const registry = tools as unknown as { selectBaseRoot?: (scope: Agent) => Root }
+      return registry.selectBaseRoot?.(agent).bindings?.(agent).some(t => t.name === 'subagent')
+    })
     // Hiding inherited copies also keeps the tool names in local registration order regardless of preset load order.
     const inherited = readToolRegistry(() => scope.tools.getAll(scopeParentOf(agent)))
     if (!inherited) return

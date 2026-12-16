@@ -22,6 +22,8 @@ import {
   useTreePresence,
   type Insertion,
 } from './LiveMemberTree.js'
+import { canReport, ReportOption } from '../workbench/ReportOption.js'
+import { BriefConflictDialog } from './BriefConflictDialog.js'
 import { RolePicker, RowPopover } from './RolePicker.js'
 import type { InitialOrgSeat, OrgTreeEditorProps } from './types.js'
 import {
@@ -118,6 +120,7 @@ function Editor(props: EditorProps) {
     memberRole === '' || published.some((r) => r.id === memberRole) ? memberRole : (published[0]?.id ?? '')
   const [preview, setPreview] = useState<Preview>()
   const [follow, setFollow] = useState(true)
+  const [transfer, setTransfer] = useState<ScheduleChange>()
   const [conflict, setConflict] = useState<BriefMove>()
   const [discard, setDiscard] = useState(false)
   const [error, setError] = useState('')
@@ -142,6 +145,7 @@ function Editor(props: EditorProps) {
     setTree(fromDetail(d))
     setBriefMoves([])
     setSchedules([])
+    setTransfer(undefined)
     setPreview(undefined)
     setConflict(undefined)
     setDiscard(false)
@@ -207,7 +211,7 @@ function Editor(props: EditorProps) {
   const initialBriefs = base?.briefs ?? localBriefs
   const briefs = projectBriefs(initialBriefs, briefMoves).filter((b) => !b.archived)
   const timers = (base?.schedules ?? [])
-    .filter((s) => s.status !== 'ended')
+    .filter((s) => s.status !== 'ended' && s.scope !== 'team')
     .map((s) => ({
       ...s,
       ownerSeatId: schedules.find((m) => s.scheduleId === m.scheduleId)?.toSeatId ?? s.ownerSeatId,
@@ -296,14 +300,21 @@ function Editor(props: EditorProps) {
     }
     const old = base?.schedules.find((b) => b.scheduleId === item.id)
     if (!base || !old || timers.find((b) => b.scheduleId === item.id)?.ownerSeatId === dest.id) return
-    const change = {
+    if (old.scope === 'team') return
+    setTransfer({
+      reportToParent: schedules.find(m => m.scheduleId === item.id)?.reportToParent ?? old.reportToParent,
       scheduleId: item.id,
       fromSeatId: old.ownerSeatId,
       toSeatId: dest.id,
       expectedBindingRevision: old.bindingRevision,
-    }
+    })
+  }
+  function confirmTransfer() {
+    if (!transfer || blocked || !base) return
+    const change = { ...transfer, reportToParent: canReport(tree.seats, tree.leader, transfer.toSeatId) && !!transfer.reportToParent }
+    setTransfer(undefined)
     if (dirty) {
-      const rest = schedules.filter((m) => m.scheduleId !== item.id)
+      const rest = schedules.filter((m) => m.scheduleId !== change.scheduleId)
       setSchedules(change.fromSeatId === change.toSeatId ? rest : [...rest, change])
     } else
       void action.run(() =>
@@ -315,7 +326,7 @@ function Editor(props: EditorProps) {
     return { key: dropKey(dest), reason: guard(item, dest), line }
   }
   const pointer = usePointerTreeDrag({
-    blocked: blocked || !!conflict || !!preview,
+    blocked: blocked || !!conflict || !!transfer || !!preview,
     start(item) {
       rejected.current = undefined
       setDragError('')
@@ -328,7 +339,7 @@ function Editor(props: EditorProps) {
     finish(item, dest) {
       setDrag(undefined)
       setDrop(undefined)
-      if (!dest || blocked || conflict || preview) return
+      if (!dest || blocked || conflict || transfer || preview) return
       apply(item, dest, setDragError)
     },
   })
@@ -559,6 +570,8 @@ function Editor(props: EditorProps) {
           {briefs
             .filter((b) => b.ownerSeatId === s.seatId && reports.length > 0)
             .map((b) => tag({ kind: 'brief', id: b.briefId }, t('orgTreeBriefTag') + ' · ' + s.displayName))}
+          {s.seatId === tree.leader && base?.schedules.filter(t => t.status !== 'ended' && t.scope === 'team').map(timer =>
+            <span key={timer.scheduleId} title={t('liveTreeTeamScheduleFixed')}>⏰ {t('liveTreeTeamScheduleTag')} · {scheduleTitle(timer.scheduleId)}</span>)}
           {timers
             .filter((b) => b.ownerSeatId === s.seatId)
             .map((b) => tag({ kind: 'schedule', id: b.scheduleId }, scheduleTitle(b.scheduleId)))}
@@ -723,13 +736,16 @@ function Editor(props: EditorProps) {
       runId: base.run.runId,
       draft: preview.draft,
       expectedTopologyRevision: preview.revision,
-      schedules,
+      schedules: schedules.map(m => ({ ...m, reportToParent: canReport(tree.seats, tree.leader, m.toSeatId) && !!m.reportToParent })),
       briefs: await briefChanges(initialBriefs, briefMoves),
       transferLeaderSchedules: preview.leaderChanged && follow,
     }
     accept(await call('commitTeamReorg', { ...payload, operationId: op(payload) }))
   }
   const lead = tree.seats.find((s) => s.seatId === tree.leader)
+  const busyWarning = busyIds.length
+    ? t('orgTreeBusyBanner').replace('{names}', () => busyIds.map(name).join(t('liveTreeNameSeparator'))) : undefined
+  const dialogWarning = busyWarning ?? (stale ? t('conflict') : undefined)
   const undo = base?.undoableOperationIds.at(-1)
   const showTray = !!parked || drag?.kind === 'seat' || trayExpanded
   const leaderZone = showLeaderDrop && !pointer.pointerOnly && (
@@ -764,9 +780,7 @@ function Editor(props: EditorProps) {
             )}
           </p>
         )}
-        {busyIds.length > 0 && (
-          <Notice>{t('orgTreeBusyBanner').replace('{names}', busyIds.map(name).join(', '))}</Notice>
-        )}
+        <Notice>{busyWarning}</Notice>
         {live?.meta.status === 'archived' && <p>{t('policyArchived')}</p>}
         {(stale || action.error) && base && (
           <div>
@@ -781,7 +795,7 @@ function Editor(props: EditorProps) {
             <Notice>{drop?.reason || dragError || error || action.error}</Notice>
           </div>
         )}
-        <fieldset disabled={blocked || !!preview || !!conflict} className="rt-org-body">
+        <fieldset disabled={blocked || !!preview || !!conflict || !!transfer} className="rt-org-body">
           {create && (
             <div className="rt-org-fields">
               <label>
@@ -911,7 +925,7 @@ function Editor(props: EditorProps) {
         <footer>
           {undo && base && (
             <button
-              disabled={blocked || dirty || !!conflict || !!preview}
+              disabled={blocked || dirty || !!conflict || !!transfer || !!preview}
               onClick={() =>
                 action.run(async () =>
                   accept(await call('undoTeamReorg', { runId: base.run.runId, operationId: undo })),
@@ -929,6 +943,7 @@ function Editor(props: EditorProps) {
             disabled={
               blocked ||
               incomplete ||
+              !!transfer ||
               !!conflict ||
               !!preview ||
               (create ? !(title.trim() && cwd.trim()) : !dirty)
@@ -957,23 +972,19 @@ function Editor(props: EditorProps) {
           </footer>
         </Modal>
       )}
-      {conflict && (
-        <Modal title={t('orgTreeBriefConflictTitle')} close={() => setConflict(undefined)} locked={action.busy}>
-          <p>{t('orgTreeBriefConflictDesc').replace('{target}', name(conflict.target))}</p>
-          <footer>
-            <button onClick={() => setConflict(undefined)}>{t('cancel')}</button>
-            {(['replace', 'merge'] as const).map((mode) => (
-              <button
-                disabled={blocked}
-                key={mode}
-                onClick={() => action.run(() => moveBrief({ ...conflict, mode }))}
-              >
-                {t(mode === 'merge' ? 'orgTreeBriefMerge' : 'orgTreeBriefReplace')}
-              </button>
-            ))}
-          </footer>
-        </Modal>
-      )}
+      {conflict && <BriefConflictDialog move={conflict} briefs={briefs} name={name(conflict.target)}
+        blocked={blocked} warning={dialogWarning} cancel={() => setConflict(undefined)}
+        choose={mode => void action.run(() => moveBrief({ ...conflict, mode }))} />}
+      {transfer && <Modal title={t('orgTreeMoveSchedule')} close={() => setTransfer(undefined)}>
+        <p>{scheduleTitle(transfer.scheduleId)} · {name(transfer.fromSeatId)} → {name(transfer.toSeatId)}</p>
+        {canReport(tree.seats, tree.leader, transfer.toSeatId) && <ReportOption checked={!!transfer.reportToParent}
+          disabled={blocked} change={reportToParent => setTransfer({ ...transfer, reportToParent })} />}
+        <Notice>{dialogWarning}</Notice>
+        <footer>
+          <button type="button" onClick={() => setTransfer(undefined)}>{t('cancel')}</button>
+          <button type="button" disabled={blocked} onClick={confirmTransfer}>{t('orgTreeConfirmCommit')}</button>
+        </footer>
+      </Modal>}
       {preview && (
         <Modal title={t('orgTreePreviewTitle')} close={() => setPreview(undefined)} locked={action.busy}>
           {preview.leaderChanged && <p>{t('orgTreeLeaderChanged').replace('{name}', name(tree.leader))}</p>}
@@ -1026,6 +1037,7 @@ function Editor(props: EditorProps) {
             {schedules.map((m) => (
               <li key={m.scheduleId}>
                 ⏰ {scheduleTitle(m.scheduleId)} · {name(m.fromSeatId)} → {name(m.toSeatId)}
+                {m.reportToParent && canReport(tree.seats, tree.leader, m.toSeatId) && ' · ' + t('scheduleReporting')}
               </li>
             ))}
             {briefMoves.map((m, i) => (
@@ -1042,11 +1054,7 @@ function Editor(props: EditorProps) {
               <span>{t('orgTreeTransferLeaderSchedules')}</span>
             </label>
           )}
-          <Notice>
-            {action.error ||
-              (stale ? t('conflict') : '') ||
-              (busyIds.length ? t('orgTreeBusyBanner').replace('{names}', busyIds.map(name).join(', ')) : '')}
-          </Notice>
+          <Notice>{action.error || dialogWarning}</Notice>
           <footer>
             <button disabled={action.busy} onClick={() => setPreview(undefined)}>
               {t('cancel')}

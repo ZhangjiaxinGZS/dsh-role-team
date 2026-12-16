@@ -1361,6 +1361,11 @@ button.rt-task-owner { min-height: 22px; padding: 1px 6px; font-size: 12px; colo
   .rt-directory-picker button, .rt-brief-tree-popover button { min-height: 44px; }
 }
 
+.rt-timer-form > label.rt-report-option, .rt-report-option {
+  display: flex; align-items: flex-start; gap: 7px; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere;
+}
+.rt-report-option input[type=checkbox] { flex: none; width: auto; margin: 3px 0 0; }
+.rt-report-badge { color: var(--dsw-alias-label-secondary); font-weight: 600; }
 .rt-schedule-scope .rt-segment button { white-space: normal; }
 .rt-schedule-scope { display: grid; min-width: 0; gap: 6px; margin: 0; padding: 0; border: 0; }
 .rt-schedule-scope legend { margin-bottom: 4px; color: var(--dsw-alias-label-secondary); }

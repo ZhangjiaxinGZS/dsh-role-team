@@ -541,6 +541,20 @@ it('delivers the inherited charter and leader policy to a promoted leaf on its f
   expect(noticesOf(previousLead, 'team-charter')).toHaveLength(2)
 })
 
+it('anchors Chinese load notices without pushing the charter below the first level', async () => {
+  await briefs.saveCharter({ runId, text: '总纲旧口径', updatedBy: 'user', expectedHash: null })
+  await attachBrief('A', '原派单')
+  await attachBrief('D', '旧说明')
+  const load = (id: string) => new SeatPromptJournal().plan(snapshot(), id, 'zh', briefs, 'user')
+  const first = await load('B')
+  const leaf = await load('E')
+  for (const [rows, kind] of [[first, 'team-charter'], [first, 'team-scoped-brief'], [leaf, 'team-scoped-brief']] as const) {
+    const msg = rows.find(m => m.source.kind === kind)
+    expect(JSON.stringify(msg?.content)).toContain('以本轮用户最新直接指令或直属上级最新派单为准')
+  }
+  expect(leaf.some(m => m.source.kind === 'team-charter')).toBe(false)
+})
+
 it('delivers charter and parent brief independently, restores once, and withdraws lost charter access', async () => {
   const create = await host()
   const [a, b, d] = await Promise.all(['A', 'B', 'D'].map(async id => {
@@ -556,6 +570,12 @@ it('delivers charter and parent brief independently, restores once, and withdraw
   expect(notices(a)).toHaveLength(1)
   expect(notices(b)).toHaveLength(1)
   expect(JSON.stringify(messages(b))).toContain('Group instructions')
+  for (const kind of ['team-scoped-brief', 'team-charter']) {
+    const loaded = messages(b).find(e => e.data.source.kind === kind)!
+    expect(JSON.stringify(loaded.data.content)).toContain('latest direct user instruction or assignment from your direct supervisor')
+  }
+  expect(JSON.stringify(planTopologySuffix(null, snapshot(), 'E', 'en').notice)).toContain('No team delegation, brief-writing or interrupt authority.')
+  expect(JSON.stringify(planTopologySuffix(null, snapshot(), 'E', 'zh').notice)).toContain('无团队派单、写简报或打断团队成员的权限。')
   expect(notices(d)).toHaveLength(0)
   expect(JSON.stringify(messages(d))).not.toContain('Top-level agreement')
   compactNotice(b, notices(b)[0].seq)
@@ -846,10 +866,17 @@ it.each(['zh', 'en'] as const)('describes automatic final delivery and waiting i
   }
   for (const seatId of ['A', 'B', 'E']) {
     const prefix = buildStaticSeatPrefix(role, seatId, locale)
+    expect(prefix).toContain(locale === 'zh' ? '用户最新直接指令优先于旧简报和旧派单' : 'latest direct user instruction overrides older briefs and assignments')
+    expect(prefix).toMatch(/update_scoped_brief.*send_message/)
     for (const part of [expected.final, expected.action, expected.wait, 'intent: "question"', 'intent: "handoff"'])
       expect(prefix).toContain(part)
   }
   for (const policy of [{ mode: 'delegate' }, { mode: 'balanced' }, { mode: 'custom', customText: 'shared rule' }] as const) {
+    for (const level of ['member', 'supervisor'] as const) {
+      const rule = federatedPolicyRules(policy, locale, level).text
+      expect(rule).toContain(locale === 'zh' ? '用户最新直接指令优先于旧简报和旧派单' : 'latest direct user instruction overrides older briefs and assignments')
+      if (level === 'supervisor') expect(rule).toMatch(/update_scoped_brief.*send_message/)
+    }
     const leader = federatedPolicyRules(policy, locale, 'leader').text
     for (const clause of expected.leader) expect(leader).toContain(clause)
     expect(leader).not.toMatch(/On timeout with work pending|超时且仍有人执行/)

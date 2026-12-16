@@ -136,7 +136,7 @@ function mount(ctx: Context) {
         method === 'createFederatedTeam' || method === 'createTeam' || method === 'createTraining' || method === 'openTraining'
           ? [{ ...Object(args[0]), locale: ctx.locale.getLocale().active === 'zh' ? 'zh' : 'en' }]
           : args
-      return unwrap(await Reflect.apply(ctx.remote.roleTeam[method], ctx.remote.roleTeam, input))
+      return unwrap(await Reflect.apply(ctx.remote.roleTeam[method], ctx.remote.roleTeam, input), t)
     }) as Ui['call'],
     SessionProvider: ({ children }) => children,
     chat: () => null,

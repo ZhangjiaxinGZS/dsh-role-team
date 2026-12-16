@@ -14,7 +14,7 @@ const bindingSchema = z.strictObject({
 })
 export type ScheduleBinding = z.infer<typeof bindingSchema>
 const moveSchema = z.strictObject({
-  scope: scheduleScope.optional(), before: bindingSchema, toSeatId: id, toSessionId: id, nativeUpdatedAt: z.string().nullable(),
+  scope: scheduleScope.optional(), reportToParent: z.boolean().optional(), before: bindingSchema, toSeatId: id, toSessionId: id, nativeUpdatedAt: z.string().nullable(),
 })
 const changeSchema = z.strictObject({
   kind: z.enum(['rebind', 'undo', 'reset', 'scope']), operationId: id, runId: id, signature: id,
@@ -57,7 +57,7 @@ export function nativeScheduleAdapter(ctx: Context): ScheduleAdapter {
 
 type Seat = { status: 'active' | 'archived'; currentSessionId: string; resetSessionId?: string }
 type Scope = { runId: string; scheduleId: string }
-type Rebind = Scope & { fromSeatId: string; toSeatId: string; expectedBindingRevision: number; operationId: string; teamBusy: boolean }
+type Rebind = Scope & { reportToParent?: boolean; fromSeatId: string; toSeatId: string; expectedBindingRevision: number; operationId: string; teamBusy: boolean }
 const undoNotice = '已恢复挂载，此前已触发的 occurrence 保留原回执'
 
 function owned(ledger: Ledger, scope: Scope) {
@@ -104,6 +104,18 @@ export class ScheduleBindingStore {
       ledger.schedule_bindings.push(binding)
       await save()
       return binding
+    })
+  }
+
+  setReporting(input: Scope, reportToParent: boolean) {
+    return this.access(async (ledger, save) => {
+      const row = owned(ledger, input)
+      if (row.reportToParent === reportToParent) return
+      await this.plan(ledger, row, row.ownerSeatId, row.targetSessionId)
+      row.reportToParent = reportToParent
+      row.bindingRevision++
+      row.updatedAt = new Date().toISOString()
+      await save()
     })
   }
 
@@ -167,7 +179,8 @@ export class ScheduleBindingStore {
       for (const move of op.moves) {
         const row = await this.native.view(move.before.scheduleId)
         if (row.targetSessionId !== move.toSessionId) throw new Error('Schedule target was not persisted')
-        result.push({ ...move.before, ...(move.scope && { scope: move.scope }), ownerSeatId: move.toSeatId, targetSessionId: move.toSessionId,
+        result.push({ ...move.before, reportToParent: move.reportToParent ?? move.before.reportToParent,
+          ...(move.scope && { scope: move.scope }), ownerSeatId: move.toSeatId, targetSessionId: move.toSessionId,
           bindingRevision: move.before.bindingRevision + 1, status: row.status, updatedAt: new Date().toISOString() })
       }
     } catch (error) {
@@ -182,10 +195,10 @@ export class ScheduleBindingStore {
     return result
   }
 
-  setScope(input: Scope & { scope: ScheduleScope; targetSeatId: string; operationId: string; teamBusy: boolean; expectedBindingRevision?: number }) {
+  setScope(input: Scope & { reportToParent?: boolean; scope: ScheduleScope; targetSeatId: string; operationId: string; teamBusy: boolean; expectedBindingRevision?: number }) {
     const { runId, scheduleId, scope, targetSeatId, operationId, expectedBindingRevision } = input
     return this.access(async (ledger, save) => {
-      const signature = JSON.stringify([scheduleId, scope, targetSeatId, expectedBindingRevision])
+      const signature = JSON.stringify([scheduleId, scope, targetSeatId, expectedBindingRevision, ...(input.reportToParent === undefined ? [] : [input.reportToParent])])
       const previous = prior(ledger, 'scope', runId, operationId, signature)
       if (previous?.result) return previous.result[0]
       if (input.teamBusy) throw new Error('TEAM_BUSY_REORG_BLOCKED')
@@ -193,14 +206,15 @@ export class ScheduleBindingStore {
       if (expectedBindingRevision !== undefined && row.bindingRevision !== expectedBindingRevision) throw new Error('Binding revision conflict')
       if (row.status === 'ended') throw new Error('Schedule has ended')
       const target = this.activeSeat(runId, targetSeatId)
-      if (!previous && row.scope === scope && row.ownerSeatId === targetSeatId) {
+      if (!previous && row.scope === scope && row.ownerSeatId === targetSeatId &&
+          (input.reportToParent === undefined || row.reportToParent === input.reportToParent)) {
         await this.plan(ledger, row, targetSeatId, target.currentSessionId)
         ledger.changes.push({ kind: 'scope', operationId, runId, signature, retiringSessionId: null, result: [{ ...row }], moves: [] })
         await save()
         return row
       }
       const op = previous ?? { kind: 'scope', operationId, runId, signature, retiringSessionId: null, result: null,
-        moves: [{ ...await this.plan(ledger, row, targetSeatId, target.currentSessionId), scope }] } satisfies Change
+        moves: [{ ...await this.plan(ledger, row, targetSeatId, target.currentSessionId), scope, reportToParent: input.reportToParent }] } satisfies Change
       return (await this.apply(ledger, save, op))[0]
     })
   }
@@ -209,7 +223,7 @@ export class ScheduleBindingStore {
     const { runId, scheduleId, fromSeatId, toSeatId, expectedBindingRevision, operationId, teamBusy } = input
     return this.access(async (ledger, save) => {
       const row = owned(ledger, input)
-      const signature = JSON.stringify([scheduleId, fromSeatId, toSeatId, expectedBindingRevision])
+      const signature = JSON.stringify([scheduleId, fromSeatId, toSeatId, expectedBindingRevision, ...(input.reportToParent === undefined ? [] : [input.reportToParent])])
       const previous = prior(ledger, 'rebind', runId, operationId, signature)
       if (previous?.result) return previous.result[0]
       if (teamBusy) throw new Error('TEAM_BUSY_REORG_BLOCKED')
@@ -217,7 +231,7 @@ export class ScheduleBindingStore {
       if (fromSeatId === toSeatId) throw new Error('Schedule already on target seat')
       const target = this.activeSeat(runId, toSeatId)
       const op = previous ?? { kind: 'rebind', operationId, runId, signature, retiringSessionId: null, result: null,
-        moves: [await this.plan(ledger, row, toSeatId, target.currentSessionId)] } satisfies Change
+        moves: [{ ...await this.plan(ledger, row, toSeatId, target.currentSessionId), reportToParent: input.reportToParent }] } satisfies Change
       return (await this.apply(ledger, save, op))[0]
     })
   }
@@ -235,7 +249,7 @@ export class ScheduleBindingStore {
       const toSeatId = original.moves[0].before.ownerSeatId
       const seat = this.activeSeat(runId, toSeatId)
       const op = previous ?? { kind: 'undo', operationId, runId, signature: scheduleId, result: null, retiringSessionId: null,
-        moves: [await this.plan(ledger, row, toSeatId, seat.currentSessionId)] } satisfies Change
+        moves: [{ ...await this.plan(ledger, row, toSeatId, seat.currentSessionId), reportToParent: original.moves[0].before.reportToParent }] } satisfies Change
       return { binding: (await this.apply(ledger, save, op))[0], message: undoNotice }
     })
   }

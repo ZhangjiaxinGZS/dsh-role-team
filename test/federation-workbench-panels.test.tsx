@@ -6,7 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import en from '../locales/en-US.json' with { type: 'json' }
 import zh from '../locales/zh-CN.json' with { type: 'json' }
-import { Client, type FederatedTeamDetail, type Run, type Seat, type Ui } from '../src/client/ui.js'
+import { Client, unwrap, type FederatedTeamDetail, type Run, type Seat, type Ui } from '../src/client/ui.js'
 import { BriefPanel, type BriefGuard } from '../src/client/workbench/BriefPanel.js'
 import { Workbench } from '../src/client/workbench/Workbench.js'
 import { PaneDivider } from '../src/client/PaneDivider.js'
@@ -423,12 +423,13 @@ it('infers the schedule scope until overridden, then saves scope and owner chang
   const team = detail()
   team.schedules[0].scope = 'team'
   team.schedules[0].ownerSeatId = 'a'
-  const call = vi.fn(async (method: string, input: { scope: 'team' | 'seat'; ownerSeatId: string }) => {
+  const call = vi.fn(async (method: string, input: { scope: 'team' | 'seat'; ownerSeatId: string; reportToParent: boolean }) => {
     if (method === 'getFederatedTeam') return team
     if (method === 'teamSchedules') return [{ id: 'alarm', title: 'Daily', status: 'paused', prompt: 'Check', timing: { kind: 'every', every_seconds: 120 } }]
     if (method === 'createTeamSchedule') return {}
+    if (method === 'changeTeamSchedule') return true
     if (method === 'updateTeamScheduleScope') {
-      Object.assign(team.schedules[0], { scope: input.scope, ownerSeatId: input.ownerSeatId })
+      Object.assign(team.schedules[0], input)
       return team
     }
     throw Error(method)
@@ -448,26 +449,41 @@ it('infers the schedule scope until overridden, then saves scope and owner chang
   fireEvent.change(prompt, { target: { value: 'Weekly summary' } })
   expect(screen.getByRole('button', { name: t('scheduleScopeTeam'), pressed: true })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: t('scheduleScopeSeat') }))
+  expect(screen.queryByLabelText(t('scheduleReportOnce'))).toBeNull()
   fireEvent.change(screen.getByLabelText(t('scheduleOwnerLabel')), { target: { value: 'c' } })
+  const report = () => screen.getByLabelText(t('scheduleReportOnce')) as HTMLInputElement
+  expect(report().checked).toBe(false)
+  fireEvent.click(report())
   fireEvent.change(title, { target: { value: 'Team report' } })
   fireEvent.click(screen.getByRole('button', { name: t('create') }))
-  await waitFor(() => expect(call).toHaveBeenCalledWith('createTeamSchedule', expect.objectContaining({ runId: 'demo', scope: 'seat', ownerSeatId: 'c' })))
+  await waitFor(() => expect(call).toHaveBeenCalledWith('createTeamSchedule', expect.objectContaining({ runId: 'demo', scope: 'seat', ownerSeatId: 'c', reportToParent: true })))
   fireEvent.click(await screen.findByRole('button', { name: t('newTimer') }))
   fireEvent.change(screen.getByLabelText(t('timerTitle')), { target: { value: 'Weekly summary' } })
   fireEvent.change(screen.getByLabelText(t('timerPrompt')), { target: { value: 'Report milestones' } })
   expect(screen.getByRole('button', { name: t('scheduleScopeTeam'), pressed: true })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: t('create') }))
-  await waitFor(() => expect(call).toHaveBeenCalledWith('createTeamSchedule', expect.objectContaining({ runId: 'demo', scope: 'team', ownerSeatId: 'a' })))
+  await waitFor(() => expect(call).toHaveBeenCalledWith('createTeamSchedule', expect.objectContaining({ runId: 'demo', scope: 'team', ownerSeatId: 'a', reportToParent: false })))
   const existing = within(await screen.findByRole('article'))
   fireEvent.click(existing.getByRole('button', { name: t('scheduleScopeSeat') }))
   fireEvent.change(existing.getByLabelText(t('scheduleOwnerLabel')), { target: { value: 'b' } })
+  fireEvent.click(report())
   fireEvent.click(existing.getByRole('button', { name: t('save') }))
   await existing.findByText(t('scheduleScopeSeat') + ' · Name b')
-  expect(call).toHaveBeenCalledWith('updateTeamScheduleScope', { runId: 'demo', scheduleId: 'alarm', scope: 'seat', ownerSeatId: 'b' })
-  fireEvent.click(existing.getByRole('button', { name: t('scheduleScopeTeam') }))
-  fireEvent.click(existing.getByRole('button', { name: t('save') }))
-  await existing.findByText(t('scheduleScopeTeam') + ' · ' + t('orgTreeLeaderBadge') + ' · Name a')
-  expect(call).toHaveBeenCalledWith('updateTeamScheduleScope', { runId: 'demo', scheduleId: 'alarm', scope: 'team', ownerSeatId: 'a' })
+  expect(call).toHaveBeenCalledWith('updateTeamScheduleScope', { runId: 'demo', scheduleId: 'alarm', scope: 'seat', ownerSeatId: 'b', reportToParent: true })
+  await existing.findByText(t('scheduleReporting'))
+  fireEvent.click(existing.getByRole('button', { name: t('edit') }))
+  expect(report().checked).toBe(true)
+  fireEvent.click(report())
+  fireEvent.click(screen.getByRole('button', { name: t('save') }))
+  await waitFor(() => expect(call).toHaveBeenCalledWith('changeTeamSchedule', expect.objectContaining({
+    id: 'alarm', action: 'update', reportToParent: false,
+  })))
+  const restored = within(await screen.findByRole('article'))
+  fireEvent.click(restored.getByRole('button', { name: t('scheduleScopeTeam') }))
+  expect(screen.queryByLabelText(t('scheduleReportOnce'))).toBeNull()
+  fireEvent.click(restored.getByRole('button', { name: t('save') }))
+  await restored.findByText(t('scheduleScopeTeam') + ' · ' + t('orgTreeLeaderBadge') + ' · Name a')
+  expect(call).toHaveBeenCalledWith('updateTeamScheduleScope', { runId: 'demo', scheduleId: 'alarm', scope: 'team', ownerSeatId: 'a', reportToParent: false })
 })
 
 it('labels a broadcast with the returned neighborhood size and keeps the same local address token', async () => {
@@ -479,11 +495,18 @@ it('labels a broadcast with the returned neighborhood size and keeps the same lo
   const result = await source.candidates(target, request)
   const label = t('mentionNeighborhood').replace('{n}', '2')
   expect(result.map(r => r.name)).toEqual(['Name b', 'Name c', label])
+  expect(result[2].description).toBe('Name b、Name c')
   expect(result[2].value).toBe('@[' + label + '](role-team:demo/all)')
   call.mockResolvedValue({ runId: 'demo', scope: 'neighborhood', members: [] })
   expect(await source.candidates(target, request)).toEqual([])
   call.mockResolvedValue({ runId: 'demo', members })
-  expect((await source.candidates(target, request)).at(-1)?.name).toBe(t('mentionEveryone'))
+  expect((await source.candidates(target, request)).at(-1)).toMatchObject({ name: t('mentionEveryone'), description: '' })
+  const local = members.map(m => ({ ...m, name: 'Repeated full name beyond 24 characters', duty: 'private text' }))
+  call.mockResolvedValue({ runId: 'demo', scope: 'neighborhood', members: local })
+  const enSource = memberSource(call as Ui['call'], key => en.ui[key])
+  const candidates = await enSource.candidates(target, request)
+  expect(candidates.at(-1)?.description).toBe('Repeated full name beyond 24 characters · b, Repeated full name beyond 24 characters · c')
+  expect((await enSource.candidates(target, { ...request, query: '· b' })).map(c => c.name)).toEqual([candidates[0].name])
 })
 
 function reportWindow(id: string, kind = 'settlement') {
@@ -643,4 +666,23 @@ it('keeps only the current chat mounted when switching seats on mobile', async (
   expect(f.visible()).toEqual(['b'])
   expect(f.column('a')).toBeNull()
   expect(f.released.get('rt-root-a')).toHaveBeenCalledOnce()
+})
+
+
+it.each([zh.ui, en.ui])('renders controlled RC.2 business failures in the active locale', labels => {
+  const localize = (code: string, details: object = {}) => () => unwrap({
+    ok: false, error: { code, details, message: 'raw-message' },
+  } as Parameters<typeof unwrap>[0], k => labels[k])
+  expect(localize('TEAM_BUSY_REORG_BLOCKED', { blockingSeatNames: ['A', 'B'] }))
+    .toThrow(labels.orgTreeBusyBanner.replace('{names}', 'A' + labels.liveTreeNameSeparator + 'B'))
+  expect(localize('TEAM_BUSY_REORG_BLOCKED')).toThrow(labels.liveTreeBusyNotice)
+  expect(localize('ADDRESS_UNAVAILABLE')).toThrow(labels.teamAddressUnavailable)
+  expect(localize('BRIEF_TARGET_MUST_HAVE_REPORTS')).toThrow(labels.orgTreeLeafBriefReject)
+  for (const code of ['BRIEF_TARGET_OCCUPIED', 'BRIEF_CONFLICT']) {
+    const render = localize(code, { source: { preview: 'old', text: 'private' }, target: { preview: 'new' } })
+    expect(render).toThrow([code === 'BRIEF_CONFLICT' ? labels.briefConflict : labels.briefTargetOccupied,
+      labels.briefSourcePreview + ' · old', labels.briefTargetPreview + ' · new'].join(' — '))
+    expect(render).not.toThrow(/private|raw-message/)
+  }
+  expect(localize('gateway/internal')).toThrow('raw-message')
 })

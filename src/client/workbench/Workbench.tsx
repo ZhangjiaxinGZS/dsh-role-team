@@ -593,7 +593,7 @@ function TeamBoard({ run, roles, toggle, mobile, onBack, onLibrary, onMembersCha
           <IconSettingsOutlineRegular size={16} />
         </button>
       </header>}
-      <MemberBar onOpenBrief={openPanel} runId={id} roles={roles} forceOpenTick={forceOpenTick}
+      <MemberBar onOpenEditor={() => setOrgEdit(true)} onOpenBrief={openPanel} runId={id} roles={roles} forceOpenTick={forceOpenTick}
         onChanged={() => { team.refresh(); onMembersChanged() }} federated={federated} onInterrupt={(seat, turn) => { void interrupt.run(async () => {
         await call('interruptFederatedSeat', { runId: id, seatId: seat.seatId, expectedGeneration: seat.currentGeneration, expectedTurn: turn })
       }) }} mobile={mobile ? { onBack, onLibrary, modelTrigger, onPanel: event => openPanel(undefined, event.detail === 0),
@@ -715,9 +715,9 @@ function TeamBoard({ run, roles, toggle, mobile, onBack, onLibrary, onMembersCha
     </>
   )
 }
-function MemberBar({ onOpenBrief, runId, roles, forceOpenTick, onChanged, federated, onInterrupt, mobile, seats, active, target, selected, pickSeat, canCoach, hasRole, canReset, canRemove, onCoach, onRename, onPromote, onReset, onRemove }: {
+function MemberBar({ onOpenEditor, onOpenBrief, runId, roles, forceOpenTick, onChanged, federated, onInterrupt, mobile, seats, active, target, selected, pickSeat, canCoach, hasRole, canReset, canRemove, onCoach, onRename, onPromote, onReset, onRemove }: {
   onOpenBrief(target: BriefDestination): void
-  runId: string; roles: RoleChoice[]; forceOpenTick: number; onChanged(): void
+  runId: string; roles: RoleChoice[]; forceOpenTick: number; onChanged(): void; onOpenEditor(): void
   federated: boolean
   onInterrupt(seat: Seat, turn: number): void
   mobile?: {
@@ -851,7 +851,7 @@ function MemberBar({ onOpenBrief, runId, roles, forceOpenTick, onChanged, federa
   }
   const tree = federated && <LiveMemberTree runId={runId} seats={seats} active={active} target={target}
     selected={selected} roles={roles} mobile={!!mobile} forceOpenTick={forceOpenTick}
-    select={select} onOpenBrief={target => { showPicker(false); onOpenBrief(target) }} openContext={openContext} onChanged={onChanged}
+    select={select} onOpenEditor={onOpenEditor} onOpenBrief={target => { showPicker(false); onOpenBrief(target) }} openContext={openContext} onChanged={onChanged}
     renderSeatLabel={(seat, badge) => <SeatLabel seat={seat} active={active} showUnread treeBadge={badge} />} />
   const menuLabel = buttonSeat ? t('moreActions') + ' · ' + buttonSeat.displayName : ''
   if (mobile) return <header className="rt-mobile-nav">

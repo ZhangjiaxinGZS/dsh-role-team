@@ -59,10 +59,11 @@ export function memberSource(call: Ui['call'], t: Ui['t']): InputTriggerSource {
         description: [m.leader ? t('leader') : '', m.duty].filter(Boolean).join(' · '),
         seatId: m.seatId, address: m.address,
       }))
+      const recipients = team.scope === 'neighborhood' ? rows.map(r => r.label).join(t('liveTreeNameSeparator')) : ''
       rows.push({ label: everyone, seatId: 'all', address: 'all', description: '' })
       const filter = query.trim().toLowerCase()
       return rows.filter(r => [r.label, r.address, r.description].some(s => s.toLowerCase().includes(filter)))
-        .map(r => ({ name: r.label, section: t('mentionGroup'), description: dutyPreview(r.description), icon: 'session',
+        .map(r => ({ name: r.label, section: t('mentionGroup'), description: r.seatId === 'all' ? recipients : dutyPreview(r.description), icon: 'session',
           value: mention(r.label, team.runId, r.seatId) }))
     },
     onPick({ candidate }) {

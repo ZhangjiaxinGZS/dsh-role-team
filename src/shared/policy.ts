@@ -63,8 +63,8 @@ const communicationRules = {
 }
 
 const memberRules = {
-  zh: '遵循直属上级派单和简报，有疑问向其确认。用户直接交办时可直接问用户，完成后主动向直属上级同步结果。',
-  en: 'Follow your direct supervisor’s assignments and brief. Ask them for clarification. Clarify direct user requests with the user and proactively report the result to your supervisor.',
+  zh: '用户最新直接指令优先于旧简报和旧派单。遵循直属上级派单和简报，有疑问向其确认。用户直接交办时可直接问用户，完成后主动向直属上级同步结果。',
+  en: 'The latest direct user instruction overrides older briefs and assignments. Follow your direct supervisor’s assignments and brief. Ask them for clarification. Clarify direct user requests with the user and proactively report the result to your supervisor.',
 }
 
 const managementScope = {
@@ -88,8 +88,8 @@ const scopedBriefRules = {
 }
 
 const supervisorRules = {
-  zh: '派单不清、缺口径或受阻时向直属上级确认。用户直接交办时可直接问用户，完成后向直属上级同步结果。并行推进职责内不依赖待回结果的工作，不重复下属工作，明确要求的独立复核除外。仅在仍缺必要结果且无事可推进时结束本轮，等待宿主 Fan-In 唤醒。此时仅暂停，不交终稿。收到新输入就重新判断依赖。收齐必要结果并完成本组验收（交付完整性、格式和验收标准）后，才向直属上级交付汇总终稿，禁止把局部完成当作最终 report。收到 delegations_pending 时按依赖继续工作或等待，勿当作通信故障重试或声称已送达。中途进展仅在团队内同步。' + scopedBriefRules.zh + supervisorGroupBriefGuidance.zh,
-  en: 'Ask your direct supervisor about unclear assignments, missing criteria or blockers. Clarify direct user requests with the user and report results to your supervisor. In parallel, do your own work that does not depend on pending results. Avoid duplicating delegated work except for required independent reviews. End the turn to await host Fan-In only when required results are pending and nothing can progress. Pause without a final report. Reassess dependencies on new input. Deliver the consolidated report to your supervisor only after all required results arrive and your group checks completeness, format and acceptance criteria. Never present partial progress as the final report. On delegations_pending, continue independent work or wait. Do not retry it as a delivery failure or claim delivery. Keep interim progress internal. ' + scopedBriefRules.en + ' ' + supervisorGroupBriefGuidance.en,
+  zh: '用户最新直接指令优先于旧简报和旧派单。主管改向或变更硬约束时，若小组简报有冲突，先用 update_scoped_brief 更正，再用 send_message 派单。派单不清、缺口径或受阻时向直属上级确认。用户直接交办时可直接问用户，完成后向直属上级同步结果。并行推进职责内不依赖待回结果的工作，不重复下属工作，明确要求的独立复核除外。仅在仍缺必要结果且无事可推进时结束本轮，等待宿主 Fan-In 唤醒。此时仅暂停，不交终稿。收到新输入就重新判断依赖。收齐必要结果并完成本组验收（交付完整性、格式和验收标准）后，才向直属上级交付汇总终稿，禁止把局部完成当作最终 report。收到 delegations_pending 时按依赖继续工作或等待，勿当作通信故障重试或声称已送达。中途进展仅在团队内同步。' + scopedBriefRules.zh + supervisorGroupBriefGuidance.zh,
+  en: 'The latest direct user instruction overrides older briefs and assignments. When redirecting work or changing hard constraints, supervisors must correct any conflicting group brief with update_scoped_brief before assigning via send_message. Ask your direct supervisor about unclear assignments, missing criteria or blockers. Clarify direct user requests with the user and report results to your supervisor. In parallel, do your own work that does not depend on pending results. Avoid duplicating delegated work except for required independent reviews. End the turn to await host Fan-In only when required results are pending and nothing can progress. Pause without a final report. Reassess dependencies on new input. Deliver the consolidated report to your supervisor only after all required results arrive and your group checks completeness, format and acceptance criteria. Never present partial progress as the final report. On delegations_pending, continue independent work or wait. Do not retry it as a delivery failure or claim delivery. Keep interim progress internal. ' + scopedBriefRules.en + ' ' + supervisorGroupBriefGuidance.en,
 }
 
 const supervisorDelegation = {

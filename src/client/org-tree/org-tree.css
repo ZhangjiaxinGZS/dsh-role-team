@@ -139,7 +139,15 @@
   border-radius: 9px; box-shadow: 0 6px 20px #0002;
 }
 .rt-live-panel { display: flex; flex-direction: column; max-height: min(65vh, 560px); padding: 8px; gap: 6px; }
-.rt-live-panel header { padding: 0 4px; }
+.rt-live-panel header { padding: 0 4px; flex-wrap: wrap; }
+.rt-live-panel header button {
+  font-size: 12px; background: var(--rt-soft); border: 1px solid var(--rt-line); border-radius: 6px; padding: 4px 7px;
+}
+.rt-live-panel header button:hover:not(:disabled) { background: color-mix(in srgb, currentColor 10%, transparent); }
+.rt-brief-merge-preview {
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30vh; overflow-y: auto;
+  padding: 10px; background: var(--rt-soft); border-radius: 6px; font: inherit;
+}
 .rt-live-scroll { overflow-y: auto; overscroll-behavior: contain; }
 .rt-live-scroll { min-height: 42px; }
 .rt-live-list { margin: 0; list-style: none; padding: 2px; }

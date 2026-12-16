@@ -78,6 +78,7 @@ const scheduleChange = z.strictObject({
   fromSeatId: id,
   toSeatId: id,
   expectedBindingRevision: revision,
+  reportToParent: z.boolean().optional(),
 })
 const draft = z.union([topologyDraftSchema, z.strictObject({ leaderSeatId: id })])
 const preview = run.extend({ draft, schedules: z.array(scheduleChange).optional() })
@@ -152,7 +153,7 @@ export const federationMethods = {
     run.extend({ text: briefText(CHARTER_UNIT_LIMIT), expectedHash: id.nullable() }),
     z.strictObject({ ok: z.boolean(), charter: teamCharter.nullable().optional(), error: z.string().optional() }),
   ],
-  updateTeamScheduleScope: [run.extend({ scheduleId: id, scope: scheduleScope, ownerSeatId: id.optional() }), detail],
+  updateTeamScheduleScope: [run.extend({ scheduleId: id, scope: scheduleScope, ownerSeatId: id.optional(), reportToParent: z.boolean().optional() }), detail],
   saveScopedBrief: [
     run.extend({
       ownerSeatId: id,

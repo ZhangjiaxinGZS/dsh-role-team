@@ -285,6 +285,15 @@ it('shows the DFS roster, selected seat and live activity before opening the tre
   expect(trigger.getAttribute('aria-expanded')).toBe('false')
 })
 
+it('opens the full preview editor from the desktop live tree', async () => {
+  const f = fixture()
+  f.mount(<Workbench roles={roles} />)
+  const tree = await openMemberTree()
+  fireEvent.click(tree.getByRole('button', { name: en.ui.orgTreeFullPreview }))
+  const preview = await screen.findByRole('button', { name: en.ui.orgTreePreviewButton })
+  expect(screen.getByRole('dialog', { name: en.ui.orgTreeTitle }).contains(preview)).toBe(true)
+})
+
 it('opens the live member tree from the member bar and switches to a nested Root chat', async () => {
   const f = fixture()
   f.mount(<Workbench roles={roles} />)

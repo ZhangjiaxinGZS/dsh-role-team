@@ -13,6 +13,10 @@ import { ModelController } from '@deepseek-ai/dsh-api-settings-controller'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import SessionReferences from '@deepseek-ai/dsh-session-reference'
 import Registry from '@deepseek-ai/dsh-typert-registry'
+import { Peer } from '@deepseek-ai/dsh-client-connection'
+import { validateTypertManifest } from '@deepseek-ai/dsh-typert-loader'
+import * as ToolSubagent from '@deepseek-ai/dsh-tool-subagent'
+import { TYPERT } from '../src/shared/remote.js'
 import Gateway from '@deepseek-ai/dsh-api-gateway'
 import RemoteAccess from '@deepseek-ai/dsh-api-remote-access'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -646,7 +650,7 @@ it('lets each seat manage its own schedules and applies a leadership transfer to
   }
   const listed = (task: typeof member, scope: 'team' | 'seat') => ({
     id: task.id, title: task.title, prompt: task.prompt, timing, scope, status: 'active',
-    updatedAt: task.updatedAt, nextRunAt: task.scheduledAt, bindingRevision: 1,
+    updatedAt: task.updatedAt, nextRunAt: task.scheduledAt, bindingRevision: 1, reportToParent: false,
   })
   expect(await list('chief')).toEqual({ schedules: expect.arrayContaining([listed(standup, 'team'), listed(personal, 'seat')]) })
   expect(JSON.stringify(await list('chief'))).not.toContain(member.id)
@@ -661,7 +665,9 @@ it('lets each seat manage its own schedules and applies a leadership transfer to
     expect(denied.isError).toBe(true)
     expect(JSON.stringify(denied.content)).toContain('ADDRESS_UNAVAILABLE')
   }
-  await success('worker', 'team_schedule_change', { id: member.id, action: 'update', title: 'Updated member task' })
+  await success('worker', 'team_schedule_change', { id: member.id, action: 'update', title: 'Updated member task', reportToParent: true })
+  expect(await list('worker')).toMatchObject({ schedules: [{ id: member.id, reportToParent: true }] })
+  await success('worker', 'team_schedule_change', { id: member.id, action: 'update', reportToParent: false })
   const conflict = await call('worker', 'team_schedule_change', { id: member.id, action: 'pause', expectedUpdatedAt: 'stale' })
   expect(JSON.stringify(conflict.content)).toContain('schedule_conflict')
   await success('chief', 'team_schedule_change', { id: standup.id, action: 'pause', expectedUpdatedAt: standup.updatedAt })
@@ -732,9 +738,9 @@ it('infers schedule scope, moves team work on transfer, and keeps seat work boun
   for (const id of [teamWork.id, paused.id]) expect(row(moved, id)).toMatchObject({ ownerSeatId: 'manager', scope: 'team' })
   expect(row(moved, paused.id).status).toBe('paused')
   expect(row(moved, seatWork.id)).toMatchObject({ ownerSeatId: 'chief', scope: 'seat', bindingRevision: 1 })
-  const reassign = { runId, scheduleId: managerWork.id, scope: 'seat' as const, ownerSeatId: 'worker' }
+  const reassign = { runId, scheduleId: managerWork.id, scope: 'seat' as const, ownerSeatId: 'worker', reportToParent: true }
   const changed = await service.updateTeamScheduleScope(reassign)
-  expect(row(changed, managerWork.id)).toMatchObject({ ownerSeatId: 'worker',
+  expect(row(changed, managerWork.id)).toMatchObject({ ownerSeatId: 'worker', reportToParent: true,
     targetSessionId: team.seats.find(s => s.seatId === 'worker')!.currentSessionId })
   expect(row(await service.updateTeamScheduleScope(reassign), managerWork.id)).toEqual(row(changed, managerWork.id))
   const back = await service.updateTeamScheduleScope({ ...reassign, scope: 'team' })
@@ -1333,18 +1339,71 @@ it('publishes real task changes once per successful native PTC dispatch', async 
   expect((await service.getFederatedTeam({ runId })).tasks.tasks).toMatchObject([{ title: 'Review', description: 'Updated' }])
 })
 
+function ownerRpc() {
+  ctx.typert.register(validateTypertManifest('dsh-role-team', TYPERT))
+  const peer = new Peer(ctx, { principal: { kind: 'owner' } })
+  return (method: string, request: object) => ctx.typertGateway.invoke({ namespace: 'roleTeam', method, args: { request }, peer })
+}
+
+it('preserves controlled business failures through the RC gateway wire serializer', async () => {
+  const team = await org(), { runId } = team.run
+  const call = ownerRpc()
+  const fail = (method: string, request: object) =>
+    call(method, { runId, ...request }).then(() => { throw new Error('Expected refusal') }, e => ctx.typertGateway.wireStream.failure(e))
+  const busy = vi.spyOn(ctx.typertGateway, 'getPendingRemoteEvents')
+    .mockReturnValue([{ event: 'approval/request', agentId: hostAgent(team, 'worker').id }] as never)
+  expect(await fail('commitTeamReorg', { operationId: 'busy', expectedTopologyRevision: 1, draft: { leaderSeatId: 'manager' } }))
+    .toEqual({ code: 'TEAM_BUSY_REORG_BLOCKED', message: 'TEAM_BUSY_REORG_BLOCKED', details: { blockingSeatNames: ['Worker'] } })
+  busy.mockRestore()
+  await call('saveScopedBrief', { runId, ownerSeatId: 'chief', text: 'x'.repeat(100), expectedHash: null })
+  const brief = team.briefs.find(b => b.ownerSeatId === 'manager')!
+  const move = (targetSeatId: string, expectedHash = brief.hash) => fail('moveTeamAttachment', {
+    operationId: crypto.randomUUID(), kind: 'brief', change: { briefId: brief.briefId,
+      expectedBindingRevision: brief.bindingRevision, expectedHash, targetSeatId },
+  })
+  expect(await move('worker')).toMatchObject({ code: 'BRIEF_TARGET_MUST_HAVE_REPORTS' })
+  expect(await move('chief', 'stale')).toMatchObject({ code: 'BRIEF_CONFLICT' })
+  expect(await move('chief')).toEqual({ code: 'BRIEF_TARGET_OCCUPIED', message: 'BRIEF_TARGET_OCCUPIED',
+    details: { source: { preview: 'handoff notes' }, target: { preview: 'x'.repeat(80) } } })
+  expect(await fail('changeTeamSchedule', { id: 'missing', action: 'run', expectedUpdatedAt: null }))
+    .toEqual({ code: 'ADDRESS_UNAVAILABLE', message: 'ADDRESS_UNAVAILABLE', details: {} })
+})
+
+it('persists a reporting-only edit, rejects stale edits, and restores reporting on attachment undo', async () => {
+  const team = await org(), { runId } = team.run
+  const call = ownerRpc()
+  const row = scheduleRow.parse(await call('createTeamSchedule', { runId, ownerSeatId: 'worker', scope: 'seat',
+    title: 'Check', prompt: 'Check status', timing: { kind: 'every', every_seconds: 86400 } }))
+  expect(row.reportToParent).toBe(false)
+  const update = { runId, id: row.id, action: 'update', reportToParent: true, expectedUpdatedAt: row.updatedAt }
+  expect(await call('changeTeamSchedule', update)).toBe(true)
+  await expect(call('changeTeamSchedule', { ...update, reportToParent: false })).rejects.toThrow('schedule_conflict')
+  expect(await call('teamSchedules', { runId })).toMatchObject([{ reportToParent: true }])
+  const operationId = 'reassign'
+  const change = { scheduleId: row.id, fromSeatId: 'worker', toSeatId: 'manager', expectedBindingRevision: 2, reportToParent: false }
+  expect(await call('moveTeamAttachment', { runId, kind: 'schedule', operationId, change }))
+    .toMatchObject({ schedules: [{ ownerSeatId: 'manager', reportToParent: false, bindingRevision: 3 }] })
+  expect(await call('undoTeamReorg', { runId, operationId }))
+    .toMatchObject({ schedules: [{ ownerSeatId: 'worker', reportToParent: true, bindingRevision: 4 }] })
+  await pluginFiber.dispose()
+  await activateRoleTeam()
+  expect(await service.teamSchedules({ runId })).toMatchObject([{ id: row.id, reportToParent: true }])
+})
+
 it('only wakes the direct supervisor for native scheduled work that opts in', async () => {
   const team = await org()
   const { runId } = team.run
   const seat = (id: string) => team.seats.find(s => s.seatId === id)!
   const agent = (id: string) => ctx.agents.get(seat(id).currentSessionId as SessionId)!
   const worker = agent('worker')
-  const bindings = new ScheduleBindingStore(join(folder, 'federation'), nativeScheduleAdapter(ctx), (_, id) => seat(id))
+  const call = ownerRpc()
   const runReminder = async (reportToParent: boolean) => {
-    const task = await ctx.schedule.create({ title: reportToParent ? 'Report' : 'Keep local', prompt: 'Inspect the artifact',
-      timing: { kind: 'after', after_seconds: 86400 }, target: { kind: 'session', sessionId: worker.id } }, worker.id)
-    await bindings.register({ runId, scheduleId: task.id, ownerSeatId: 'worker', reportToParent })
-    expect(await ctx.schedule.run({ id: task.id })).not.toHaveProperty('code')
+    const task = scheduleRow.parse(await call('createTeamSchedule', { runId, ownerSeatId: 'worker', scope: 'seat',
+      title: reportToParent ? 'Report' : 'Keep local', prompt: 'Inspect the artifact',
+      timing: { kind: 'after', after_seconds: 86400 }, reportToParent }))
+    expect(task.reportToParent).toBe(reportToParent)
+    expect(await call('teamSchedules', { runId })).toContainEqual(expect.objectContaining({ id: task.id, reportToParent }))
+    expect(await call('changeTeamSchedule', { runId, id: task.id, action: 'run', expectedUpdatedAt: task.updatedAt })).toBe(true)
     await worker.whenIdle()
     const reminders = worker.session.ownEvents().filter(event => event.type === 'user/message')
       .filter(event => String(event.data.source.kind) === 'schedule')
@@ -1374,6 +1433,10 @@ it('only wakes the direct supervisor for native scheduled work that opts in', as
     { action: 'wake', status: 'confirmed', parent: { seatId: 'manager' } },
   ]))
   await vi.waitFor(() => expect(workerDeliveries('manager')).toHaveLength(1))
+  expect(workerDeliveries('manager')[0].data.source).toMatchObject({ causality: 'notice' })
+  await agent('manager').whenIdle()
+  await federationRuntime().settlement.flush()
+  expect(agent('chief').session.ownEvents().filter(e => e.type === 'user/message' && e.data.source.kind === 'agent-message')).toEqual([])
   expect(workerDeliveries('chief')).toHaveLength(0)
   expect(workerDeliveries('sibling')).toHaveLength(0)
   for (const a of ctx.agents.list()) await a.whenIdle()
@@ -2503,6 +2566,43 @@ it('protects an idle delegate with a pending approval and releases after it comp
     await child.whenIdle()
     await federationRuntime().settlement.flush()
   }
+})
+
+it('checks the effective private subagent binding before exposing a PTC leaf wait', async () => {
+  await ctx.fiber.dispose()
+  await boot(false, 'ptc')
+  await ctx.plugin(ToolSubagent, { provider: 'spawn' })
+  const child = hostAgent(await org(), 'worker')
+  const wait = () => hostTool(child, { name: 'run_code', args: {
+    description: 'Check private tasks', code: 'await tools.wait_agent({})',
+  } })
+  const first = await wait()
+  expect(first.isError, hostText(first.content)).toBeFalsy()
+  child.ctx.tools.restrict({ deny: ['subagent'] })
+  const denied = await wait()
+  expect(denied.isError).toBe(true)
+  expect(hostText(denied.content)).toContain('wait_agent')
+})
+
+it('offers wait_agent on the first leaf step only with effective native delegation and keeps private results local', async () => {
+  await ctx.plugin(ToolSubagent, { provider: 'spawn' })
+  const team = await org()
+  const child = hostAgent(team, 'worker'), parent = hostAgent(team, 'manager')
+  const tools = () => ToolStep.capture(ctx.tools, child).declarations.map(d => d.name)
+  expect(tools()).toEqual(expect.arrayContaining(['subagent', 'wait_agent']))
+  const allow = child.ctx.tools.restrict({ deny: ['subagent'] })
+  expect(tools()).not.toContain('subagent')
+  expect(tools()).not.toContain('wait_agent')
+  allow()
+  expect(tools()).toContain('wait_agent')
+  const activation = await ctx.subagents.startActivation({ parent: child, childId: crypto.randomUUID() as SessionId,
+    name: 'internal', label: 'Internal', provider: 'spawn', delivery: 'parent', maxDepth: 8,
+    prompt: [{ type: 'text', text: 'Private check' }], signal: new AbortController().signal })
+  await activation.result
+  await vi.waitFor(() => expect(child.session.ownEvents().some(e => e.type === 'user/message' && e.data.source.kind === 'subagent-settled')).toBe(true))
+  await child.whenIdle()
+  await federationRuntime().settlement.flush()
+  expect(model.requests.map(r => r.sessionId)).not.toContain(parent.id)
 })
 
 it('protects an idle delegate while its native private subagent is working', async () => {

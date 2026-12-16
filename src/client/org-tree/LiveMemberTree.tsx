@@ -12,9 +12,13 @@ import {
   type ReactNode,
 } from 'react'
 import type { RoleTeamRpc } from '../../shared/index.js'
-import { Notice, useAction, useUi, type Seat, type FederatedTeamDetail as Detail, type Ui } from '../ui.js'
+import { canReport, ReportOption } from '../workbench/ReportOption.js'
+import { BriefConflictDialog } from './BriefConflictDialog.js'
+import { Notice, teamError, useAction, useUi, type Seat, type FederatedTeamDetail as Detail, type Ui } from '../ui.js'
 import {
   briefChanges,
+  projectBriefs,
+  type BriefMove,
   children,
   fromDetail,
   mime,
@@ -43,6 +47,7 @@ export interface LiveMemberTreeProps {
   select(seatId: string): void
   openContext?(event: MouseEvent<HTMLButtonElement>, seat: Seat): void
   onOpenBrief?: (target: { kind: 'charter' } | { kind: 'group'; seatId: string }) => void
+  onOpenEditor?(): void
   onChanged(): void
   renderSeatLabel(seat: Seat, badge?: 'orgTreeLeaderBadge' | 'orgTreeManagerBadge'): ReactNode
 }
@@ -418,6 +423,7 @@ type Draft = {
   baseRevision: number
   tree: Tree
   schedules: ScheduleChange[]
+  briefPlan?: { initial: Detail['briefs']; moves: BriefMove[] }
   submitting?: boolean
   review?: Review
 }
@@ -441,13 +447,14 @@ type Review = {
   preview: Preview
 }
 function scheduleProjection(base: Detail, leader: string, moves: ScheduleChange[]) {
-  return base.schedules.map((s) => ({
-    ...s,
-    ownerSeatId:
-      s.scope === 'team'
-        ? leader
-        : (moves.find((m) => m.scheduleId === s.scheduleId)?.toSeatId ?? s.ownerSeatId),
-  }))
+  return base.schedules.map(s => {
+    const move = moves.find(m => m.scheduleId === s.scheduleId)
+    return {
+      ...s,
+      ownerSeatId: s.scope === 'team' ? leader : move?.toSeatId ?? s.ownerSeatId,
+      reportToParent: move?.reportToParent ?? s.reportToParent,
+    }
+  })
 }
 function moveSchedule(moves: ScheduleChange[], source: Detail['schedules'][number], dest: string) {
   const rest = moves.filter((m) => m.scheduleId !== source.scheduleId)
@@ -457,6 +464,7 @@ function moveSchedule(moves: ScheduleChange[], source: Detail['schedules'][numbe
     ...rest,
     {
       scheduleId: source.scheduleId,
+      reportToParent: prior?.reportToParent ?? source.reportToParent,
       fromSeatId: prior?.fromSeatId ?? source.ownerSeatId,
       expectedBindingRevision: prior?.expectedBindingRevision ?? source.bindingRevision,
       toSeatId: dest,
@@ -464,11 +472,14 @@ function moveSchedule(moves: ScheduleChange[], source: Detail['schedules'][numbe
   ]
 }
 // Freeze the resource bindings being reviewed as well as the reporting lines.
+function briefStamp(rows: Detail['briefs']) {
+  return JSON.stringify(rows.map(b => [b.briefId, b.ownerSeatId, b.hash, b.bindingRevision, b.archived]))
+}
 function reviewStamp(detail: Detail) {
   return JSON.stringify([
     detail.run.topologyRevision,
     detail.tasks.revision,
-    detail.briefs.map((b) => [b.briefId, b.hash, b.bindingRevision, b.archived]),
+    briefStamp(detail.briefs),
     detail.schedules.map((s) => [s.scheduleId, s.bindingRevision, s.status, s.scope, s.ownerSeatId]),
   ])
 }
@@ -505,9 +516,14 @@ function MemberTree(props: LiveMemberTreeProps) {
   const open = props.mobile || expanded || !!draft
   const [detail, setDetail] = useState<Detail>()
   const [error, setError] = useState('')
+  const [conflict, setConflict] = useState<{ move: BriefMove; base: Detail }>()
+  function busyNotice(team: Detail, ids = [...team.busySeatIds, ...team.pendingApprovalSeatIds]) {
+    const blockingSeatNames = team.seats.filter(s => s.status === 'active' && ids.includes(s.seatId)).map(s => s.displayName)
+    return teamError(t, 'TEAM_BUSY_REORG_BLOCKED', { blockingSeatNames })!
+  }
   const [busyAttempt, setBusyAttempt] = useState(0)
   function showBusyNotice() {
-    setError(t('liveTreeBusyNotice'))
+    setError(busyNotice(detail!))
     setBusyAttempt(count => count + 1)
   }
   const [fetchError, setFetchError] = useState('')
@@ -575,7 +591,7 @@ function MemberTree(props: LiveMemberTreeProps) {
       nudge?.cancel()
     }
   }, [remindOnOutsidePress])
-  const locked = !!(draft || drag || picker || review || action.busy)
+  const locked = !!(draft || drag || picker || conflict || review || action.busy)
   const lock = useRef(false)
   lock.current = locked
   const timer = useRef<number>()
@@ -660,10 +676,13 @@ function MemberTree(props: LiveMemberTreeProps) {
     leader: props.seats.find((s) => s.status === 'active' && s.parentSeatId === null)?.seatId ?? '',
     seats: props.seats.filter((s) => s.status === 'active'),
   }
-  const draftOrphans = draft && detail
-    ? detail.briefs.filter(b => !b.archived && !children(draft.tree, b.ownerSeatId).length)
-    : []
-  const shownBriefs = review?.base.briefs ?? detail?.briefs ?? []
+  // Keep both sides of an approved merge pinned to what the user actually saw.
+  const plan = draft?.briefPlan
+  const shownBriefs = plan ? projectBriefs(plan.initial, plan.moves) : review?.base.briefs ?? detail?.briefs ?? []
+  const draftOrphans = draft ? shownBriefs.filter(b => !b.archived && !children(draft.tree, b.ownerSeatId).length) : []
+  const staleBriefs = !!plan && !!detail && briefStamp(plan.initial) !== briefStamp(detail.briefs)
+  const staleChoice = !!conflict && !!detail && reviewStamp(conflict.base) !== reviewStamp(detail)
+  const undo = detail?.undoableOperationIds.at(-1)
   const shownSchedules = detail && tree ? scheduleProjection(detail, tree.leader, draft?.schedules ?? []) : []
   const showPanel = useTreePresence(!!open, 170)
   const leaderDrop = drag?.kind === 'seat' && drag.id !== tree?.leader
@@ -673,7 +692,7 @@ function MemberTree(props: LiveMemberTreeProps) {
   const unavailable = !props.active || !detail || !!fetchError || action.busy || detail.meta.status !== 'active'
   const blocked = unavailable || busy
   const revisionConflict = !!draft && !!detail && draft.baseRevision !== detail.run.topologyRevision
-  const editsDisabled = unavailable || !!review || revisionConflict || !!draft?.submitting
+  const editsDisabled = unavailable || staleBriefs || !!review || revisionConflict || !!draft?.submitting
   const busyOnly = busy && !editsDisabled
   const frozen = editsDisabled || busy
   const name = (id: string) =>
@@ -737,14 +756,14 @@ function MemberTree(props: LiveMemberTreeProps) {
     op.current.signature = ''
     props.onChanged()
   }
-  function stage(next: Tree, schedules = draft?.schedules ?? [], keepPicker = false) {
+  function stage(next: Tree, schedules = draft?.schedules ?? [], keepPicker = false, briefPlan = plan) {
     if (!detail || frozen || drafts.get(props.runId) !== draft) return
     const issue = validate(next)
     if (issue) {
       setError(issue === 'orgTreeDepthLimit' ? t(issue).replace('{max}', String(next.maxDepth)) : t('conflict'))
       return
     }
-    if (!schedules.length && JSON.stringify(next) === JSON.stringify(fromDetail(detail))) {
+    if (!briefPlan && !schedules.length && JSON.stringify(next) === JSON.stringify(fromDetail(detail))) {
       discard()
       return
     }
@@ -752,6 +771,7 @@ function MemberTree(props: LiveMemberTreeProps) {
       dirty: true,
       baseRevision: draft?.baseRevision ?? detail.run.topologyRevision,
       tree: next,
+      briefPlan,
       schedules,
     })
     if (!keepPicker) setPicker(undefined)
@@ -773,8 +793,11 @@ function MemberTree(props: LiveMemberTreeProps) {
       )
         throw Error(t('conflict'))
       if (base.meta.status !== 'active' || base.busySeatIds.length || base.pendingApprovalSeatIds.length)
-        throw Error(t('liveTreeBusyNotice'))
-      const schedules = [...(approved?.schedules ?? draft.schedules)]
+        throw Error(busyNotice(base))
+      if (plan && briefStamp(plan.initial) !== briefStamp(base.briefs)) throw Error(t('briefConflict'))
+      const schedules = (approved?.schedules ?? draft.schedules).map(move => ({
+        ...move, reportToParent: canReport(draft.tree.seats, draft.tree.leader, move.toSeatId) && !!move.reportToParent,
+      }))
       for (const move of schedules) {
         const timer = base.schedules.find((s) => s.scheduleId === move.scheduleId)
         if (
@@ -790,11 +813,14 @@ function MemberTree(props: LiveMemberTreeProps) {
       const preview =
         approved?.preview ?? (await call('previewTeamReorg', { runId: props.runId, draft: input, schedules }))
       if (preview.revision !== draft.baseRevision) throw Error(t('conflict'))
-      if (preview.busySeatIds.length) throw Error(t('liveTreeBusyNotice'))
-      const orphans = base.briefs.filter((b) => !b.archived && !children(draft.tree, b.ownerSeatId).length)
+      if (preview.busySeatIds.length) throw Error(busyNotice(base, preview.busySeatIds))
+      const moves = plan?.moves ?? []
+      const orphans = projectBriefs(base.briefs, moves).filter((b) => !b.archived && !children(draft.tree, b.ownerSeatId).length)
       if (
         orphans.some(b => !draftOrphans.some(seen => seen.briefId === b.briefId && seen.hash === b.hash && seen.ownerSeatId === b.ownerSeatId)) ||
-        preview.orphanedBriefs.some((b) => !orphans.some((o) => o.briefId === b.briefId && o.hash === b.hash))
+        // The host previews the topology before the staged brief moves.
+        preview.orphanedBriefs.some(b => !(plan ? plan.initial : orphans).some(o =>
+          !o.archived && o.briefId === b.briefId && o.hash === b.hash && o.ownerSeatId === b.ownerSeatId))
       )
         throw Error(t('conflict'))
       // A timer may have been added to a removed seat since editing began. Show its proposed owner before writing.
@@ -809,6 +835,7 @@ function MemberTree(props: LiveMemberTreeProps) {
             fromSeatId: timer.ownerSeatId,
             expectedBindingRevision: timer.bindingRevision,
             toSeatId: parent ?? draft.tree.leader,
+            reportToParent: !!parent && parent !== draft.tree.leader && timer.reportToParent,
           })
         }
       }
@@ -830,7 +857,7 @@ function MemberTree(props: LiveMemberTreeProps) {
         expectedTopologyRevision: draft.baseRevision,
         draft: preview.draft,
         schedules,
-        briefs: await briefChanges(base.briefs, orphans.map(b => ({ id: b.briefId, target: null }))),
+        briefs: await briefChanges(base.briefs, [...moves, ...orphans.map(b => ({ id: b.briefId, target: null }))]),
         transferLeaderSchedules: false,
       }
       const next = await call('commitTeamReorg', { ...body, operationId: operation(body) })
@@ -853,6 +880,7 @@ function MemberTree(props: LiveMemberTreeProps) {
     if (!tree) return
     if (item.kind !== 'seat') {
       if (dest.kind !== 'parent') return t('orgTreeMoveTo')
+      if (item.kind === 'brief' && !children(tree, dest.id).length) return t('orgTreeLeafBriefReject')
     } else
       try {
         relocate(tree, item.id, dest)
@@ -862,6 +890,14 @@ function MemberTree(props: LiveMemberTreeProps) {
         if (code === 'orgTreeCycleReject' || code === 'removeLeadBlocked') return t(code)
         return code
       }
+  }
+  function stageBrief(move: BriefMove) {
+    if (!tree || !detail || frozen || staleChoice) return
+    setConflict(undefined)
+    stage(tree, draft?.schedules, false, {
+      initial: plan?.initial ?? detail.briefs,
+      moves: [...(plan?.moves ?? []), move],
+    })
   }
   function apply(item: Item, dest: Destination) {
     if (frozen || !tree || !detail) return
@@ -875,6 +911,12 @@ function MemberTree(props: LiveMemberTreeProps) {
     }
     if (item.kind === 'seat') {
       stage(relocate(tree, item.id, dest))
+    } else if (item.kind === 'brief' && dest.kind === 'parent') {
+      const source = shownBriefs.find(b => !b.archived && b.briefId === item.id)
+      if (!source || source.ownerSeatId === dest.id) return
+      const move = { id: item.id, target: dest.id }
+      if (shownBriefs.some(b => !b.archived && b.ownerSeatId === dest.id)) setConflict({ move, base: detail })
+      else stageBrief(move)
     } else if (item.kind === 'schedule' && dest.kind === 'parent') {
       const source = detail.schedules.find(
         (s) => s.scheduleId === item.id && s.status !== 'ended' && s.scope !== 'team',
@@ -1033,7 +1075,7 @@ function MemberTree(props: LiveMemberTreeProps) {
         <button
           type="button"
           className="rt-live-chip"
-          {...(item.kind === 'schedule' && draggable
+          {...(item.kind !== 'charter' && draggable
             ? dragging(item, label)
             : {
                 draggable: false,
@@ -1205,7 +1247,23 @@ function MemberTree(props: LiveMemberTreeProps) {
           <header>
             <strong>{t('members')}</strong>
             {props.active && <small className="rt-live-drag-hint">{t('liveTreeDragHint')}</small>}
+            {props.active && !props.mobile && props.onOpenEditor && (
+              <button type="button" disabled={!!draft || action.busy} onClick={() => {
+                clearTimer()
+                expand(false)
+                props.onOpenEditor?.()
+              }}>{t('orgTreeFullPreview')}</button>
+            )}
+            {props.active && !props.mobile && undo && (
+              <button type="button" disabled={!!draft || unavailable} onClick={() => {
+                if (busy) return showBusyNotice()
+                void runChange(async () => {
+                  accepted(await call('undoTeamReorg', { runId: props.runId, operationId: undo }), t('orgTreeUndoDone'))
+                })
+              }}>{t('orgTreeUndo')}</button>
+            )}
           </header>
+          {staleBriefs && <Notice>{t('briefConflict')}</Notice>}
           {revisionConflict && <Notice>{t('conflict')}</Notice>}
           {(over?.reason || error || action.error || fetchError || shownToast) && (
             <div
@@ -1349,9 +1407,9 @@ function MemberTree(props: LiveMemberTreeProps) {
                             { kind: 'brief', id: b.briefId },
                             t('groupBriefTab'),
                             [excerpt(b.text), ...(orphan ? [t('liveTreeOrphanBriefLoss').replace('{names}', () => name(id))] : [])],
-                            t('liveTreeBriefClickHint'),
+                            t('liveTreeBriefClickHint') + ' · ' + t('liveTreePreviewBrief'),
                             () => openBrief({ kind: 'group', seatId: id }),
-                            false,
+                            true,
                             orphan,
                           )
                         })}
@@ -1365,6 +1423,7 @@ function MemberTree(props: LiveMemberTreeProps) {
                             [
                               s.title || s.scheduleId,
                               s.timingSummary || '',
+                              s.reportToParent && s.ownerSeatId !== tree?.leader ? t('scheduleReporting') : '',
                               t(s.status === 'paused' ? 'pausedTimer' : 'active'),
                               excerpt(s.prompt),
                             ],
@@ -1549,6 +1608,16 @@ function MemberTree(props: LiveMemberTreeProps) {
                   {stale && <Notice>{t('conflict')}</Notice>}
                 </div>
               )}
+              {draft.schedules.length > 0 && !review && <div className="rt-live-draft-notices">
+                {draft.schedules.map(move => {
+                  const timer = detail?.schedules.find(s => s.scheduleId === move.scheduleId)
+                  if (!canReport(draft.tree.seats, draft.tree.leader, move.toSeatId)) return null
+                  return <ReportOption key={move.scheduleId} label={(timer?.title || move.scheduleId) + ' → ' + name(move.toSeatId)}
+                    checked={!!move.reportToParent} disabled={frozen}
+                    change={reportToParent => stage(draft.tree, draft.schedules.map(s => s === move ? { ...s, reportToParent } : s))} />
+                })}
+              </div>}
+              {busy && detail && <Notice>{busyNotice(detail)}</Notice>}
               <button data-primary="true" disabled={review ? blocked || stale || draft.submitting : frozen} onClick={() => runChange(confirmDraft)}>
                 {t(review ? 'liveTreeConfirmApply' : 'liveTreeDraftConfirm')}
               </button>
@@ -1562,6 +1631,10 @@ function MemberTree(props: LiveMemberTreeProps) {
           )}
         </section>
       )}
+      {conflict && <BriefConflictDialog move={conflict.move} briefs={plan ? shownBriefs : conflict.base.briefs}
+        name={name(conflict.move.target!)} blocked={frozen || staleChoice}
+        warning={busy && detail ? busyNotice(detail) : staleChoice ? t('briefConflict') : undefined}
+        cancel={() => setConflict(undefined)} choose={mode => stageBrief({ ...conflict.move, mode })} />}
     </div>
   )
 }
