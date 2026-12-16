@@ -9,7 +9,7 @@ import {
 import type { ScheduleBinding } from './schedules.js'
 import { withFederationFile } from './tasks.js'
 import {
-  FederationTransport, binding, federationDigest, queueByKey, rootBinding, sameRoot,
+  FederationTransport, binding, deliveryKey, federationDigest, queueByKey, rootBinding, sameRoot,
   type DeliveryReceipt, type RootBinding, type SettlementMessage,
 } from './transport.js'
 
@@ -62,6 +62,24 @@ function delegationRoute(from: RootBinding, to: RootBinding) {
   return JSON.stringify([from.seatId, from.sessionId, from.generation, to.seatId, to.sessionId, to.generation])
 }
 
+// Sender seq belongs to a different session. Only an admitted message in
+// this child's own log proves that the terminal turn can cover the assignment.
+function unjournaledEnd(events: readonly SessionEvent[], edges: readonly Delegation[]) {
+  const end = events.findLast(e => e.type === 'turn/start' || e.type === 'turn/end')
+  if (end?.type !== 'turn/end' || end.data.reason.kind === 'forked') return
+  // Normal settlement closes every open assignment on the route. Do not let
+  // an old result close a newer order that is still queued or was never read.
+  const missing = new Set(edges.map(edge => deliveryKey(edge.from.runId, 'direct', edge.id)))
+  for (const event of events) {
+    if (event.seq >= end.seq) break
+    if (event.type !== 'user/message') continue
+    const { source } = event.data
+    if (source.kind === 'agent-message' && 'federationKey' in source && typeof source.federationKey === 'string')
+      missing.delete(source.federationKey)
+  }
+  if (!missing.size) return end
+}
+
 function rememberDelegation(edges: Delegations, receipt: DeliveryReceipt) {
   const { deliveryId: id, from, to, senderSeq: createdAtSeq } = receipt
   if (!edges.has(id)) edges.set(id, { id, from, to, createdAtSeq })
@@ -84,10 +102,11 @@ interface FinishedTurn {
   end: End
   events: readonly SessionEvent[]
   pendingChildren: boolean
+  recoveryGuard?: (edges: Delegations) => boolean
 }
 type Waiter = {
   turn: FinishedTurn
-  resolve: (report: SettlementReport) => void
+  resolve: (report: SettlementReport | undefined) => void
   reject: (error: unknown) => void
 }
 
@@ -583,21 +602,27 @@ export class FederationSettlement {
     }
   }
 
-  // Snapshot only the journal under lock. Never load a session or deliver under that
-  // lock: resolving the parent may itself bind a settlement observer.
+  // Release ledger and journal locks before observing or delivering: resolving
+  // the parent can itself bind a settlement observer.
   recoverPending(scope: Context, runId: string, parent?: RootBinding) {
     return this.track(this.replayPending(scope, runId, parent))
   }
 
   private async replayPending(scope: Context, runId: string, parent?: RootBinding) {
-    const rows = await this.settlementJournal(runId, async reports => reports.filter(r =>
-      r.parent && (!parent || sameRoot(r.parent, parent)) && (r.status === 'pending' || (!parent && r.action === 'wake'))))
+    // A crash can leave a durable turn/end before the first journal write.
+    // Recover and prune the ledger first, including any confirmed direct receipts.
+    const { open } = await this.delegations(runId)
+    const routes = Map.groupBy(open.filter(edge => !parent || sameRoot(parent, edge.from)), edge => edge.to.sessionId)
+    const rows = await this.settlementJournal(runId, async reports => reports)
+    const recorded = new Set(rows.map(row => row.key))
     const seats = new Map(this.transport.store.read(runId).seats
       .filter(s => s.status === 'active' && !this.options.isArchived?.(s.currentSessionId))
       .map(s => [s.currentSessionId, s]))
     const parents = new Map<string, RootBinding>()
     const pending = new Map<string, Set<string>>()
     for (const row of rows) {
+      if (parent && (!row.parent || !sameRoot(row.parent, parent))) continue
+      if (row.status !== 'pending' && (parent || row.action !== 'wake')) continue
       const target = row.parent && seats.get(row.parent.sessionId)
       if (!target || !row.parent || !sameRoot(rootBinding(target), row.parent)) continue
       parents.set(row.parent.sessionId, row.parent)
@@ -611,27 +636,52 @@ export class FederationSettlement {
         pending.set(id, keys)
       } catch (error) { this.options.onReconcileError?.(error) }
     }
-    // Read only pending senders, without activating them. Release all observations
-    // before submitting the batch to the regular serialized, deduplicating path.
+    // Observe each candidate once without resolving a child agent. Release
+    // all leases before submitting the batch to the normal settlement queue.
+    for (const id of routes.keys()) if (!pending.has(id)) pending.set(id, new Set())
     const turns: Array<Parameters<FederationSettlement['settle']>> = []
     for (const [id, keys] of pending) {
       try {
-        const from = rootBinding(seats.get(id)!)
+        const child = seats.get(id)
+        if (!child) continue
+        const from = rootBinding(child)
         const sessionId = SessionId(id)
+        const running = () => scope.agents?.get(sessionId)?.status === 'running'
+        if (!keys.size && running()) continue
         using cut = await scope.sessionQuery.observeSession(sessionId, { projectionMode: 'none' })
         const { inheritedEventCount, header } = cut
         const session: RootLog = { id: sessionId, header, isOwnSeq: seq => seq >= inheritedEventCount }
         const events = await cut.data.readEvents(inheritedEventCount, cut.persistedEventCount)
-        for (const event of events) {
-          if (event.type === 'turn/end' && keys.delete(settlementKey(from, event.seq)))
-            turns.push([from, session, events, event])
+        if (keys.size) {
+          for (const event of events) {
+            if (event.type === 'turn/end' && keys.delete(settlementKey(from, event.seq)))
+              turns.push([from, session, events, event])
+          }
+          if (keys.size) throw new Error('Missing source turn for pending settlement: ' + id)
         }
-        if (keys.size) throw new Error('Missing source turn for pending settlement: ' + id)
+        const route = routes.get(id)
+        if (!route || running() || header.origin === 'subagent' || !sameRoot(route[0].to, from)) continue
+        const end = unjournaledEnd(events, route)
+        if (!end || recorded.has(settlementKey(from, end.seq))) continue
+        // Recheck under the ledger lock: the worker may have resumed, moved,
+        // or received new work while the observation was in flight.
+        const ids = new Set(route.map(edge => edge.id))
+        const guard = (edges: Delegations) => !running() &&
+          route.every(edge => {
+            const current = edges.get(edge.id)
+            return current && matchesDelegation(current, edge.from, from)
+          }) &&
+          ![...edges.values()].some(edge => sameRoot(edge.to, from) && !ids.has(edge.id))
+        turns.push([from, session, events, end, guard])
       } catch (error) { this.options.onReconcileError?.(error) }
     }
-    await Promise.all(turns.map(args => this.settle(...args).then(result => {
-      if (result?.status !== 'confirmed') this.options.onReconcileError?.(new Error('Unconfirmed settlement for ' + args[0].sessionId))
-    }, error => this.options.onReconcileError?.(error))))
+    await Promise.all(turns.map(async ([from, session, events, end, guard]) => {
+      try {
+        const result = await this.settle(from, session, events, end, guard)
+        if (result?.status === 'pending' || (!result && !guard))
+          throw new Error('Unconfirmed settlement for ' + from.sessionId)
+      } catch (error) { this.options.onReconcileError?.(error) }
+    }))
     return parents
   }
 
@@ -680,7 +730,8 @@ export class FederationSettlement {
   }
 
   /** The seq range must begin with this turn's own start and end at the matching close. */
-  async settle(from: RootBinding, session: RootLog, history: readonly SessionEvent[], end: End) {
+  async settle(from: RootBinding, session: RootLog, history: readonly SessionEvent[], end: End,
+    recoveryGuard?: FinishedTurn['recoveryGuard']) {
     if (session.id !== from.sessionId || session.header.origin === 'subagent' ||
       !session.isOwnSeq(end.seq) || end.data.reason.kind === 'forked') return
     const { seats } = this.transport.store.read(from.runId)
@@ -695,8 +746,8 @@ export class FederationSettlement {
     // Freeze at turn/end, before another turn can claim an unread final or a prior batch can finish.
     const arriving = this.pendingDelegationChanges.get(from.runId)?.get(from.sessionId)?.unread
     const pendingChildren = this.transport.hasPendingChildren(from.sessionId) || hasUnseenReport(events, arriving)
-    const turn = { key, from, parent: parent ? rootBinding(parent) : null, end, events, pendingChildren }
-    return new Promise<SettlementReport>((resolve, reject) => {
+    const turn = { key, from, parent: parent ? rootBinding(parent) : null, end, events, pendingChildren, recoveryGuard }
+    return new Promise<SettlementReport | undefined>((resolve, reject) => {
       if (!this.scheduled) this.scheduled = setImmediate(() => this.drain())
       this.queue.push({ turn, resolve, reject })
     })
@@ -753,6 +804,7 @@ export class FederationSettlement {
               this.pendingDelegationChanges.get(runId)?.get(turn.from.sessionId)?.unread
             turn.pendingChildren ||= hasUnseenReport(turn.events, arriving) || (!!last && hasUnseenReport(turn.events, [last.key]))
             report = await plan(turn, receipts, seats, snapshot, this.options, getSchedules)
+            if (turn.recoveryGuard && !turn.recoveryGuard(edges)) continue
             reports.push(report)
           }
           plans.set(turn.key, { turn, report, fresh })
@@ -852,7 +904,7 @@ export class FederationSettlement {
     if (pending.length || quietParents.length) void this.reconcile(runId).catch(error => this.options.onReconcileError?.(error))
     for (const w of waiters) {
       if (errors.has(w.turn.key)) w.reject(errors.get(w.turn.key))
-      else w.resolve(byKey.get(w.turn.key)!)
+      else w.resolve(byKey.get(w.turn.key))
     }
   }
 }

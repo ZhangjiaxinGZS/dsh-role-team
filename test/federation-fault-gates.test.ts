@@ -107,7 +107,7 @@ function log(id: string, inherited = 0, origin?: 'subagent') {
 function cut(id: string, inherited = 0) {
   const own = events(id)
   return {
-    header: {}, events: own, data: { readEvents: async (start: number) => own.slice(start) },
+    header: {}, events: own, data: { readEvents: async (start: number, stop?: number) => own.slice(start, stop) },
     inheritedEventCount: inherited,
     cursor: own.at(-1)?.seq ?? -1,
     [Symbol.dispose]() {},
@@ -287,6 +287,90 @@ it.each(['end persisted', 'parent enqueued', 'parent claimed', 'sender accounted
     expect(await ledger('deliveries')).toMatchObject([{ deliveryId: key, status: 'confirmed' }])
   },
 )
+
+async function unsealedAssignment() {
+  const parent = binding('X')
+  const child = binding('author')
+  await transport.send({
+    from: parent, toSeatId: child.seatId, turn: 1, senderSeq: 900,
+    deliveryId: 'open-order', text: 'Deliver the result', mode: 'steer',
+  })
+  const history = turn(1, 'Cold result')
+  history[1] = event('user/message', 11, deliveries[0].msg)
+  const observeSession = vi.fn(async (id: string) => cut(id))
+  const agents = { get: vi.fn(() => ({ status: 'idle' })) }
+  const scope = { sessionQuery: { observeSession }, agents } as unknown as Context
+  return { parent, child, history, observeSession, agents, scope }
+}
+
+it.each(['completed', 'error', 'interrupted'])('A− replays the claimed %s turn on parent load only once', async reason => {
+  const { parent, child, history, observeSession, scope } = await unsealedAssignment()
+  history[3] = end(1, 18, reason)
+  for (const e of history) append(child.sessionId, e)
+  await restartMail()
+  await settlement.recoverPending(scope, runId, binding('Y'))
+  expect(observeSession).not.toHaveBeenCalled()
+  await Promise.all([settlement.recoverPending(scope, runId, parent), settlement.recoverPending(scope, runId)])
+  expect(await settlement.activeDelegationsOf(runId, parent)).toEqual([])
+  await restartMail()
+  await settlement.recoverPending(scope, runId)
+  expect(deliveries).toHaveLength(2)
+  expect(deliveries[1]).toMatchObject({ target: parent.sessionId, mode: 'followup', msg: {
+    source: { deliveryKind: 'settlement', senderSessionId: child.sessionId, ...(reason !== 'completed' && { urgent: true }) },
+    content: [{ text: expect.stringContaining('Cold result') }],
+  } })
+})
+
+it.each(['running', 'resumed', 'unfinished', 'synthetic interruption', 'unclaimed', 'forked', 'new order', 'order during read'])(
+  'A− keeps an open assignment intact when the child is %s', async point => {
+    const { parent, child, history, observeSession, agents, scope } = await unsealedAssignment()
+    if (point === 'running') agents.get.mockReturnValue({ status: 'running' })
+    if (point === 'resumed') observeSession.mockImplementationOnce(async id => {
+      agents.get.mockReturnValue({ status: 'running' })
+      return cut(id)
+    })
+    if (point === 'unfinished') history.pop()
+    if (point === 'unclaimed') history[1] = turn()[1]
+    if (point === 'forked') history[3] = end(1, 18, 'forked')
+    if (point === 'synthetic interruption') {
+      history[3] = end(1, 18, 'interrupted')
+      observeSession.mockImplementationOnce(async id => ({ ...cut(id), persistedEventCount: events(id).length - 1 }))
+    }
+    for (const e of history) append(child.sessionId, e)
+    const assignAgain = () => transport.send({
+      from: parent, toSeatId: child.seatId, turn: 2, senderSeq: 901,
+      deliveryId: 'queued-order', text: 'Continue', mode: 'steer',
+    })
+    if (point === 'new order') await assignAgain()
+    if (point === 'order during read') observeSession.mockImplementationOnce(async id => {
+      const snapshot = cut(id)
+      await assignAgain()
+      return snapshot
+    })
+    await restartMail()
+    await settlement.recoverPending(scope, runId, parent)
+    if (point === 'running') expect(observeSession).not.toHaveBeenCalled()
+    expect(await settlement.activeDelegationsOf(runId, parent)).toHaveLength(point === 'new order' || point === 'order during read' ? 2 : 1)
+    expect(deliveries.filter(d => d.target === parent.sessionId)).toEqual([])
+    expect(existsSync(join(dir, 'settlements-' + federationDigest(runId) + '.json'))).toBe(false)
+  })
+
+it('A− never reads a reset generation or credits its last turn to the successor', async () => {
+  const { parent, child, history, observeSession, scope } = await unsealedAssignment()
+  for (const e of history) append(child.sessionId, e)
+  await coordinator.resetFederatedSeat(runId, child.seatId, 'advance-generation')
+  const current = binding(child.seatId)
+  expect(current.generation).toBe(child.generation + 1)
+  await transport.send({ from: parent, toSeatId: child.seatId, turn: 2, senderSeq: 901,
+    deliveryId: 'new-generation', text: 'New work', mode: 'steer' })
+  await restartMail()
+  await settlement.recoverPending(scope, runId)
+  expect(observeSession.mock.calls.map(([id]) => id)).toEqual([current.sessionId])
+  expect(await settlement.activeDelegationsOf(runId, parent)).toMatchObject([
+    { id: 'new-generation', toSessionId: current.sessionId, toGeneration: current.generation },
+  ])
+  expect(deliveries.filter(d => d.target === parent.sessionId)).toEqual([])
+})
 
 it('G2: recovers a confirmed delegation lost before ledger write and never reopens it after settlement', async () => {
   openMail(false)

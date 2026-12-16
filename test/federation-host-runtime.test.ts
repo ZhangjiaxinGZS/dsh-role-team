@@ -146,7 +146,7 @@ let folder: string,
 const roleId = 'reviewer'
 const role = (body: string) => serializeMarkdown({ id: roleId, name: 'Reviewer' }, body)
 const newTeam = (title: string) => service.createTeam({ title, roleId, workspaceCwd: cwd })
-async function boot(withPermissions = false, toolMode: 'native' | 'ptc' = 'native') {
+async function boot(withPermissions = false, toolMode: 'native' | 'ptc' = 'native', beforeTeam?: () => void) {
   ctx = new Context()
   await ctx.plugin(Storage)
   await ctx.plugin(Json, { root: join(folder, 'tables') })
@@ -204,6 +204,7 @@ async function boot(withPermissions = false, toolMode: 'native' | 'ptc' = 'nativ
   ctx.llm.registerAdapter(['fixture'], model)
   await ctx.plugin(SessionTitle, { fallbackMaxWords: 8, fallbackMaxBytes: 80, maxTitleBytes: 256 })
   await ctx.plugin(Schedule)
+  beforeTeam?.()
   await activateRoleTeam()
 }
 beforeEach(async () => {
@@ -2088,8 +2089,8 @@ it('rechecks the DSH Go topology inside the write transaction before creating a 
   expect(await runtime.listBriefs(runId)).toEqual(before)
 })
 
-it.each(['before send', 'unconfirmed splice', 'after splice', 'after disposal'])(
-  'recovers a sealed report %s without opening the sender and claims it only once', async point => {
+it.each(['before journal', 'before journal with read retry', 'before send', 'unconfirmed splice', 'after splice', 'after disposal'])(
+  'recovers a durable turn %s without opening the sender and claims it only once', async point => {
     const team = await wavePair()
     const chief = hostAgent(team, 'chief'), child = hostAgent(team, 'operator-a')
     const { settlement, transport } = federationRuntime()
@@ -2102,6 +2103,9 @@ it.each(['before send', 'unconfirmed splice', 'after splice', 'after disposal'])
     })
     const hold = Promise.withResolvers<void>()
     const maintenance = chief.runMaintenance(() => hold.promise)
+    // A−: the native terminal record is durable but settlement has not begun.
+    const beforeJournal = point.startsWith('before journal')
+    const skipped = beforeJournal ? vi.spyOn(settlement, 'settle').mockResolvedValueOnce(undefined) : undefined
     const outbound = vi.spyOn(transport, 'sendSettlements').mockImplementationOnce(async messages => {
       if (point !== 'before send') {
         const result = await send(messages)
@@ -2119,9 +2123,17 @@ it.each(['before send', 'unconfirmed splice', 'after splice', 'after disposal'])
         await child.whenIdle()
       }
       await settlement.flush()
-      expect(outbound).toHaveBeenCalledTimes(1)
-      expect(chief.inbox.nextTurn).toHaveLength(point === 'before send' ? 0 : 1)
+      expect(outbound).toHaveBeenCalledTimes(beforeJournal ? 0 : 1)
+      expect(chief.inbox.nextTurn).toHaveLength(point.startsWith('before') ? 0 : 1)
       expect(await flush(child.session)).toBe(true)
+      if (beforeJournal) {
+        const parent = rootBinding(team.seats.find(s => s.seatId === 'chief')!)
+        expect(await settlement.activeDelegationsOf(parent.runId, parent)).toHaveLength(1)
+        expect(skipped).toHaveBeenCalledWith(expect.objectContaining({ sessionId: child.id }), child.session,
+          expect.any(Array), expect.objectContaining({ type: 'turn/end', data: expect.objectContaining({ reason: { kind: 'completed' } }) }))
+        const path = join(folder, 'federation', 'settlements-' + federationDigest(parent.runId) + '.json')
+        await expect(readFile(path, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+      }
       if (point === 'unconfirmed splice')
         expect(await outbound.mock.results[0].value).toMatchObject([{ status: 'unconfirmed' }])
       // Snapshot before normal dispose would durably cancel the queued report.
@@ -2130,6 +2142,7 @@ it.each(['before send', 'unconfirmed splice', 'after splice', 'after disposal'])
       chief.cancel({ kind: 'disposed' })
       hold.resolve()
       await maintenance
+      skipped?.mockRestore()
       durable.mockRestore()
       outbound.mockRestore()
     }
@@ -2138,14 +2151,35 @@ it.each(['before send', 'unconfirmed splice', 'after splice', 'after disposal'])
       await rm(logs, { recursive: true })
       await cp(snapshot, logs, { recursive: true })
     }
-    const restart = async () => {
-      await boot()
+    const restart = async (retry = false) => {
+      let blocked = 0
+      let restore: (() => void) | undefined
+      await boot(false, 'native', () => {
+        if (!retry) return
+        const observe = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery)
+        const spy = vi.spyOn(ctx.sessionQuery, 'observeSession').mockImplementation(async (id, options) => {
+          if (id === child.id) {
+            blocked++
+            throw new Error('sender log temporarily unavailable')
+          }
+          return observe(id, options)
+        })
+        restore = () => spy.mockRestore()
+      })
       await service.getFederatedTeam({ runId: team.run.runId })
+      restore?.()
+      if (retry) {
+        expect(blocked).toBe(1)
+        expect(ctx.agents.get(chief.id)).toBeUndefined()
+        expect(model.requests).toHaveLength(0)
+        await ctx.sessionController.resolveAgent(chief.id)
+      }
       await federationRuntime().settlement.flush()
       expect(ctx.agents.get(child.id)).toBeUndefined()
     }
-    await restart()
+    await restart(point.endsWith('read retry'))
     const restored = hostAgent(team, 'chief')
+    expect(restored).toBeDefined()
     await restored.whenIdle()
     await federationRuntime().settlement.flush()
     const claims = async (agent: HostAgent) => (await agent.session.readEvents(agent.session.inheritedEventCount)).filter(e =>
