@@ -75,6 +75,18 @@ function defaultIntent(relation: DeliveryReceipt['relation'], kind: DeliveryRece
   return relation === 'parent' && kind === 'settlement' ? 'report' : 'question'
 }
 
+function directMessageText(message: FederationMessage, relation: DeliveryReceipt['relation'], sender: string, intent: MessageIntent) {
+  const zh = message.locale === 'zh'
+  const label = zh
+    ? { parent: '下属来信', child: '上级来信', sibling: '同级来信' }
+    : { parent: 'Direct report', child: 'Supervisor message', sibling: 'Peer message' }
+  const hint = relation !== 'sibling' ? '' : zh
+    ? ' 纯文字不会发回同级。需回复请用 send_message，确认收到可用 intent: "notice"。'
+    : ' Plain text is not sent back. Reply via send_message if needed. Use intent: "notice" for acknowledgments.'
+  const name = sender.replace(/[\r\n\u2028\u2029]+/gu, ' ').trim()
+  return '[' + label[relation] + ' · ' + name + ' · ' + intent + ']' + hint + '\n' + message.text
+}
+
 function legacyIntent(receipt: DeliveryReceipt): MessageIntent {
   if (receipt.relation === 'parent') return 'report'
   return receipt.relation === 'child' ? 'assign' : 'handoff'
@@ -308,10 +320,7 @@ export class FederationTransport {
           deliveryMode: mode, ...(urgent ? { urgent: true } : {}),
           causality: m.causality ?? (kind === 'settlement' || r.relation === 'parent' ? 'report' :
             r.relation === 'child' ? 'delegation' : 'peer') } as const
-        const text = r.relation !== 'sibling' ? m.text : (m.locale === 'zh'
-          ? '[同级来信] 纯文字不会发回同级。需回复请用 send_message，确认收到可用 intent: "notice"。'
-          : '[Peer message] Plain text is not sent back. Reply via send_message if needed. Use intent: "notice" for acknowledgments.'
-        ) + '\n' + m.text
+        const text = kind === 'direct' ? directMessageText(m, r.relation, current.senderName, source.intent) : m.text
         agent.enqueue(mode, createUserMessage({ source, content: [{ type: 'text', text }] }))
       }
       let durable = false

@@ -172,15 +172,17 @@ it('delivers an upward question immediately, then includes the later result in f
   await send('parent', 'b', 'assign-b')
   await send('a', 'parent', 'needs-decision', 'Which format?', 'question')
   expect(parentModes()).toEqual(['steer'])
-  expect(await settle('a', 'completed', 'Waiting for advice.')).toMatchObject({ action: 'silent', status: 'confirmed' })
+  expect(await settle('a', 'completed', '')).toMatchObject({
+    action: 'silent', status: 'confirmed', reference: 'needs-decision', closedDelegations: [],
+  })
   expect(parentModes()).toEqual(['steer'])
   expect((await settlement.activeDelegationsOf(run.runId, binding('parent'))).map(edge => edge.id))
-    .toEqual(['assign-b'])
+    .toEqual(['assign-a', 'assign-b'])
   await send('parent', 'a', 'advice', 'Use JSON.', 'question')
   expect((await settlement.activeDelegationsOf(run.runId, binding('parent'))).map(edge => edge.id))
-    .toEqual(['assign-b', 'advice'])
+    .toEqual(['assign-a', 'assign-b', 'advice'])
   expect(await settle('a', 'completed', 'JSON delivered.', 2)).toMatchObject({
-    deliveryMode: 'inject', closedDelegations: ['advice'],
+    deliveryMode: 'inject', closedDelegations: ['assign-a', 'advice'],
   })
   expect((await settlement.activeDelegationsOf(run.runId, binding('parent'))).map(edge => edge.id)).toEqual(['assign-b'])
   expect(parentModes()).toEqual(['steer', 'inject'])
@@ -192,17 +194,17 @@ it('delivers an upward question immediately, then includes the later result in f
 it('keeps the new assignment open when a peer asks a question during an upward clarification (B02)', async () => {
   await send('parent', 'a', 'record-contract')
   await send('a', 'parent', 'blocked', 'Which fingerprint is valid?', 'question')
-  expect(await settle('a', 'completed', 'Awaiting a decision.')).toMatchObject({ action: 'silent' })
+  expect(await settle('a', 'completed', 'Which fingerprint is valid?')).toMatchObject({ action: 'silent' })
   await send('parent', 'a', 'new-contract', 'Check the signature.', 'assign')
   await send('peer', 'a', 'peer-question', 'Does the fixture match?', 'question')
   expect(await settle('a', 'completed', 'Confirmed, signature still pending.', 2))
     .toMatchObject({ action: 'silent', status: 'confirmed', text: '' })
   expect(parentModes()).toEqual(['steer'])
   expect(await settlement.activeDelegationsOf(run.runId, binding('parent')))
-    .toMatchObject([{ id: 'new-contract' }])
+    .toMatchObject([{ id: 'record-contract' }, { id: 'new-contract' }])
   await send('parent', 'a', 'advice', 'Use the short fingerprint.', 'question')
   expect(await settle('a', 'completed', 'Contract signed.', 3))
-    .toMatchObject({ action: 'wake', closedDelegations: ['new-contract', 'advice'] })
+    .toMatchObject({ action: 'wake', closedDelegations: ['record-contract', 'new-contract', 'advice'] })
   expect(parentModes()).toEqual(['steer', 'followup'])
 })
 
@@ -512,7 +514,10 @@ it('wakes the parent if the last sibling closes while a buffered direct report i
   }
   const pendingReport = send('a', 'parent', 'report-a', 'A finished', 'report')
   await flushStarted.promise
-  expect(await settle('b', 'completed', 'Waiting for guidance.')).toMatchObject({ action: 'silent', closedDelegations: ['assign-b'] })
+  expect(await settle('b', 'completed', '')).toMatchObject({ action: 'silent', closedDelegations: [] })
+  // Only retiring the waiting sibling can now close its edge without a report.
+  seats = seats.filter(s => s.seatId !== 'b')
+  expect(await settlement.activeDelegationsOf(run.runId, binding('parent'))).toMatchObject([{ id: 'assign-a' }])
   releaseFlush.resolve()
   await pendingReport
   await settlement.flush()

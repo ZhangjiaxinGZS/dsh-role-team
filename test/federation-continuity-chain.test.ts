@@ -272,8 +272,8 @@ it('keeps a corrected order live through a peer handoff and late evidence, then 
     trace(label, { chief: await open('chief'), stock: children, chiefReports: reports(root) })
   }
   await step(source, { calls: [hostMessage('Stock', 'Who verifies reserve?', 'question')] }, 'Check reserve')
-  await step(source, { text: 'Waiting for instruction.' })
-  await assertOpen('question', ['slow'])
+  await step(source, { text: 'Who verifies reserve?' })
+  await assertOpen('question', ['slow', 'source'])
   await step(stock, { calls: [hostMessage('Source', 'Pass to Peer', 'question')] }, 'Who verifies reserve?')
   await step(stock, { text: 'Awaiting transfer.' })
   const transfer = 'Verify reserve for order 47'
@@ -307,7 +307,7 @@ it('keeps a corrected order live through a peer handoff and late evidence, then 
   const received = stock.session.ownEvents().filter(e => e.type === 'user/message')
     .filter(e => e.data.source.kind === 'agent-message')
     .map(e => ({ seq: e.seq, text: hostText(e.data.content) }))
-  expect(received.slice(-3).map(m => m.text)).toEqual([correction, expect.stringContaining('Reserve=10'), expect.stringContaining('Late V1 available=100')])
+  expect(received.slice(-3).map(m => m.text)).toEqual(['[Supervisor message · Chief · question]\n' + correction, expect.stringContaining('Reserve=10'), expect.stringContaining('Late V1 available=100')])
   trace('actual Stock inputs before recheck', received)
   const redo = 'V2: book 105 minus reserve 10'
   await step(stock, { calls: [hostMessage('Slow', redo, 'assign')] }, correction, 'Reserve=10', 'Late V1 available=100')

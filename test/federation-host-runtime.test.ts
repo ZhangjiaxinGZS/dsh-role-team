@@ -1002,7 +1002,7 @@ it.each([
   model.script = async request => {
     if (request.sessionId !== manager.id) return { text: 'Leader acknowledged' }
     calls++
-    if (calls === 1) return { calls: [invoke('send_message', { agent: 'chief', message: 'Implementation delivered', ...(ptc ? { intent: 'report' } : {}) })] }
+    if (calls === 1) return { calls: [invoke('send_message', { agent: 'chief', message: 'Implementation delivered', intent: 'report' })] }
     if (calls === 2) {
       await leader.whenIdle()
       return { calls: [invoke(name, args)] }
@@ -1535,7 +1535,7 @@ it.each([false, true])('answers once in the same turn after two reports (blockin
     const step = aStep++
     await releaseA.promise
     if (question && step === 0) return { calls: [hostMessage('Chief', 'Which format should I use?', 'question')] }
-    if (question && step === 1) return { text: 'Waiting for the format.' }
+    if (question && step === 1) return { text: 'Which format should I use?' }
     return { text: 'Operator A finished.' }
   }
 
@@ -2000,7 +2000,7 @@ async function giveOpenQuestion(chief: HostAgent, child: HostAgent) {
       asked = true
       return { calls: [hostMessage('Chief', 'Which input should I use?', 'question')] }
     }
-    return { text: 'Waiting for the answer.' }
+    return { text: 'Which input should I use?' }
   }
   const assignment = await hostTool(chief, hostMessage('Operator A', 'Check the result.', 'assign'))
   expect(assignment.isError, hostText(assignment.content)).toBeFalsy()
@@ -2340,7 +2340,7 @@ it.each(['question', 'settlement'])('keeps a running wait intact until a real %s
         await finish.promise
         return wake === 'question' ? { calls: [hostMessage('Operator A', 'Which version?', 'question')] }
           : { calls: [{ name: 'finish_verification' }] }
-      default: return { text: 'Verification finished.' }
+      default: return { text: wake === 'question' ? 'Which version?' : 'Verification finished.' }
     }
   }
   const run = prompt(chief.id, 'Coordinate verification.')
@@ -2363,7 +2363,7 @@ it.each(['question', 'settlement'])('keeps a running wait intact until a real %s
     expect(hostContext(chief)).toContain(note)
     expect(hostContext(chief)).toContain(wake === 'question' ? 'Which version?' : 'Verification finished.')
     expect(chief.session.ownEvents().filter(e => e.type === 'turn/start')).toHaveLength(1)
-    expect(await settlement.activeDelegationsOf(parent.runId, parent)).toHaveLength(0)
+    expect(await settlement.activeDelegationsOf(parent.runId, parent)).toHaveLength(wake === 'question' ? 1 : 0)
   } finally {
     finish.resolve()
     await Promise.allSettled([run, child.whenIdle()])
@@ -2417,14 +2417,38 @@ it('detects three-level idle delegations with only parked notices, including a n
   }
 })
 
-it('closes the delegation after an unanswered question is read so a later wait settles cleanly', async () => {
+it('delivers the child’s final evidence after a question in the same turn, with attributed direct inputs', async () => {
+  const team = await wavePair()
+  const chief = hostAgent(team, 'chief'), child = hostAgent(team, 'operator-a')
+  let asked = false
+  model.script = async request => {
+    if (request.sessionId !== child.id) return { text: 'Acknowledged.' }
+    if (!asked) {
+      asked = true
+      return { calls: [hostMessage('Chief', 'Keep the optional section?', 'question')] }
+    }
+    return { text: 'All four required sections verified.' }
+  }
+  expect((await hostTool(chief, hostMessage('Operator A', 'Verify the document.', 'assign'))).isError).toBeFalsy()
+  await child.whenIdle()
+  const { settlement } = federationRuntime()
+  await settlement.flush()
+  await chief.whenIdle()
+  expect(hostContext(child)).toContain('[Supervisor message · Chief · assign]')
+  expect(hostContext(chief)).toContain('[Direct report · Operator A · question]')
+  expect(hostReports(chief).map(m => hostText(m.content))).toEqual([expect.stringContaining('All four required sections verified.')])
+  await expect(observeHostWait(chief).result).resolves.toMatchObject({ reason: 'all_settled', allSettled: true })
+})
+
+it('keeps the delegation idle after a pure question is read, until the supervisor responds', async () => {
   const team = await wavePair()
   const chief = hostAgent(team, 'chief'), child = hostAgent(team, 'operator-a')
   await giveOpenQuestion(chief, child)
-  await expect(observeHostWait(chief).result).resolves.toMatchObject({ reason: 'all_settled', activeDelegations: [], allSettled: true })
+  expect(hostReports(chief)).toHaveLength(0)
+  await expect(observeHostWait(chief).result).resolves.toMatchObject(idleResult('Operator A'))
 })
 
-it('clears a read three-level escalation chain and delivers the final report after the root replies', async () => {
+it('preserves a read three-level escalation chain and delivers the final report after the root replies', async () => {
   const team = await wavePair('operator-a', true)
   const chief = hostAgent(team, 'chief'), manager = hostAgent(team, 'operator-a'), leaf = hostAgent(team, 'delegate')
   const { settlement } = federationRuntime()
@@ -2436,7 +2460,7 @@ it('clears a read three-level escalation chain and delivers the final report aft
         case 0: return { calls: [hostMessage('Delegate', 'Check the leaf input.', 'assign')] }
         case 1: return { text: 'Waiting for the delegate.' }
         case 2: return { calls: [hostMessage('Chief', 'How should I answer my delegate?', 'question')] }
-        case 3: return { text: 'Waiting for the chief.' }
+        case 3: return { text: 'How should I answer my delegate?' }
         case 4: return { calls: [hostMessage('Delegate', 'Use the current input.', 'question')] }
         case 5: return { calls: [hostWait] }
         default: return { text: 'Manager delivered the verified result.' }
@@ -2447,7 +2471,7 @@ it('clears a read three-level escalation chain and delivers the final report aft
         case 0:
           await askManager.promise
           return { calls: [hostMessage('Operator A', 'Which input do I use?', 'question')] }
-        case 1: return { text: 'Waiting for my manager.' }
+        case 1: return { text: 'Which input do I use?' }
         default: return { text: 'Delegate verified the current input.' }
       }
     }
@@ -2463,7 +2487,8 @@ it('clears a read three-level escalation chain and delivers the final report aft
     await settlement.flush()
     await chief.whenIdle()
     expect(hostReports(chief)).toHaveLength(0)
-    await expect(observeHostWait(chief).result).resolves.toMatchObject({ reason: 'all_settled', activeDelegations: [], allSettled: true })
+    await expect(observeHostWait(chief).result).resolves.toMatchObject(idleResult('Operator A'))
+    await expect(observeHostWait(manager).result).resolves.toMatchObject(idleResult('Delegate'))
 
     expect((await hostTool(chief, hostMessage('Operator A', 'Unblock the delegate with the current input.', 'question'))).isError).toBeFalsy()
     await vi.waitFor(() => expect(hostReports(chief)).toHaveLength(1))

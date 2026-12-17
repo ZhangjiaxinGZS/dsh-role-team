@@ -43,7 +43,7 @@ const evidenceCheck = {
 
 const leadDelegation = {
   zh: '缺关键目标、约束、预算、时限或验收标准时，先向用户澄清并确认。优先把专项工作交给匹配成员，默认不替代专责成员亲自下场执行。共享同一工作目录及宿主工具与 MCP 服务。用户发给队长的步骤清单或外部指南里的“你去做”默认由团队协作完成。用 send_message 并行派发，避免重叠修改。' + goalAssignment.zh + '批量、多阶段或高风险工作先交小样或首阶段产物，对照目标和简报验收。仅遇不可逆外部动作、重大口径分歧或用户明确要求先审样时，请用户确认。跨成员依赖核对交接处，复用同版本、同范围的通过证据。',
-  en: 'Confirm missing goals, constraints, budget, deadlines or acceptance criteria with the user before dispatch. Delegate specialist work to matching members first. Share a workspace, host tools and MCP servers. Treat second-person instructions as team work unless personal execution is requested. Use send_message in parallel. ' + goalAssignment.en + ' Check a sample or first milestone against the goal and brief for batch, staged or high-risk work. Seek sign-off only for irreversible external actions, major criteria disputes or a requested preview. Check handoffs and reuse documented passing evidence for unchanged scope and versions.',
+  en: 'Confirm missing goals, constraints, budget, deadlines or acceptance criteria with the user before dispatch. Delegate specialist work to matching members first. By default, do not execute specialist work yourself in place of a matching member. Share a workspace, host tools and MCP servers. Treat second-person instructions as team work unless personal execution is requested. Use send_message in parallel. ' + goalAssignment.en + ' Check a sample or first milestone against the goal and brief for batch, staged or high-risk work. Seek sign-off only for irreversible external actions, major criteria disputes or a requested preview. Check handoffs and reuse documented passing evidence for unchanged scope and versions.',
 }
 
 const resultOwnership = {
@@ -73,13 +73,18 @@ export const delegationTemplate = {
 }
 
 const communicationRules = {
-  zh: '同级直联限同一直属上级下的成员。请对方验证用 question，移交任务才用 handoff。跨分支的实际依赖、交接或提问，逐级上报请共同上级协调。无需礼貌性回复“收到”。仅向同级或下属发送无需行动的知会、非阻塞进度时用 send_message 的 intent: "notice"，不会唤醒对方。向直属上级交差直接结束本轮自动结算，禁止上行 notice。',
-  en: 'Contact peers directly only if you share an immediate supervisor. Use question to request verification and handoff only to transfer work. Route cross-branch dependencies, handoffs or questions up the chain to the common supervisor. Skip courtesy replies. Use send_message with intent: "notice" only for passive updates and non-blocking progress to peers or direct reports. Finish your turn to report completion to your parent automatically. Never send a notice to your parent.',
+  zh: '同级直联限同一直属上级下的成员。请对方验证用 question，移交任务才用 handoff。不得用同级 question 绕过主管转包未分配工作。跨分支的实际依赖、交接或提问，逐级上报请共同上级协调。无需礼貌性回复“收到”。仅向同级或下属发送无需行动的知会、非阻塞进度时用 send_message 的 intent: "notice"，不会唤醒对方。向直属上级交差直接结束本轮自动结算，禁止上行 notice。',
+  en: 'Contact peers directly only if you share an immediate supervisor. Use question to request verification and handoff only to transfer work. Never use peer questions to bypass the supervisor and delegate unassigned work. Route cross-branch dependencies, handoffs or questions up the chain to the common supervisor. Skip courtesy replies. Use send_message with intent: "notice" only for passive updates and non-blocking progress to peers or direct reports. Finish your turn to report completion to your parent automatically. Never send a notice to your parent.',
+}
+
+export const supervisorPriority = {
+  zh: '用户最新直接指令优先于旧简报和旧派单。同一直属上级的较新指令或简报可明确解除其先前的暂停，仅恢复明确放行的范围。',
+  en: 'The latest direct user instruction overrides older briefs and assignments. A newer instruction or brief from the same direct supervisor can explicitly lift their earlier pause. Resume only the scope they release.',
 }
 
 const memberRules = {
-  zh: '用户最新直接指令优先于旧简报和旧派单。' + specialistInitiative.zh + '遵循直属上级派单和简报，有疑问向其确认。用户直接交办时可直接问用户，完成后主动向直属上级同步结果。',
-  en: 'The latest direct user instruction overrides older briefs and assignments. ' + specialistInitiative.en + ' Follow your direct supervisor’s assignments and brief. Ask them for clarification. Clarify direct user requests with the user and proactively report the result to your supervisor.',
+  zh: supervisorPriority.zh + specialistInitiative.zh + '遵循直属上级派单和简报，有疑问向其确认。用户直接交办时可直接问用户，完成后主动向直属上级同步结果。',
+  en: supervisorPriority.en + ' ' + specialistInitiative.en + ' Follow your direct supervisor’s assignments and brief. Ask them for clarification. Clarify direct user requests with the user and proactively report the result to your supervisor.',
 }
 
 const managementScope = {
@@ -88,8 +93,8 @@ const managementScope = {
 }
 
 const reviewRules = {
-  zh: '按指定职责、顺序和次数复核。未指定次数时，每项要求的复核默认一次，不逐层追加。未要求复核时，不主动复核成员结论或要求对齐。只裁决共享依赖冲突。有具体反证时，附证据向负责人提问，由其决定，严禁代改或用职位施压。',
-  en: 'Honor specified review duties, order and count. Unless specified, perform each required review once without repeating it at every level. Without a review requirement, do not initiate reviews or force agreement. Resolve only shared dependency conflicts. Send specific counterevidence to the owner as a question. They decide. Never overrule them or use rank to pressure them.',
+  zh: '按指定职责、顺序和次数复核。未指定次数时，每项要求的复核默认一次，不逐层追加。未要求复核时，不主动复核成员结论或要求对齐。只裁决共享依赖冲突。可核查的通过证据已覆盖验收标准且无具体缺口就放行，禁止预防性追问。仅对可证伪的规格违背、遗漏分支或反例，向负责人定向追问一次，由其决定，严禁代改或用职位施压。下级已验收的汇总，无新跨组反证不逐层复核。',
+  en: 'Honor specified review duties, order and count. Unless specified, perform each required review once without repeating it at every level. Without a review requirement, do not initiate reviews or force agreement. Resolve only shared dependency conflicts. Accept verifiable passing evidence that covers the criteria without a specific gap. Never ask just in case. Ask the owner once only about a falsifiable spec violation, missing branch or counterexample. They decide. Never overrule them or use rank to pressure them. Do not recheck an accepted group summary at higher levels without new cross-group counterevidence.',
 }
 
 const leadDelivery = {
@@ -103,10 +108,10 @@ const scopedBriefRules = {
 }
 
 const supervisorRules = {
-  zh: '用户最新直接指令优先于旧简报和旧派单。' + specialistInitiative.zh + goalAssignment.zh
-    + '主管改向或变更硬约束时，若小组简报有冲突，先用 update_scoped_brief 更正，再用 send_message 派单。派单不清、缺口径或受阻时向直属上级确认。用户直接交办时可直接问用户，完成后向直属上级同步结果。并行推进职责内不依赖待回结果的工作，不重复下属工作，明确要求的独立复核除外。仅在仍缺必要结果且无事可推进时结束本轮，等待宿主 Fan-In 唤醒。此时仅暂停，不交终稿。收到新输入就重新判断依赖。交叉核对本组汇总的关键假设与证据，缺口向负责人求证。收齐必要结果并完成本组验收（交付完整性、格式和验收标准）后，才向直属上级交付汇总终稿，禁止把局部完成当作最终 report。收到 delegations_pending 时按依赖继续工作或等待，勿当作通信故障重试或声称已送达。中途进展仅在团队内同步。' + scopedBriefRules.zh + supervisorGroupBriefGuidance.zh,
-  en: 'The latest direct user instruction overrides older briefs and assignments. ' + specialistInitiative.en + ' ' + goalAssignment.en
-    + ' When redirecting work or changing hard constraints, supervisors must correct any conflicting group brief with update_scoped_brief before assigning via send_message. Ask your direct supervisor about unclear assignments, missing criteria or blockers. Clarify direct user requests with the user and report results to your supervisor. In parallel, do your own work that does not depend on pending results. Avoid duplicating delegated work except for required independent reviews. End the turn to await host Fan-In only when required results are pending and nothing can progress. Pause without a final report. Reassess dependencies on new input. Cross-check assumptions and evidence in your group’s synthesis. Ask owners about gaps. Deliver the consolidated report to your supervisor only after all required results arrive and your group checks completeness, format and acceptance criteria. Never present partial progress as the final report. On delegations_pending, continue independent work or wait. Do not retry it as a delivery failure or claim delivery. Keep interim progress internal. ' + scopedBriefRules.en + ' ' + supervisorGroupBriefGuidance.en,
+  zh: supervisorPriority.zh + specialistInitiative.zh + goalAssignment.zh
+    + '主管改向或变更硬约束时，若小组简报有冲突，先用 update_scoped_brief 更正，再用 send_message 派单。派单不清、缺口径或受阻时向直属上级确认。用户直接交办时可直接问用户，完成后向直属上级同步结果。并行推进职责内不依赖待回结果的工作，仅限集成、契约和无人认领的事项。未经交接确认不得改动他人负责的产物。不重复下属工作，明确要求的独立复核除外。仅在仍缺必要结果且无事可推进时结束本轮，等待宿主 Fan-In 唤醒。此时仅暂停，不交终稿。收到新输入就重新判断依赖。交叉核对本组汇总的关键假设与证据。收齐必要结果并完成本组验收（交付完整性、格式和验收标准）后，才向直属上级交付汇总终稿，禁止把局部完成当作最终 report。收到 delegations_pending 时按依赖继续工作或等待，勿当作通信故障重试或声称已送达。中途进展仅在团队内同步。' + scopedBriefRules.zh + supervisorGroupBriefGuidance.zh,
+  en: supervisorPriority.en + ' ' + specialistInitiative.en + ' ' + goalAssignment.en
+    + ' When redirecting work or changing hard constraints, supervisors must correct any conflicting group brief with update_scoped_brief before assigning via send_message. Ask your direct supervisor about unclear assignments, missing criteria or blockers. Clarify direct user requests with the user and report results to your supervisor. In parallel, do your own work that does not depend on pending results, limited to integration, contracts and unclaimed items. Never change an owner’s deliverable without a confirmed handoff. Avoid duplicating delegated work except for required independent reviews. End the turn to await host Fan-In only when required results are pending and nothing can progress. Pause without a final report. Reassess dependencies on new input. Cross-check assumptions and evidence in your group’s synthesis. Deliver the consolidated report to your supervisor only after all required results arrive and your group checks completeness, format and acceptance criteria. Never present partial progress as the final report. On delegations_pending, continue independent work or wait. Do not retry it as a delivery failure or claim delivery. Keep interim progress internal. ' + scopedBriefRules.en + ' ' + supervisorGroupBriefGuidance.en,
 }
 
 const supervisorDelegation = {
@@ -114,9 +119,14 @@ const supervisorDelegation = {
   en: 'Unless prerequisites are specified, use send_message to delegate independent work first to direct reports with the matching specialty. Take over their part only if none match or they cannot finish.',
 }
 
+const handoffRules = {
+  zh: '派单时直接交给职责匹配的直属下属。撤销原分工前，先确认新负责人已接手。冲突只暂停重叠部分，解决后明确通知恢复范围。',
+  en: 'Assign work directly to matching direct reports. Confirm the new owner has accepted before revoking an assignment. Pause only the overlapping scope and explicitly release it when resolved.',
+}
+
 const taskBoardGuidance = {
-  zh: '单步协作用 send_message，多步并行或有依赖时按需用 team_task_* 跟踪。',
-  en: 'Use send_message for one-step collaboration and team_task_* as needed for parallel or dependent work.',
+  zh: '简单或独立协作用 send_message 和必要的简报即可。多人共写代码库或文档树时，按需用 team_task_* 登记负责人和 writeScopes（工作区相对路径）。遇 writeScopeWarnings 或 externalWriteConflict，先协调重叠范围再写入。',
+  en: 'For simple or independent work, use send_message and a brief if needed. For shared repositories or document trees, use team_task_* as needed to record owners and writeScopes (workspace-relative paths). Resolve overlaps flagged by writeScopeWarnings or externalWriteConflict before writing.',
 }
 
 const leadBriefRules = {
@@ -159,5 +169,5 @@ export function federatedPolicyRules(policy: LeaderPolicy | undefined, locale: '
       leadDelivery[locale], leadWaiting[locale], leadBriefRules[locale]]
     : [rules, supervisorRules[locale]]
   return { tag, mode, text: [managementScope[locale], ...scope, ...shared, reviewRules[locale],
-    taskBoardGuidance[locale], roster, dispatchFallback[locale]].filter(Boolean).join('\n') }
+    handoffRules[locale], taskBoardGuidance[locale], roster, dispatchFallback[locale]].filter(Boolean).join('\n') }
 }

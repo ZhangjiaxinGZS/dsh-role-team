@@ -100,10 +100,25 @@ it.each(['en', 'zh'] as const)('adds a %s peer reply hint without changing the o
   const peer = message('y', { text: 'Original question', locale })
   expect(await bus.send(peer)).toMatchObject({ textHash: federationDigest(peer.text) })
   const [body] = messages()
+  expect(body.startsWith(locale === 'zh' ? '[同级来信 · x · question]' : '[Peer message · x · question]')).toBe(true)
   expect(body).toContain(locale === 'zh' ? '纯文字不会发回同级' : 'Plain text is not sent back')
   expect(body).toContain('send_message')
   expect(body).toContain('intent: "notice"')
   expect(body).toMatch(/\nOriginal question$/)
+})
+
+it.each(['zh', 'en'] as const)('labels vertical direct mail in %s without changing hashes or auto-reports', async locale => {
+  team.find(s => s.seatId === 'a')!.displayName = 'Group A'
+  const up = message('a', { text: 'Which input?', locale })
+  const down = message('x', { from: binding('a'), deliveryId: 'assign', text: 'Check input.', locale })
+  for (const m of [down, up]) expect(await bus.send(m)).toMatchObject({ textHash: federationDigest(m.text) })
+  expect(messages()).toEqual([
+    '[' + (locale === 'zh' ? '上级来信' : 'Supervisor message') + ' · Group A · assign]\nCheck input.',
+    '[' + (locale === 'zh' ? '下属来信' : 'Direct report') + ' · x · question]\nWhich input?',
+  ])
+  const report = await finish('x', 1, inbound('x'), 'Verified.')
+  expect(messages().at(-1)).toBe(report?.text)
+  expect(report?.text).toMatch(/^\[x \(gen 1\).*\nVerified\.$/)
 })
 
 it('parks direct notices idempotently and keeps them out of live and cold delegation accounting', async () => {
@@ -200,6 +215,7 @@ it('ignores private subagents, foreign roots, inherited starts/ends, fork repair
   expect(calls).toHaveLength(0)
 })
 it.each(['completed', 'error', 'blocked', 'max-tokens', 'interrupted', 'aborted'])('isolates the final seq range and classifies %s', async kind => {
+  await dispatch('a', 'x', 'assigned work')
   const r = await settle('x', [start(0, 0), assistant(1, [text('STALE')], 0), end('completed', 2, 0), start(3), human(4),
     assistant(5, [{ type: 'reasoning', text: 'SECRET' }, { type: 'tool-call' }, text('preamble')]),
     ev('tool/result', 6, { content: [text('TOOL RAW')] }), ev('assistant/attempt', 7, { stream: ['RAW'] })], end(kind))
@@ -272,7 +288,9 @@ it.each([3, 5])('uses the recovered output sequence (%s) to classify a peer hand
 it.each(['nothing', 'same', 'text', 'present', 'ptc-present', 'write', 'bash', 'ptc-write', 'human', 'failure'])(
   'compares direct delivery with subsequent %s', async change => {
   await bus.send(message('a', { intent: 'report' }))
-  const history: SessionEvent[] = [start(), relay(2)]
+  const history: SessionEvent[] = [start(), ev('user/message', 2, {
+    source: { kind: 'agent-message', senderSeatId: 'a' },
+  })]
   if (change === 'same' || change === 'text') history.push(assistant(6, [text(change === 'same' ? 'changes' : 'new delivery')]))
   if (change === 'present' || change === 'write' || change === 'bash') history.push(ev('tool/call', 6, { name: change }))
   if (change === 'ptc-present' || change === 'ptc-write') {
@@ -579,7 +597,7 @@ it('delivers an explicit escalation and closes a child delegation on a partial e
   expect(await finish('a', 1, assignment, 'waiting')).toMatchObject({ action: 'silent' })
   await dispatch('a', 'root', '请示口径', 2)
   expect(received('root')).toHaveLength(1)
-  expect(inbound('root').content).toContainEqual(text('请示口径'))
+  expect(inbound('root').content).toContainEqual(text('[Direct report · a · question]\n请示口径'))
   expect(await openDelegations()).toMatchObject([{ id: 'task A' }, { id: 'task X' }])
   expect(await finish('x', 1, inbound('x'), 'partial X', 'error')).toMatchObject({ action: 'wake', status: 'confirmed' })
   expect(inbound('a').source).toMatchObject({ causality: 'report', intent: 'report', urgent: true, deliveryMode: 'followup' })
@@ -731,6 +749,7 @@ it('uses the sender display name and generation, disambiguating only duplicate a
     '[Operator (gen 2) · turn 1 · human · completed]\nsecond result')
   expect(inbound('a').source).toMatchObject({ senderName: 'Operator', senderGeneration: 2 })
   peer.status = 'active'
+  await dispatch(operator.parentSeatId!, operator.seatId, 'second task')
   expect((await finish(operator.seatId, 2, 'human', 'partial result', 'error'))?.text).toBe(
     '[Operator#seat-1 (gen 2) · turn 2 · human · error · 部分结果]\npartial result')
   expect(messages().join('')).not.toContain(uid)
@@ -751,6 +770,69 @@ it('keeps historical intentless report receipts idempotent and honors their refe
   expect(calls).toHaveLength(1)
 })
 
+
+it('delivers a distinct final after a question without requiring another tool call', async () => {
+  await dispatch('a', 'x', 'verify prompt')
+  await dispatch('a', 'y', 'verify replay')
+  await bus.send(message('a', { text: 'Should we retain caller mutation?', intent: 'question' }))
+  const history = [start(), ev('user/message', 2, inbound('x')), ev('tool/call', 4, { name: 'send_message' }),
+    ev('tool/result', 5, {}), assistant(6, [text('Prompt checks passed. Evidence attached.')])]
+  const report = await settle('x', history)
+  expect(report).toMatchObject({ action: 'wake', deliveryMode: 'inject', closedDelegations: ['verify prompt'] })
+  expect(inbound('a').content).toMatchObject([{ text: expect.stringContaining('Prompt checks passed.') }])
+  restart()
+  await settle('x', history)
+  expect(received('a').map(c => c.mode)).toEqual(['steer', 'inject'])
+  expect(await settlement.activeDelegationsOf(run.runId, binding('a'))).toMatchObject([{ id: 'verify replay' }])
+})
+
+it('keeps a pre-question answer out of the report and preserves the original delegation', async () => {
+  await dispatch('a', 'x', 'verify')
+  await bus.send(message('a', { text: 'What should I verify?', intent: 'question' }))
+  expect(await settle('x', [start(), ev('user/message', 2, inbound('x')),
+    assistant(3, [text('Earlier draft')]), assistant(7, [])])).toMatchObject({
+    action: 'silent', reference: 'call-1', closedDelegations: [],
+  })
+  expect(await openDelegations()).toMatchObject([{ id: 'verify' }])
+  expect(received('a')).toHaveLength(1)
+})
+
+it('keeps empty errors quiet without a parent obligation but honors a direct supervisor request', async () => {
+  expect(await settle('x', [start(), human(2)], end('aborted'))).toMatchObject({ action: 'silent' })
+  expect(received('a')).toHaveLength(0)
+  const request = ev('user/message', 12, { source: { kind: 'agent-message', senderSeatId: 'a' } })
+  const report = await settle('x', [start(11, 2), request], end('error', 13, 2))
+  expect(report).toMatchObject({ action: 'wake', closedDelegations: [] })
+  expect(report).not.toHaveProperty('urgent')
+  expect(received('a')).toHaveLength(1)
+})
+
+it('buffers empty failed attempts and stops a second upward wake once the manager no longer owes a report', async () => {
+  await dispatch('root', 'a', 'group')
+  await dispatch('a', 'x', 'first')
+  await dispatch('a', 'y', 'second')
+  const exhausted = (id: string, turn: number) => {
+    const seq = turn * 10
+    return settle(id, [start(seq, turn), ev('user/message', seq + 1, inbound(id)),
+      ev('step/start', seq + 2, { turn, step: 1 }), ev('assistant/attempt', seq + 3, { turn, step: 1, stream: [] }),
+      ev('step/end', seq + 4, { turn, step: 1 })], end('error', seq + 5, turn))
+  }
+  expect(await exhausted('x', 1)).toMatchObject({ deliveryMode: 'inject', closedDelegations: ['first'] })
+  expect(inbound('a').source).not.toHaveProperty('urgent')
+  expect(await exhausted('y', 1)).toMatchObject({ deliveryMode: 'wake', closedDelegations: ['second'] })
+  expect(await exhausted('a', 1)).toMatchObject({ action: 'wake', closedDelegations: ['group'] })
+  expect(inbound('root').source).not.toHaveProperty('urgent')
+  expect(await exhausted('a', 2)).toMatchObject({ action: 'silent' })
+  expect(received('root')).toHaveLength(1)
+  expect(await openDelegations()).toEqual([])
+})
+
+it('keeps an exception urgent if a tool already ran even without a final body', async () => {
+  await dispatch('a', 'x', 'first')
+  await dispatch('a', 'y', 'second')
+  expect(await settle('x', [start(), ev('user/message', 2, inbound('x')), ev('tool/call', 4, { name: 'write' })],
+    end('error'))).toMatchObject({ urgent: true, deliveryMode: 'wake', closedDelegations: ['first'] })
+})
 
 it('reports work done after an upward question and closes the assignment on settlement', async () => {
   await bus.send(message('x', { from: binding('a'), deliveryId: 'assignment' }))

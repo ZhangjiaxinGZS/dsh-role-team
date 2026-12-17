@@ -550,7 +550,8 @@ it('anchors Chinese load notices without pushing the charter below the first lev
   const leaf = await load('E')
   for (const [rows, kind] of [[first, 'team-charter'], [first, 'team-scoped-brief'], [leaf, 'team-scoped-brief']] as const) {
     const msg = rows.find(m => m.source.kind === kind)
-    expect(JSON.stringify(msg?.content)).toContain('以本轮用户最新直接指令或直属上级最新派单为准')
+    expect(JSON.stringify(msg?.content)).toContain(kind === 'team-charter'
+      ? '以本轮用户最新直接指令或直属上级最新派单为准' : '同一直属上级的较新指令或简报可明确解除其先前的暂停')
   }
   expect(leaf.some(m => m.source.kind === 'team-charter')).toBe(false)
 })
@@ -572,7 +573,8 @@ it('delivers charter and parent brief independently, restores once, and withdraw
   expect(JSON.stringify(messages(b))).toContain('Group instructions')
   for (const kind of ['team-scoped-brief', 'team-charter']) {
     const loaded = messages(b).find(e => e.data.source.kind === kind)!
-    expect(JSON.stringify(loaded.data.content)).toContain('latest direct user instruction or assignment from your direct supervisor')
+    expect(JSON.stringify(loaded.data.content)).toContain(kind === 'team-charter'
+      ? 'latest direct user instruction or assignment from your direct supervisor' : 'brief from the same direct supervisor can explicitly lift their earlier pause')
   }
   expect(JSON.stringify(planTopologySuffix(null, snapshot(), 'E', 'en').notice)).toContain('No team delegation, brief-writing or interrupt authority.')
   expect(JSON.stringify(planTopologySuffix(null, snapshot(), 'E', 'zh').notice)).toContain('无团队派单、写简报或打断团队成员的权限。')
@@ -756,12 +758,12 @@ it.each(['zh', 'en'] as const)('keeps evidence, review authority and silent noti
       'only for passive updates and non-blocking progress to peers or direct reports', 'Finish your turn to report completion to your parent automatically. Never send a notice to your parent.']
   const management = locale === 'zh'
     ? ['交付完整性、格式和验收标准', '只裁决共享依赖冲突',
-      '未要求复核时，不主动复核成员结论或要求对齐', '有具体反证时，附证据向负责人提问，由其决定', '严禁代改或用职位施压',
+      '未要求复核时，不主动复核成员结论或要求对齐', '向负责人定向追问一次，由其决定', '严禁代改或用职位施压',
       '本条替代此前的管理席协作策略', '用户指令、本条自定义规则、角色职责和任务的明确要求',
       '按指定职责、顺序和次数复核', '未指定次数时，每项要求的复核默认一次，不逐层追加']
     : ['completeness, format and acceptance criteria',
       'Resolve only shared dependency conflicts', 'Without a review requirement, do not initiate reviews or force agreement',
-      'Send specific counterevidence to the owner as a question', 'They decide. Never overrule them or use rank to pressure them',
+      'Ask the owner once only about a falsifiable spec violation', 'They decide. Never overrule them or use rank to pressure them',
       'This policy replaces earlier management policies', 'the user, this policy’s custom rules, your role and the task',
       'Honor specified review duties, order and count', 'Unless specified, perform each required review once without repeating it at every level']
   for (const policy of [undefined, { mode: 'balanced' }, { mode: 'custom', customText: 'shared rule' }] as const) {
@@ -773,6 +775,33 @@ it.each(['zh', 'en'] as const)('keeps evidence, review authority and silent noti
       if (role === 'leader') expect(text.includes(locale === 'zh'
         ? '仅对自己负责且能访问的交付物和原件' : 'deliverables and originals you own and can access')).toBe(!policy)
     }
+  }
+})
+
+it.each(['zh', 'en'] as const)('injects scoped ownership, handoffs and review stop conditions in %s', async locale => {
+  const zh = locale === 'zh'
+  const management = zh
+    ? ['派单时直接交给职责匹配的直属下属', '先确认新负责人已接手', '只暂停重叠部分',
+      '已覆盖验收标准且无具体缺口就放行', '禁止预防性追问', '可证伪的规格违背、遗漏分支或反例',
+      '无新跨组反证不逐层复核', '简单或独立协作', '多人共写代码库或文档树']
+    : ['Assign work directly to matching direct reports', 'Confirm the new owner has accepted', 'Pause only the overlapping scope',
+      'Accept verifiable passing evidence', 'Never ask just in case', 'falsifiable spec violation, missing branch or counterexample',
+      'without new cross-group counterevidence', 'simple or independent work', 'shared repositories or document trees']
+  for (const seat of ['A', 'B', 'E']) {
+    const notices = await new SeatPromptJournal().plan(snapshot(), seat, locale, briefs, 'user')
+    const policy = JSON.stringify(notices.find(m => m.source.kind === 'team-policy')?.content)
+    expect(policy).toContain(zh ? '不得用同级 question 绕过主管' : 'Never use peer questions to bypass the supervisor')
+    for (const phrase of [...management, 'team_task_*', 'writeScopes', 'writeScopeWarnings', 'externalWriteConflict'])
+      expect(policy.includes(phrase)).toBe(seat !== 'E')
+    if (seat === 'A') expect(policy).toContain(zh ? '默认不替代专责成员亲自下场执行'
+      : 'By default, do not execute specialist work yourself in place of a matching member.')
+    if (seat === 'B') {
+      expect(policy).toContain(zh ? '仅限集成、契约和无人认领的事项' : 'limited to integration, contracts and unclaimed items')
+      expect(policy).toContain(zh ? '未经交接确认不得改动' : 'without a confirmed handoff')
+      expect(policy).not.toMatch(/缺口向负责人求证|Ask owners about gaps/)
+    }
+    if (seat !== 'A') expect(policy).toContain(zh ? '仅恢复明确放行的范围' : 'Resume only the scope they release')
+    expect(buildStaticSeatPrefix(role, seat, locale)).toContain(zh ? '仅等待答复时以空正文结束' : 'end without a final text')
   }
 })
 

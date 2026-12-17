@@ -216,16 +216,26 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
   const reason = end.data.reason.kind
   const header = '[' + [settlementLabel(turn.from, parent, seats) + ' (gen ' + turn.from.generation + ')',
     'turn ' + end.data.turn, origin, reason, ...(reason === 'completed' ? [] : ['部分结果'])].join(' · ') + ']'
-  const close = () => edges.filter(edge => matchesDelegation(edge, parent, turn.from)).map(edge => edge.id)
+  const parentEdges = edges.filter(edge => matchesDelegation(edge, parent, turn.from)).map(edge => edge.id)
+  const owesParent = parentEdges.length > 0 || relays.some(source =>
+    (('senderSeatId' in source && source.senderSeatId === parent.seatId) ||
+      ('senderSessionId' in source && source.senderSessionId === parent.sessionId)) &&
+    !('causality' in source && source.causality === 'notice'))
+  // Failed attempts can have both step/start and step/end without producing a model response.
+  const urgent = reason !== 'completed' && (!!body || events.some(event => {
+    if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') return true
+    return event.type === 'assistant/message' && event.data.message.content.some(block =>
+      block.type === 'tool-call' || (block.type === 'text' && block.text.trim().length > 0))
+  }))
   const wake = (causality: 'report' | 'notice', closesDelegation: boolean, output = body): SettlementReport => ({
     key, parent, action: 'wake', status: 'pending', text: header + '\n' + (output || '本轮无文本终稿'),
-    causality, closedDelegations: closesDelegation ? close() : [],
-    ...(reason !== 'completed' && { urgent: true }),
+    causality, closedDelegations: closesDelegation ? parentEdges : [],
+    ...(urgent && { urgent: true }),
   })
   const silent: SettlementReport = { key, parent, action: 'silent', status: 'confirmed', text: '' }
   // A one-hop notification cannot discharge unrelated work at the receiving supervisor.
   if (!human && relay && relays.every(source => 'causality' in source && source.causality === 'notice')) return silent
-  if (!human && !relay && !scheduleIds.length && !close().length &&
+  if (!human && !relay && !scheduleIds.length && !parentEdges.length &&
       inputs.some(e => e.data.source.kind === 'subagent-settled' && e.data.source.form === 'notice')) {
     const inbox = collectInboxMessageIds(events)
     if (!inputs.some(e => e.data.source.kind !== 'subagent-settled' && isInboundWorkMessage(e, inbox))) return silent
@@ -233,7 +243,10 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
   // Apply the same reporting policy to failed reminders, without closing a live assignment.
   if (scheduleIds.length && listSchedules && !(await listSchedules()).some(row =>
     row.reportToParent && row.ownerSeatId === turn.from.seatId && scheduleIds.includes(row.scheduleId))) return silent
-  if (reason !== 'completed') return scheduleIds.length ? wake('notice', false) : wake('report', true)
+  if (reason !== 'completed') {
+    if (scheduleIds.length) return wake('notice', false)
+    return owesParent ? wake('report', true) : silent
+  }
 
   // FYIs are non-work calls. They neither discharge nor defer the turn's settlement.
   const sent = receipts.filter(r => r.intent !== 'notice')
@@ -245,13 +258,18 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
   const direct = candidates.find(r => isDirectReport(r) && sameRoot(r.to, parent))
   if (direct && !hasOpenChildren)
     return { key, parent, action: 'reference', reference: direct.deliveryId, status: 'confirmed', text: '',
-      closedDelegations: close() }
+      closedDelegations: parentEdges }
   const question = candidates.find(r => r.relation === 'parent' && sameRoot(r.to, parent) && r.intent === 'question')
   if (question && !inputs.some(event => {
     const source = event.data.source
     return event.seq > question.senderSeq && (('senderSeatId' in source && source.senderSeatId === parent.seatId)
       || ('senderSessionId' in source && source.senderSessionId === parent.sessionId) || ('relation' in source && source.relation === 'child'))
-  })) return { ...silent, reference: question.deliveryId, closedDelegations: close() }
+  })) {
+    // A question alone leaves the assignment open. A later final still goes through Fan-In.
+    const newFinal = selectedLast && selectedLast.seq > question.senderSeq && body && federationDigest(body) !== question.textHash
+    if (!newFinal || hasOpenChildren) return { ...silent, reference: question.deliveryId, closedDelegations: [] }
+    return wake('report', true)
+  }
 
   if (scheduleIds.length) return wake('notice', false)
 
@@ -275,11 +293,8 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
         'deliveryId' in source && (!('intent' in source) || source.intent === 'handoff') &&
         edges.some(edge => matchesDelegation(edge, parent, rootBinding(sender)) ||
           (edge.id === source.deliveryId && matchesDelegation(edge, parent, turn.from))),
-      notice: 'causality' in source && source.causality === 'notice',
     }
   })
-  const owesParent = relaySenders.some(sender => sender.parent && !sender.notice) ||
-    edges.some(edge => matchesDelegation(edge, parent, turn.from))
   const fromChildOnly = !human && relay && relaySenders.every(sender => sender.child && !sender.parent)
   const fromSiblingOnly = !human && relay && relaySenders.every(sender => sender.sibling && !sender.parent && !sender.child)
   if (human && !relay) return wake('notice', !hasOpenChildren)
@@ -290,7 +305,7 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
     const handoff = candidates.find(r => (r.intent === 'handoff' || r.intent === undefined) &&
       (!selectedLast || selectedLast.seq <= r.senderSeq || federationDigest(body) === r.textHash))
     if (handoff) {
-      const ids = close()
+      const ids = parentEdges
       const peer = seats.find(seat => seat.status === 'active' && seat.parentSeatId === parent.seatId &&
         sameRoot(rootBinding(seat), handoff.to))
       if (!ids.length || peer) return {
@@ -775,7 +790,6 @@ export class FederationSettlement {
       e.data.source.kind === 'agent-message' && 'federationKey' in e.data.source))
       .map(({ turn }) => this.transport.waitForDeliveries(turn.from.sessionId)))
     // Publish each parent's committed count only once its corresponding reports have reached the inbox.
-    const questions: string[] = []
     const waitForDelivery = new Map<string, Set<string>>()
     const { result: outbound, pending } = await this.delegations(runId, async (edges, closed, _, wakeups, recovered) => {
       const seats = this.transport.store.read(runId).seats
@@ -836,12 +850,6 @@ export class FederationSettlement {
         applyPlans(edges, closed, batch.map(({ report }) => report))
         const waiting = new Set([...edges.values()].map(edge => edge.from.sessionId))
         for (const { turn, report, fresh } of batch) {
-          if (fresh && report.action === 'silent' && report.status === 'confirmed' && report.reference && report.parent) {
-            const ids = waitForDelivery.get(report.parent.sessionId) ?? new Set<string>()
-            ids.add(report.reference)
-            waitForDelivery.set(report.parent.sessionId, ids)
-            questions.push(report.reference)
-          }
           if (report.status !== 'pending' || !report.parent) continue
           report.deliveryMode ??= report.action !== 'wake' ||
               (fresh && !report.urgent && report.causality === 'report' && waiting.has(report.parent.sessionId))
@@ -864,7 +872,6 @@ export class FederationSettlement {
         return outbound
       })
     }, waitForDelivery)
-    this.releaseDelegationChanges(runId, questions)
     if (!outbound) return
     const confirmed = new Set<string>()
     const errors = new Map<string, unknown>()
