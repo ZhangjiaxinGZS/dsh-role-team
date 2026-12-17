@@ -2200,14 +2200,23 @@ it.each(['before journal', 'before journal with read retry', 'before send', 'unc
     expect(model.requests).toHaveLength(0)
   }, 15_000)
 
-it('persists an idle notice across host restarts and claims it exactly once with a real assignment', async () => {
+// Existing parked messages from v5 must still be consumable after an upgrade.
+function legacyNotice(from: HostAgent, child: HostAgent, text: string) {
+  const source = { kind: 'agent-message', form: 'relay', senderSessionId: from.id, senderName: 'Chief',
+    senderSeatId: 'chief', deliveryId: crypto.randomUUID(), deliveryMode: 'inject', deliveryKind: 'direct',
+    causality: 'notice', relation: 'child', intent: 'notice' } as const
+  child.inject(createUserMessage({ source, content: [{ type: 'text', text }] }))
+}
+
+it('rejects new idle notices but claims a legacy parked notice exactly once across restarts', async () => {
   const team = await wavePair()
   const chief = hostAgent(team, 'chief'), child = hostAgent(team, 'operator-a')
   const parent = rootBinding(team.seats.find(s => s.seatId === 'chief')!)
   const note = 'FYI: the staging data was refreshed.'
   const result = await hostTool(chief, hostMessage('Operator A', note, 'notice'))
-  expect(result.value).toMatchObject({ status: 'confirmed', accepted: true, parked: true, recipientWoken: false,
-    deliveryEffect: 'queued_without_wake' })
+  expect(result.value).toMatchObject({ status: 'not_sent', accepted: false, reason: 'recipient_idle', recipientWoken: false })
+  expect(child.inbox.nextStep).toEqual([])
+  legacyNotice(chief, child, note)
   expect(child.inbox.nextStep).toHaveLength(1)
   expect(child.inbox.nextStep[0].source).toMatchObject({
     deliveryMode: 'inject', intent: 'notice', causality: 'notice', deliveryKind: 'direct', relation: 'child',
@@ -2301,7 +2310,8 @@ it('keeps a peer-only turn silent when a downward notice is read alongside the p
   const parent = rootBinding(team.seats.find(s => s.seatId === 'chief')!)
   const { settlement } = federationRuntime()
   expect((await hostTool(chief, hostMessage('Operator A', 'No action required.', 'notice'))).value)
-    .toMatchObject({ parked: true, recipientWoken: false })
+    .toMatchObject({ status: 'not_sent', recipientWoken: false })
+  legacyNotice(chief, child, 'No action required.')
   expect(await settlement.activeDelegationsOf(parent.runId, parent)).toEqual([])
   expect((await hostTool(peer, hostMessage('Operator A', 'Is the check complete?', 'question'))).isError).toBeFalsy()
   await child.whenIdle()
@@ -2371,7 +2381,7 @@ it.each(['question', 'settlement'])('keeps a running wait intact until a real %s
   }
 }, 15_000)
 
-it('detects three-level idle delegations with only parked notices, including a notice during the stability window', async () => {
+it('detects three-level idle delegations without parking idle notices, including a notice during the stability window', async () => {
   const team = await wavePair('operator-a', true)
   const chief = hostAgent(team, 'chief'), manager = hostAgent(team, 'operator-a'), leaf = hostAgent(team, 'delegate')
   const parent = rootBinding(team.seats.find(s => s.seatId === 'chief')!)
@@ -2405,15 +2415,15 @@ it('detects three-level idle delegations with only parked notices, including a n
   const steps = model.requests.length
   const wait = observeHostWait(chief)
   await new Promise(resolve => setTimeout(resolve, 60))
-  expect((await hostTool(manager, hostMessage('Delegate', 'Noted.', 'notice'))).value).toMatchObject({ parked: true })
-  expect((await hostTool(chief, hostMessage('Operator A', 'No new work.', 'notice'))).value).toMatchObject({ parked: true })
+  expect((await hostTool(manager, hostMessage('Delegate', 'Noted.', 'notice'))).value).toMatchObject({ accepted: false, reason: 'recipient_idle' })
+  expect((await hostTool(chief, hostMessage('Operator A', 'No new work.', 'notice'))).value).toMatchObject({ accepted: false, reason: 'recipient_idle' })
   expect(chief.inbox.nextStep).toEqual([])
   await expect(wait.result).resolves.toEqual(idleResult('Operator A'))
   expect(model.requests).toHaveLength(steps)
   expect((await settlement.openSubtreeOf(parent)).edgeIds.size).toBe(2)
   for (const seat of [manager, leaf]) {
     expect(seat.status).toBe('idle')
-    expect(seat.inbox.nextStep.at(-1)?.source).toMatchObject({ intent: 'notice', deliveryMode: 'inject' })
+    expect(seat.inbox.nextStep).toEqual([])
   }
 })
 
@@ -2806,17 +2816,37 @@ it('protects an idle delegate while its native private subagent is working', asy
 })
 
 it.each([
-  ['chief', 'delegate', true], ['manager', 'delegate', true], ['worker', 'delegate', false],
-  ['chief', 'custom', false], ['chief', 'balanced', false],
-] as const)('scopes in-step overflow retry cues for %s in %s mode', async (seatId, mode, expected) => {
+  ['chief', 'delegate'], ['manager', 'delegate'], ['worker', 'delegate'],
+  ['chief', 'custom'], ['chief', 'balanced'], ['manager', 'balanced'], ['manager', 'custom'],
+] as const)('scopes in-step overflow retry cues for %s in %s mode', async (seatId, mode) => {
   const { TokenMeter } = await import('@deepseek-ai/dsh-token-meter')
   const { BasicCompactionEngine } = await import('@deepseek-ai/dsh-compaction-basic')
   await ctx.plugin(TokenMeter)
   await ctx.plugin(BasicCompactionEngine, { auto: true })
   const policy = mode === 'custom' ? { mode, customText: 'Review only.' } : { mode }
-  const agent = hostAgent(await org('en', 'Retry', policy), seatId)
+  const team = await org('en', 'Retry', policy)
+  const agent = hostAgent(team, seatId)
+  const checkRecovery = seatId === 'manager' && mode === 'delegate'
+  if (checkRecovery) {
+    agent.ctx.tools.register({
+      name: 'skill', description: 'Load the fixture experience.', parameters: { type: 'object', properties: { name: { type: 'string' } } },
+      output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'Historical SOP content' }] },
+      execute: async () => 'Historical SOP content',
+    })
+    model.nextTool = { name: 'skill', args: { name: 'role-exp-old' } }
+  }
   const latest = () => model.requests.findLast(r => r.sessionId === agent.id)!.messages
   await prompt(agent.id, 'Begin the handoff.')
+  if (checkRecovery) {
+    expect(JSON.stringify(latest())).toContain('Historical SOP content')
+    const { transport } = federationRuntime()
+    const from = rootBinding(team.seats.find(s => s.seatId === seatId)!)
+    for (const deliveryId of ['one', 'two']) {
+      await transport.send({ from, toSeatId: 'worker', mode: 'inject', turn: 1, senderSeq: 1, deliveryId,
+        text: 'Continue later', scopes: ['src/lib'] })
+    }
+    expect(JSON.stringify(latest())).not.toContain('team-delegation-state')
+  }
   const kinds = () => latest().map(m => m.source?.kind)
   expect(kinds()).toEqual(expect.arrayContaining(['team-topology', 'team-policy']))
   ctx.on('agent/request-error', ({ failure }, next) =>
@@ -2847,14 +2877,27 @@ it.each([
     expect(messages.some(m => m.source?.kind === 'team-policy')).toBe(false)
     expect(messages.some(m => m.source?.kind === 'team-topology')).toBe(false)
     const cues = messages.filter(m => m.source?.kind === 'team-retry-reminder')
-    expect(cues).toHaveLength(expected ? 1 : 0)
-    if (expected) {
-      expect(JSON.stringify(cues[0].content)).toContain('list_agents')
-      expect(JSON.stringify(cues[0].content)).not.toContain('read_team_brief')
-    }
+    expect(cues).toHaveLength(1)
+    expect(JSON.stringify(cues[0].content)).toContain('list_agents')
+    expect(JSON.stringify(cues[0].content)).not.toContain('read_team_brief')
+    expect(JSON.stringify(cues[0].content).includes('outstanding deliveries')).toBe(seatId !== 'worker')
     expect(JSON.stringify(messages)).toContain('Resume the handoff.')
   }
+  expect(agent.session.ownEvents().some(event => event.type === 'compaction/summary')).toBe(true)
+  if (checkRecovery) expect(JSON.stringify(retries[0].messages)).toContain('role-exp-old')
   await prompt(agent.id, 'Check the handoff.')
+  const snapshots = latest().filter(m => m.source?.kind === 'team-delegation-state')
+  expect(snapshots).toHaveLength(checkRecovery ? 1 : 0)
+  if (checkRecovery) {
+    expect(kinds()).toContain('team-own-scoped-brief')
+    const state = hostText(snapshots[0].content)
+    expect(state.split('\n')).toHaveLength(3)
+    expect(state).toContain('"name":"Worker","count":2,"scopes":["src/lib"]')
+    expect(state).toContain('Buffered reports pending: no')
+    const recovery = latest().find(m => m.source?.kind === 'team-experience-recovery')!
+    expect(hostText(recovery.content)).toContain('role-exp-old')
+    expect(hostText(recovery.content)).not.toContain('Historical SOP content')
+  }
   for (const kind of ['team-policy', 'team-topology']) expect(kinds().filter(k => k === kind)).toHaveLength(1)
 })
 
@@ -2876,4 +2919,68 @@ it.each([false, true])('releases the cold ancestor observation even on a failed 
     expect(observe).toHaveBeenCalledWith(id, { projectionMode: 'none' })
     expect(dispose).toHaveBeenCalledOnce()
   } finally { observe.mockRestore() }
+})
+
+it('returns soft warnings on real scoped sends and releases ownership after a final report', async () => {
+  const team = await org()
+  const manager = hostAgent(team, 'manager')
+  const worker = hostAgent(team, 'worker')
+  const from = rootBinding(team.seats.find(s => s.seatId === 'manager')!)
+  const { transport, settlement } = federationRuntime()
+  await transport.send({ from, toSeatId: 'worker', mode: 'inject', turn: 1, senderSeq: 1, deliveryId: 'held',
+    text: 'Prepare the chapter.', scopes: ['docs'] })
+  const assign = () => hostTool(manager, { name: 'send_message',
+    args: { agent: 'Sibling', intent: 'assign', message: 'Check ownership before editing.', scopes: [' docs/one ', './docs/one', ''] } })
+  const first = await assign()
+  expect(first.value).toMatchObject({ accepted: true, status: 'confirmed', scopeConflicts: ['Worker'] })
+  expect(hostText(first.content)).toContain('scopeConflicts')
+  await hostAgent(team, 'sibling').whenIdle()
+  await settlement.flush()
+  expect(manager.inbox.nextStep).toHaveLength(1)
+  expect((await hostTool(worker, hostMessage('Manager', 'Chapter ready.', 'report'))).isError).toBeFalsy()
+  await manager.whenIdle()
+  expect((await assign()).value).not.toHaveProperty('scopeConflicts')
+  await hostAgent(team, 'sibling').whenIdle()
+  await settlement.flush()
+  await manager.whenIdle()
+})
+
+it('restores verbatim small cards at the next step of an open turn and tracks their replacement seq', async () => {
+  const worker = hostAgent(await org(), 'worker')
+  const { renderSkillContent } = await import('@deepseek-ai/dsh-skill')
+  const body = 'Fixture title\n  preserve spacing and case  '
+  worker.ctx.tools.register({
+    name: 'skill', description: 'Fixture experience', parameters: { type: 'object', properties: { name: { type: 'string' } } },
+    output: { schema: { type: 'string' }, render: () => [{ type: 'text',
+      text: renderSkillContent({ name: 'role-exp-short', provider: 'role-team-experience', content: body }) }] },
+    execute: async () => body,
+  })
+  let step = 0
+  model.script = async request => {
+    if (request.sessionId !== worker.id) return { text: 'ok' }
+    if (++step === 1) return { calls: [{ name: 'skill', args: { name: 'role-exp-short' } }] }
+    if (step === 2) return { calls: [{ name: 'list_agents' }] }
+    return { text: 'done' }
+  }
+  const off = ctx.on('agent/pre-step', async ({ agent, step }, next) => {
+    if (agent === worker && (step === 2 || step === 3)) {
+      const evicted = worker.session.ownEvents().findLast(event => step === 2 ? event.type === 'tool/result'
+        : event.type === 'user/message' && event.data.source.kind === 'team-experience-recovery')!
+      worker.session.append('compaction/summary', {
+        compactionId: crypto.randomUUID() as import('@deepseek-ai/dsh-compaction/types').CompactionId,
+        summary: [{ type: 'text', text: 'Compressed' }], shadowedSeqs: [evicted.seq],
+        shadowedRange: { start: evicted.seq, end: evicted.seq }, shadowedTokenCount: 10, provider: 'fixture', model: 'fixture',
+      })
+    }
+    return next()
+  }, { prepend: true })
+  try { await prompt(worker.id, 'Use the short card.') } finally { off() }
+  const recovered = worker.session.ownEvents().filter(e => e.type === 'user/message')
+    .filter(e => e.data.source.kind === 'team-experience-recovery')
+  expect(recovered).toHaveLength(2)
+  for (const { data } of recovered) {
+    expect(data.source).toMatchObject({ names: ['role-exp-short'], restored: ['role-exp-short'] })
+    expect(hostText(data.content)).toContain(body)
+    expect(hostText(data.content)).not.toContain('<skill_content')
+  }
 })

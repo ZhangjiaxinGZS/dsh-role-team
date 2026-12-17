@@ -6,6 +6,8 @@ import {
   collectInboxMessageIds, isDirectNoticeSource, isHumanInputSource, isInboundWorkMessage, isRelayInputSource,
   type ToolEffectClassifier, type ToolWorkEffect,
 } from '../../shared/message-taxonomy.js'
+import { writeScopesOverlap } from '../../shared/federation-tasks.js'
+import { isDescendantOf, projectNeighborhood } from './topology.js'
 import type { ScheduleBinding } from './schedules.js'
 import { withFederationFile } from './tasks.js'
 import {
@@ -20,7 +22,7 @@ type ToolClassifiers = {
 type End = SessionEvent<'turn/end'>
 type SettlementSchedule = Pick<ScheduleBinding, 'scheduleId' | 'ownerSeatId' | 'reportToParent' | 'status'>
 type RootLog = Pick<Session, 'id' | 'isOwnSeq'> & { header: Pick<Session['header'], 'origin'> }
-const delegation = z.strictObject({ id: z.string(), from: binding, to: binding, createdAtSeq: z.int() })
+const delegation = z.strictObject({ id: z.string(), from: binding, to: binding, createdAtSeq: z.int(), scopes: z.array(z.string()).optional() })
 const delegationSchema = z.object({
   edges: z.array(delegation),
   closedIds: z.array(z.string()).default([]),
@@ -28,7 +30,7 @@ const delegationSchema = z.object({
 })
 type Delegation = z.infer<typeof delegationSchema>['edges'][number]
 type Delegations = Map<string, Delegation>
-export type ActiveDelegation = { id: string; toSeatId: string; toDisplayName: string; toSessionId: string; toGeneration: number }
+export type ActiveDelegation = { id: string; toSeatId: string; toDisplayName: string; toSessionId: string; toGeneration: number; scopes?: string[] }
 type DelegationsChanged = { runId: string; parentSessionId: string; remaining: number }
 type PendingDelegationChange = { event?: DelegationsChanged; deliveryIds: Set<string>; unread: Set<string> }
 
@@ -82,7 +84,7 @@ function unjournaledEnd(events: readonly SessionEvent[], edges: readonly Delegat
 
 function rememberDelegation(edges: Delegations, receipt: DeliveryReceipt) {
   const { deliveryId: id, from, to, senderSeq: createdAtSeq } = receipt
-  if (!edges.has(id)) edges.set(id, { id, from, to, createdAtSeq })
+  if (!edges.has(id)) edges.set(id, { id, from, to, createdAtSeq, ...(receipt.scopes && { scopes: receipt.scopes }) })
 }
 const reportSchema = z.object({
   key: z.string(), parent: binding.nullable(), text: z.string(),
@@ -308,11 +310,12 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
       const ids = parentEdges
       const peer = seats.find(seat => seat.status === 'active' && seat.parentSeatId === parent.seatId &&
         sameRoot(rootBinding(seat), handoff.to))
+      const scopes = handoff.scopes ?? [...new Set(edges.filter(edge => ids.includes(edge.id)).flatMap(edge => edge.scopes ?? []))]
       if (!ids.length || peer) return {
         key, parent, action: 'silent', reference: handoff.deliveryId, status: 'pending', text: header + '\n已向同级交接。',
         ...(ids.length && {
           closedDelegations: ids,
-          transfer: { id: handoff.deliveryId, from: parent, to: handoff.to, createdAtSeq: handoff.senderSeq },
+          transfer: { id: handoff.deliveryId, from: parent, to: handoff.to, createdAtSeq: handoff.senderSeq, ...(scopes.length && { scopes }) },
         }),
       }
     }
@@ -360,6 +363,11 @@ export class FederationSettlement {
       isArchived?: (sessionId: string) => boolean
       onReconcileError?: (error: unknown) => void
     } = {}) {
+    transport.setScopeCheck(receipt => this.scopeWarnings(receipt).catch(error => {
+      // Diagnostics must never turn a confirmed delivery into a retry.
+      this.options.onReconcileError?.(error)
+      return {}
+    }))
     transport.setReportGuard(async from => {
       const { open } = await this.delegations(from.runId)
       return !open.some(edge => sameRoot(edge.from, from)) &&
@@ -396,6 +404,25 @@ export class FederationSettlement {
     })
   }
 
+  private async scopeWarnings({ from, to, scopes, intent }: DeliveryReceipt) {
+    const { open } = await this.delegations(from.runId)
+    const { seats } = this.transport.store.read(from.runId)
+    const { parent, children, siblings } = projectNeighborhood(seats, from.seatId)
+    const visible = new Map([...children, ...siblings, ...(parent ? [parent] : [])].map(s => [s.seatId, s.displayName]))
+    const conflicts = new Set<string>()
+    let external = false
+    for (const edge of open) {
+      const owner = edge.to.seatId
+      if (owner === to.seatId || (intent === 'handoff' && owner === from.seatId) ||
+        !edge.scopes?.some(a => scopes?.some(b => writeScopesOverlap(a, b))) ||
+        isDescendantOf(seats, owner, to.seatId) || isDescendantOf(seats, to.seatId, owner)) continue
+      const name = visible.get(owner)
+      if (name !== undefined) conflicts.add(name)
+      else external = true
+    }
+    return { ...(conflicts.size && { scopeConflicts: [...conflicts] }), ...(external && { externalScopeConflict: true as const }) }
+  }
+
   async activeDelegationsOf(runId: string, parent: RootBinding): Promise<ActiveDelegation[]> {
     const { open } = await this.delegations(runId)
     return this.projectDirectDelegations(runId, parent, open)
@@ -421,12 +448,12 @@ export class FederationSettlement {
     const seats = new Map(this.transport.store.read(runId).seats.map(seat => [seat.seatId, seat]))
     const owner = seats.get(parent.seatId)
     if (owner?.status !== 'active' || !sameRoot(rootBinding(owner), parent)) return []
-    return open.flatMap(({ id, from, to }) => {
+    return open.flatMap(({ id, from, to, scopes }) => {
       if (!sameRoot(parent, from)) return []
       const target = seats.get(to.seatId)
       if (target?.status !== 'active' || target.parentSeatId !== parent.seatId || !sameRoot(rootBinding(target), to)) return []
       return [{ id, toSeatId: to.seatId, toDisplayName: target.displayName,
-        toSessionId: to.sessionId, toGeneration: to.generation }]
+        toSessionId: to.sessionId, toGeneration: to.generation, ...(scopes && { scopes }) }]
     })
   }
 

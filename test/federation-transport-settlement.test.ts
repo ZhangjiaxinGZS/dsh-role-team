@@ -103,7 +103,8 @@ it.each(['en', 'zh'] as const)('adds a %s peer reply hint without changing the o
   expect(body.startsWith(locale === 'zh' ? '[同级来信 · x · question]' : '[Peer message · x · question]')).toBe(true)
   expect(body).toContain(locale === 'zh' ? '纯文字不会发回同级' : 'Plain text is not sent back')
   expect(body).toContain('send_message')
-  expect(body).toContain('intent: "notice"')
+  expect(body).not.toContain('intent: "notice"')
+  expect(body).toContain(locale === 'zh' ? '无需礼貌回复收到' : 'Skip courtesy acknowledgments')
   expect(body).toMatch(/\nOriginal question$/)
 })
 
@@ -125,8 +126,10 @@ it('parks direct notices idempotently and keeps them out of live and cold delega
   const parent = binding('a')
   const open = () => settlement.activeDelegationsOf(run.runId, parent)
   const down = message('x', { from: parent, deliveryId: 'fyi-down', intent: 'notice' })
+  running.add('session-x')
   flush.mockResolvedValueOnce(false)
   expect(await bus.send(down)).toMatchObject({ requestedMode: 'inject', status: 'unconfirmed' })
+  running.clear()
   restart()
   expect(await bus.send({ ...down, mode: 'followup' })).toMatchObject({ requestedMode: 'inject', status: 'confirmed' })
   expect(calls).toHaveLength(1)
@@ -148,6 +151,7 @@ it('parks direct notices idempotently and keeps them out of live and cold delega
 })
 
 it('does not turn a parked parent notice into a report or change a human-only turn into a mixed turn', async () => {
+  running.add('session-x')
   await bus.send(message('x', { from: binding('a'), intent: 'notice' }))
   const notice = ev('user/message', 5, calls[0].msg)
   expect(isTranscriptMessageSource(calls[0].msg.source)).toBe(true)
@@ -161,6 +165,7 @@ it('does not turn a parked parent notice into a report or change a human-only tu
 
 it.each(['native', 'ptc'])('keeps a confirmed report final across inbound and outbound %s notices', async mode => {
   await bus.send(message('a', { intent: 'report' }))
+  running.add('session-x').add('session-y')
   await bus.send(message('x', { intent: 'notice', from: binding('a'), deliveryId: 'in' }))
   await bus.send(message('y', { intent: 'notice', deliveryId: 'out', senderSeq: 7 }))
   const history: SessionEvent[] = [start(), relay(2), ev('user/message', 5, calls[1].msg)]
@@ -843,4 +848,49 @@ it('reports work done after an upward question and closes the assignment on sett
   ])).toMatchObject({ action: 'wake', status: 'confirmed' })
   expect(received('a').map(delivery => delivery.mode)).toEqual(['steer', 'followup'])
   expect(await settlement.activeDelegationsOf(run.runId, binding('a'))).toEqual([])
+})
+
+it.each(['zh', 'en'] as const)('rejects idle notices at splice time with no durable reservation (%s)', async locale => {
+  running.add('session-y')
+  resolveHook = () => running.clear()
+  const note = message('y', { intent: 'notice', locale })
+  expect(await bus.send(note)).toMatchObject({ accepted: false, status: 'not_sent', reason: 'recipient_idle',
+    recipientWoken: false, guidance: expect.stringMatching(locale === 'zh' ? /空闲.*question.*handoff.*assign.*跳过/ : /idle.*question.*handoff.*assign.*skip/) })
+  expect(calls).toEqual([])
+  expect(flush).not.toHaveBeenCalled()
+  expect(JSON.parse(await readFile(join(dir, 'deliveries-' + federationDigest(run.runId) + '.json'), 'utf8'))).toEqual([])
+  expect(await bus.send({ ...note, intent: 'question' })).toMatchObject({ status: 'confirmed' })
+  expect(calls.map(call => call.mode)).toEqual(['steer'])
+})
+
+it('warns on visible and hidden scope collisions only across active branches, including cold replay', async () => {
+  const assign = (from: string, to: string, deliveryId: string, ...scopes: string[]) =>
+    bus.send(message(to, { from: binding(from), deliveryId, scopes }))
+  await assign('root', 'a', 'parent', ' ./src/', 'src', ' ', 'article-17')
+  expect((await settlement.activeDelegationsOf('org', binding('root')))[0].scopes).toEqual(['src', 'article-17'])
+  expect(await assign('a', 'x', 'child', 'src\\lib/')).not.toHaveProperty('scopeConflicts')
+  expect(await assign('a', 'x', 'same', 'src/lib')).not.toHaveProperty('scopeConflicts')
+  expect(await assign('a', 'y', 'prefix', 'src/library')).not.toHaveProperty('scopeConflicts')
+  restart()
+  expect(await assign('a', 'y', 'overlap', 'src/lib/index.ts')).toMatchObject({ status: 'confirmed', scopeConflicts: ['x'] })
+  const hidden = await assign('b', 'z', 'other', 'src/lib')
+  expect(hidden).toMatchObject({ status: 'confirmed', scopeConflicts: ['a'], externalScopeConflict: true })
+  expect(JSON.stringify(hidden)).not.toContain('session-x')
+  await expect(assign('b', 'z', 'other', 'another')).rejects.toMatchObject({ code: 'OPERATION_ID_CONFLICT' })
+  await bus.send(message('a', { intent: 'report', deliveryId: 'close-x' }))
+  team.find(s => s.seatId === 'z')!.status = 'archived'
+  const released = await assign('a', 'y', 'released', 'src/lib')
+  expect(released).not.toHaveProperty('scopeConflicts')
+  expect(released).not.toHaveProperty('externalScopeConflict')
+  expect(await assign('root', 'a', 'ancestor', 'src/lib')).not.toHaveProperty('externalScopeConflict')
+})
+
+it('transfers scoped ownership with a peer handoff and frees it on settlement', async () => {
+  await bus.send(message('x', { from: binding('a'), deliveryId: 'own', scopes: ['docs'] }))
+  await bus.send(message('y', { intent: 'handoff', scopes: ['docs/guide'] }))
+  expect(await settle('x', [start(), relay(2)])).toMatchObject({ transfer: { scopes: ['docs/guide'] } })
+  restart()
+  expect(await settlement.activeDelegationsOf('org', binding('a'))).toMatchObject([{ toSeatId: 'y', scopes: ['docs/guide'] }])
+  await bus.send(message('a', { from: binding('y'), intent: 'report', deliveryId: 'done' }))
+  expect(await settlement.activeDelegationsOf('org', binding('a'))).toEqual([])
 })

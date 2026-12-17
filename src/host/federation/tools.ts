@@ -18,7 +18,7 @@ import type { ActiveDelegation } from './settlement.js'
 import type { FederationStore } from './store.js'
 import { mayManageTask, type TeamTaskStore } from './tasks.js'
 import type { ScopedBriefStore } from './briefs.js'
-import { messageIntent, rejectUpwardNotice, ReportNotReady, rootBinding, type FederationMessage, type DeliveryReceipt, type RootBinding } from './transport.js'
+import { messageIntent, rejectUpwardNotice, ReportNotReady, rootBinding, type FederationMessage, type DeliveryReceipt, type IdleNotice, type ScopeWarnings, type RootBinding } from './transport.js'
 import { isDescendantOf, projectNeighborhood } from './topology.js'
 
 type ScheduleEdit = Omit<Input<'changeTeamSchedule'>, 'runId' | 'expectedUpdatedAt'> & { expectedUpdatedAt?: string | null }
@@ -52,7 +52,7 @@ export interface FederatedToolServices {
     onActivity(listener: (sessionId: string, recheck: boolean) => void): () => void
   }
   hasActiveNativeSubagents?: (agent: Agent) => Promise<boolean> | boolean
-  send(input: FederationMessage, signal: AbortSignal): Promise<Pick<DeliveryReceipt, 'status'>>
+  send(input: FederationMessage, signal: AbortSignal): Promise<(Pick<DeliveryReceipt, 'status'> & ScopeWarnings) | IdleNotice>
 }
 
 // Keep the tool result and the prompt on the same visibility boundary.
@@ -72,7 +72,7 @@ function toolSpec<S extends z.ZodObject>(effect: ToolWorkEffect, schema: S, read
 
 const toolSpecs = {
   send_message: toolSpec('work', z.strictObject({
-    agent: id, message: id, intent: messageIntent.optional(),
+    agent: id, message: id, intent: messageIntent.optional(), scopes: z.array(z.string()).optional(),
   })),
   list_agents: toolSpec('non-work', z.strictObject({}), true),
   interrupt_agent: toolSpec('work', z.strictObject({ agent: id, expectedTurn: z.int().positive(), expectedGeneration: revision })),
@@ -468,7 +468,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     return turn.openTurnStartSeq === null ? null : { live, turn: turn.lastTurn }
   }
 
-  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice only for non-actionable updates to peers or direct reports. For your parent, ask a question or finish your turn for automatic delivery. Omitted intent defaults to assign for direct reports and question for other neighbors.',
+  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice only for non-actionable updates to running peers or direct reports. Peer questions are for short consultations. Transfer work via handoff or have the common supervisor assign it. Optional scopes on assign/handoff list shared paths or resource IDs for overlap warnings. For your parent, ask a question or finish your turn for automatic delivery. Omitted intent defaults to assign for direct reports and question for other neighbors.',
     async (args, { seats, self }, exec) => {
       const { parent, siblings, children } = projectNeighborhood(seats, seatId)
       const toSeatId = resolveAddress(args.agent, parent ? [parent, ...siblings, ...children] : children)
@@ -486,18 +486,20 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
           })) throw new ReportNotReady()
         receipt = await services.send({ from: rootBinding(self), toSeatId, text: args.message, mode, locale: language,
           turn: scope.agents.turnBoundaryOf(agent.session).lastTurn, senderSeq: agent.session.seq - 1,
-          deliveryId: exec.callId, ...(args.intent ? { intent: args.intent } : {}) }, exec.signal)
+          deliveryId: exec.callId, ...(args.scopes && { scopes: args.scopes }), ...(args.intent ? { intent: args.intent } : {}) }, exec.signal)
       } catch (error) {
         if (!(error instanceof ReportNotReady)) throw error
         return { accepted: false, status: 'not_sent', reason: 'delegations_pending',
           guidance: 'Do not retry now. Wait for and review child results, then deliver one consolidated final. Use question for blockers.' }
       }
+      if (receipt.status === 'not_sent') return receipt
       const accepted = receipt.status === 'confirmed'
       const notice = args.intent === 'notice' && accepted
-      const running = notice && scope.agents.get(seats.find(s => s.seatId === toSeatId)!.currentSessionId as SessionId)?.status === 'running'
       return { deliveryId: exec.callId, status: receipt.status, accepted,
         ...(notice && { parked: true, recipientWoken: false,
-          deliveryEffect: running ? 'queued_for_running_turn' : 'queued_without_wake' }) }
+          deliveryEffect: 'queued_for_running_turn' }),
+        ...(receipt.scopeConflicts && { scopeConflicts: receipt.scopeConflicts }),
+        ...(receipt.externalScopeConflict && { externalScopeConflict: true }) }
     })
   tool('list_agents', language === 'zh'
     ? '查看当前邻域地址和用于打断的运行标记。直属下属的完成回报由宿主自动送达，无需轮询 list_agents。可用 wait_agent 等待（若可用），或结束本轮等待回报。'

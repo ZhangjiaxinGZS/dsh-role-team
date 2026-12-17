@@ -10,6 +10,8 @@ import { isHumanInputSource, isRelayInputSource } from '../../shared/message-tax
 import type { LeaderPolicy, Snapshot } from '../../shared/index.js'
 import { FederationError, type FederatedRun, type FederatedSeat } from '../../shared/federation.js'
 import { BriefReminderTracker, planBriefDelivery, planCharterDelivery, type CharterCursor, type BriefCursor } from '../../shared/federation-briefs.js'
+import { ExperienceJournal } from '../team-runtime/memory-layering.js'
+import type { ActiveDelegation } from './settlement.js'
 import { installRolePrompt } from '../isolation/index.js'
 import type { ScopedBriefStore } from './briefs.js'
 import type { FederationStore } from './store.js'
@@ -21,6 +23,7 @@ type BriefReminderScope = Pick<TopologyCursor, 'generation' | 'tenure'>
 export interface FederatedPromptOptions {
   dutyOf?: (seat: FederatedSeat) => string
   policyOf?: () => LeaderPolicy | undefined
+  delegationState?: () => Promise<{ active: ActiveDelegation[]; buffered: boolean }>
   taskSummaryOf?: (seatId: string) => Promise<{ open: number; handoff: number } | null>
 }
 export interface TopologyCursor {
@@ -39,6 +42,8 @@ declare module '@deepseek-ai/dsh-llm' {
     'team-charter': { kind: 'team-charter'; form: 'notice'; summary: string; cursor: CharterCursor }
     'team-scoped-brief': { kind: 'team-scoped-brief'; form: 'notice'; summary: string; cursor: BriefCursor }
     'team-own-scoped-brief': { kind: 'team-own-scoped-brief'; form: 'notice'; summary: string; cursor: BriefCursor }
+    'team-experience-recovery': { kind: 'team-experience-recovery'; form: 'notice'; summary: string; names: string[]; restored: string[] }
+    'team-delegation-state': { kind: 'team-delegation-state'; form: 'notice'; summary: string; compactionSeq: number }
     'team-task-reminder': { kind: 'team-task-reminder'; form: 'notice'; summary: string; key: string }
     'team-scoped-brief-reminder': { kind: 'team-scoped-brief-reminder'; form: 'notice'; summary: string; emptyScope?: BriefReminderScope }
   }
@@ -48,8 +53,8 @@ export function buildStaticSeatPrefix(roleSnapshot: Pick<Snapshot, 'role'>, _sea
   const { meta, body } = roleSnapshot.role
   return [locale === 'en' ? 'Work and reply in English.' : '请用中文协作与回复。', meta.name, meta.summary, body,
     locale === 'en'
-      ? 'Use the latest team-topology notice for local addresses and authority. The latest direct user instruction overrides older briefs and assignments. When redirecting work or changing hard constraints, supervisors must correct any conflicting group brief with update_scoped_brief before assigning via send_message. End the turn with your complete final report. The host delivers it to your direct supervisor automatically, so do not send it again. Use send_message for assignments, peer handoffs (intent: "handoff"), or interim blockers and questions (intent: "question"). Upward messages default to questions and leave the delegation open. If waiting for an answer, end without a final text. A different closing message counts as your report. The team lead may use wait_agent to gather results in the same turn or end the turn for asynchronous Fan-In. Interrupt only on a stop, redirection or confirmed stall.'
-      : '按最新组织通知的地址和职权协作。用户最新直接指令优先于旧简报和旧派单。主管改向或变更硬约束时，若小组简报有冲突，先用 update_scoped_brief 更正，再用 send_message 派单。用完整终稿结束本轮，宿主会自动送达直属上级，无需重复发送。用 send_message 派单、同级交接（intent: "handoff"）或中途上报阻塞和请示（intent: "question"）。向上的消息默认是请示，不关闭委派。仅等待答复时以空正文结束，另写不同的终稿即视为交付。总队长可用 wait_agent 在同一轮收齐结果，也可结束本轮并等待宿主异步汇合。仅在叫停、改向或确认卡死时打断。',
+      ? 'Use the latest team-topology notice for local addresses and authority. The latest direct user instruction overrides older briefs and assignments. When redirecting work or changing hard constraints, supervisors must correct any conflicting group brief with update_scoped_brief before assigning via send_message. End the turn with your complete final report. The host delivers it to your direct supervisor automatically, so do not send it again. Use send_message for assignments, substantive peer handoffs (intent: "handoff"), or interim blockers and questions (intent: "question"). Upward messages default to questions and leave the delegation open. If waiting for an answer, end without a final text. A different closing message counts as your report. The team lead may use wait_agent to gather results in the same turn or end the turn for asynchronous Fan-In. Interrupt only on a stop, redirection or confirmed stall.'
+      : '按最新组织通知的地址和职权协作。用户最新直接指令优先于旧简报和旧派单。主管改向或变更硬约束时，若小组简报有冲突，先用 update_scoped_brief 更正，再用 send_message 派单。用完整终稿结束本轮，宿主会自动送达直属上级，无需重复发送。用 send_message 派单、同级实质交接（intent: "handoff"）或中途上报阻塞和请示（intent: "question"）。向上的消息默认是请示，不关闭委派。仅等待答复时以空正文结束，另写不同的终稿即视为交付。总队长可用 wait_agent 在同一轮收齐结果，也可结束本轮并等待宿主异步汇合。仅在叫停、改向或确认卡死时打断。',
     dispatchDeliveryRule[locale],
   ].filter(Boolean).join('\n')
 }
@@ -164,6 +169,8 @@ export class SeatPromptJournal {
   })
   private readonly documentCalls = new Map<string, { name: string; seq: number }>()
   private taskReminder?: { key: string; seq: number }
+  private readonly experiences = new ExperienceJournal()
+  private delegationCheck?: number
   private compactedSeq = 0
   private checkedCompactionSeq = 0
   private emptyBriefReminder?: BriefReminderScope
@@ -172,7 +179,9 @@ export class SeatPromptJournal {
   private humanSeq: number | undefined
 
   observe(e: SessionEvent) {
+    this.experiences.observe(e)
     if (e.type === 'compaction/summary') {
+      this.delegationCheck = e.seq
       for (const seq of e.data.shadowedSeqs) {
         for (const positions of [this.topologySeqs, this.briefSeqs, this.policySeqs]) positions.delete(seq)
         if (this.taskReminder?.seq === seq) this.taskReminder = undefined
@@ -189,6 +198,7 @@ export class SeatPromptJournal {
     if (e.type === 'user/message') {
       if (e.sourceEventSeqs?.length) return
       const src = e.data.source
+      if (src.kind === 'team-delegation-state' && src.compactionSeq === this.delegationCheck) this.delegationCheck = undefined
       if (src.kind === 'team-topology') {
         if (!this.topology || this.topology.generation !== src.cursor.generation || this.topology.tenure !== src.cursor.tenure ||
           !!this.topology.childIds.length !== !!src.cursor.childIds.length) {
@@ -264,7 +274,7 @@ export class SeatPromptJournal {
   }
 
   get retryContext() {
-    return { topology: this.topologySeqs.size > 0, policy: this.policySeqs.size > 0 && this.policy?.mode === 'delegate' }
+    return { topology: this.topologySeqs.size > 0, policy: this.policySeqs.size > 0 && this.policy?.policyHash !== 'none', evicted: this.experiences.evicted }
   }
 
   private policyNotice(hasReports: boolean, leader: boolean, locale: Locale, options: FederatedPromptOptions) {
@@ -364,6 +374,30 @@ export class SeatPromptJournal {
         }
       }
     }
+    const compactionSeq = this.delegationCheck
+    if (compactionSeq !== undefined && hasReports && options.delegationState) {
+      const { active, buffered } = await options.delegationState()
+      const direct = active.filter(edge => cursor.childIds.includes(edge.toSeatId))
+      // An overflow retry can append assistant output without ever entering pre-step.
+      // Consume a non-empty projection only when its notice is committed.
+      if (!direct.length) this.delegationCheck = undefined
+      else {
+        const owners = [...Map.groupBy(direct, edge => edge.toSeatId).values()].map(group => ({
+          name: group[0].toDisplayName, count: group.length, scopes: [...new Set(group.flatMap(edge => edge.scopes ?? []))],
+        }))
+        const summary = en ? 'Open delegations (read only)' : '未结委派（只读）'
+        const text = [summary + ' × ' + direct.length, JSON.stringify(owners),
+          en ? 'Buffered reports pending: ' + (buffered ? 'yes' : 'no') : '待收缓冲结算：' + (buffered ? '有' : '无')].join('\n')
+        notices.push(createUserMessage({ source: { kind: 'team-delegation-state', form: 'notice', summary, compactionSeq },
+          content: [{ type: 'text', text }] }))
+      }
+    }
+    const recovery = this.experiences.recovery(en)
+    if (recovery) {
+      const { text, names, restored } = recovery
+      notices.push(createUserMessage({ source: { kind: 'team-experience-recovery', form: 'notice', names, restored,
+        summary: en ? 'Compacted experiences' : '已压缩的经验' }, content: [{ type: 'text', text }] }))
+    }
     const compactedSeq = this.compactedSeq
     if (options.taskSummaryOf && (topology.notice || compactedSeq !== this.checkedCompactionSeq)) {
       // Restoring a document alone does not invalidate a retained task reminder.
@@ -420,7 +454,7 @@ export async function installFederatedPrompt(agent: Agent, runId: string, seatId
     return run && seat ? { run, seats, generation: seat.currentGeneration } : null
   }
   // A context-overflow retry skips pre-step. Restore a small cue only if the
-  // compactor actually displaced a supervisor's context. The next normal step
+  // compactor actually displaced seat context. The next normal step
   // still owns full policy, neighborhood and document synchronization.
   scope.on('agent/request-error', async ({ agent: caller, failure, signal }, next) => {
     if (caller !== agent || signal.aborted || failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE) return next()
@@ -429,14 +463,20 @@ export async function installFederatedPrompt(agent: Agent, runId: string, seatId
     const action = await next()
     if (action?.kind !== 'retry' || signal.aborted || generation === agent.session.surface.replaceGeneration) return action
     const after = journal.retryContext
-    if (!(before.policy && !after.policy || before.topology && !after.topology)) return action
+    const evicted = after.evicted.filter(name => !before.evicted.includes(name))
+    const policyLost = before.policy && !after.policy
+    const topologyLost = before.topology && !after.topology
+    if (!policyLost && !topologyLost && !evicted.length) return action
     const current = readActive()
-    if (!current?.seats.some(s => s.status === 'active' && s.parentSeatId === seatId) ||
-      (options.policyOf?.()?.mode ?? 'delegate') !== 'delegate') return action
+    if (!current) return action
+    const manager = current.seats.some(s => s.status === 'active' && s.parentSeatId === seatId)
     const en = locale === 'en'
-    const text = en
-      ? 'Follow the latest user request. Check direct reports and duties with list_agents and assignments with team_task_list. Verify outstanding deliveries before resending or finalizing.'
-      : '以用户最新指令为准。用 list_agents 核对直属下属与职责，用 team_task_list 核对分工。重派或交终稿前先核实未收齐的交付。'
+    const text = [
+      policyLost && (en ? 'Follow the latest user instructions and stay within your authority.' : '以用户最新指令为准，勿越权。'),
+      topologyLost && (en ? 'Check local addresses with list_agents.' : '用 list_agents 核对邻域。'),
+      manager && (en ? 'Check outstanding deliveries before reassigning or finalizing.' : '重派或交终稿前先核实未收齐的交付。'),
+      evicted.length && (en ? 'Reread relevant cards via skill: ' : '相关经验先用 skill 重读：') + evicted.join(', '),
+    ].filter(Boolean).join(en ? ' ' : '')
     agent.session.append('user/message', createUserMessage({
       source: { kind: 'team-retry-reminder', form: 'notice', summary: en ? 'Check team assignments' : '核对团队分工' },
       content: [{ type: 'text', text }],

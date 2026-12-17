@@ -9,6 +9,8 @@ export const TEAM_CONTEXT_NOTICES = {
   'team-charter': { visibleInChat: true },
   'team-scoped-brief': { visibleInChat: true },
   'team-own-scoped-brief': { visibleInChat: true },
+  'team-experience-recovery': { visibleInChat: false },
+  'team-delegation-state': { visibleInChat: false },
   'team-task-reminder': { visibleInChat: true },
   'team-scoped-brief-reminder': { visibleInChat: true },
 } as const

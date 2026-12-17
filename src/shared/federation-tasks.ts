@@ -28,8 +28,13 @@ export interface TaskAuthority {
 
 export type TaskAction = 'claim' | 'complete' | 'release' | 'reassign' | 'edit' | 'set_dependencies' | 'reopen' | 'delete'
 
+// Delegations also accept logical resource IDs. Only task-board paths require validation.
+export function normalizeScopeLabel(value: string): string {
+  return value.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '')
+}
+
 export function normalizeWriteScope(value: string): string {
-  const path = value.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '')
+  const path = normalizeScopeLabel(value)
   if (path.startsWith('/') || /^[a-z]:/iu.test(path) ||
       path.split('/').some(part => !part || part === '.' || part === '..'))
     throw new Error('Invalid workspace-relative write scope ' + JSON.stringify(value))

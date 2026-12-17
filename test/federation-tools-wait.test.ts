@@ -394,7 +394,7 @@ it.each([undefined, 'assign', 'question', 'handoff', 'report', 'notice'] as cons
   expect(Object.hasOwn(input, 'intent')).toBe(intent !== undefined)
 })
 
-it('rejects upward notices and only marks confirmed idle deliveries as queued', async () => {
+it('rejects upward notices and reports the durable transport decision without sampling stale status', async () => {
   const { services, send } = fixture()
   for (const agent of ['manager', 'Manager']) {
     await expect(testScope(services, 'a').call('send_message', { agent, message: 'FYI', intent: 'notice' }))
@@ -403,14 +403,15 @@ it('rejects upward notices and only marks confirmed idle deliveries as queued', 
   expect(send).not.toHaveBeenCalled()
   for (const [from, agent] of [['a', 'WorkerB'], ['manager', 'WorkerA']]) {
     const { call } = testScope(services, from)
+    const idle = { status: 'not_sent', accepted: false, reason: 'recipient_idle', recipientWoken: false, guidance: 'skip' } as const
+    send.mockResolvedValueOnce(idle)
     await expect(call('send_message', { agent, message: 'FYI', intent: 'notice' }))
-      .resolves.toMatchObject({ status: 'confirmed', accepted: true, parked: true, recipientWoken: false,
-        deliveryEffect: 'queued_without_wake' })
+      .resolves.toEqual(idle)
   }
   const running = testScope(services)
   running.children.set(sid('a'), { status: 'running' })
   const live = await running.call('send_message', { agent: 'WorkerA', message: 'FYI', intent: 'notice' })
-  expect(live).toMatchObject({ status: 'confirmed', recipientWoken: false })
+  expect(live).toMatchObject({ status: 'confirmed', accepted: true, parked: true, recipientWoken: false })
   expect(live).toHaveProperty('deliveryEffect', 'queued_for_running_turn')
   expect(send.mock.calls.map(([input]) => input.mode)).toEqual(['inject', 'inject', 'inject'])
   send.mockResolvedValueOnce({ status: 'unconfirmed' })

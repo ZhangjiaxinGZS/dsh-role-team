@@ -25,7 +25,7 @@ import { FederationCoordinator } from './coordinator.js'
 import { FederationMetadataStore, type FederationMetadata } from './meta.js'
 import { FederationStore } from './store.js'
 import { FederationSettlement } from './settlement.js'
-import { FederationTransport, nativeFederationHost, deliveryKey, rootBinding, sameRoot, type RootBinding } from './transport.js'
+import { FederationTransport, isBufferedReport, nativeFederationHost, deliveryKey, rootBinding, sameRoot, type RootBinding } from './transport.js'
 import { federatedToolEffect, installFederatedTools } from './tools.js'
 import { installFederatedPrompt } from './prompt-sync.js'
 import { projectNeighborhood, validateTopology } from './topology.js'
@@ -1186,6 +1186,10 @@ export class FederationRuntime implements FederatedRuntimeView {
           {
             dutyOf: s => this.seatDuty(s),
             policyOf: () => this.metadata.get(runId)?.meta.leaderPolicy,
+            delegationState: async () => ({
+              active: await this.settlement.activeDelegationsOf(runId, caller),
+              buffered: agent.inbox.nextStep.some(isBufferedReport),
+            }),
             taskSummaryOf: async seatId => {
               const { tasks } = await this.coordinator.tasks.read(runId)
               const open = tasks.filter(task => task.status !== 'completed' &&

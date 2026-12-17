@@ -756,6 +756,9 @@ it.each(['zh', 'en'] as const)('keeps evidence, review authority and silent noti
       'Contact peers directly only if you share an immediate supervisor', 'Use question to request verification and handoff only to transfer work',
       'Route cross-branch dependencies, handoffs or questions up the chain to the common supervisor',
       'only for passive updates and non-blocking progress to peers or direct reports', 'Finish your turn to report completion to your parent automatically. Never send a notice to your parent.']
+  shared.push(...(locale === 'zh'
+    ? ['空闲拒发', '实质移交用 handoff 或请共同上级 assign', '严禁为凑验证证据临时修改生产代码、正式配置或交付物插入探针']
+    : ['Only running recipients', 'handoff or ask the common supervisor to assign', 'Never temporarily modify production code, official configuration or deliverables to insert probes']))
   const management = locale === 'zh'
     ? ['交付完整性、格式和验收标准', '只裁决共享依赖冲突',
       '未要求复核时，不主动复核成员结论或要求对齐', '向负责人定向追问一次，由其决定', '严禁代改或用职位施压',
@@ -770,6 +773,11 @@ it.each(['zh', 'en'] as const)('keeps evidence, review authority and silent noti
     for (const role of ['leader', 'supervisor', 'member'] as const) {
       const { text } = federatedPolicyRules(policy, locale, role)
       for (const clause of shared) expect(text).toContain(clause)
+      for (const clause of locale === 'zh'
+        ? ['各级管理席（含 L0）', '权限内可修', 'question 或二次 assign', '环境、沙箱、权限或外部不可达', '必须结案并向用户如实披露', '声明唯一归属', '无人认领的公共模块']
+        : ['At every level including L0', 'fixable within current permissions', 'question or a second assign', 'environment, sandbox, permission or external access', 'disclose those limits to the user', 'declaring sole ownership', 'unclaimed shared modules'])
+        expect(text.includes(clause)).toBe(role !== 'member')
+      expect(text.includes(locale === 'zh' ? '不逐项复核' : 'without item-by-item review')).toBe(role === 'supervisor')
       for (const clause of management) expect(text.includes(clause)).toBe(role !== 'member')
       expect(text).not.toMatch(/协调跨直属复核|对齐不同负责人结论|有分歧报共同上级|关键结论存疑|Verify their work|doubtful conclusions|align owners’ conclusions|cross-branch review/i)
       if (role === 'leader') expect(text.includes(locale === 'zh'
@@ -1140,4 +1148,87 @@ it.each(['zh', 'en'] as const)('switches %s role policies on promotion and demot
   expect(topologyText(a)).toContain(en ? 'Previous authority over the former scope is revoked.' : '先前管理范围的旧职权已撤销。')
   expect(topologyText(b)).toContain(en ? 'You are now the team lead.' : '你已晋升为总队长。')
   expect(await prefix()).toEqual(first)
+})
+
+it.each(['zh', 'en'] as const)('replays role experience eviction across turns, PTC, restores and budget limits (%s)', async locale => {
+  const events: SessionEvent[] = []
+  const append = (type: SessionEvent['type'], data: unknown) => {
+    const seq = events.length
+    events.push({ type, data, seq, time: seq } as SessionEvent)
+    return seq
+  }
+  const plan = async () => {
+    // Cold replay on each pre-step, including the committed recovery messages.
+    const journal = new SeatPromptJournal()
+    for (const event of events) journal.observe(event)
+    const notices = await journal.plan(snapshot(), 'E', locale, briefs, undefined)
+    return notices.find(m => m.source.kind === 'team-experience-recovery')
+  }
+  const read = (name: string, text: string, isError = false, ptc = false) => {
+    const callId = 'c' + events.length
+    append('tool/call', { name: ptc ? 'run_code' : 'skill', arguments: JSON.stringify({ name }), callId })
+    const content = [{ type: 'text', text }]
+    if (ptc) append('tool/ptc-dispatch', { name: 'skill', arguments: { name }, content, isError, rootCallId: callId })
+    return append('tool/result', { message: { toolCallId: callId, content: ptc ? [] : content, isError } })
+  }
+  const compact = (...shadowedSeqs: number[]) => append('compaction/summary', { shadowedSeqs })
+  append('turn/start', { turn: 1 })
+  const old = read('role-exp-first', 'old SOP')
+  const again = read('role-exp-first', 'old SOP')
+  const failed = read('role-exp-error', 'error text', true)
+  const foreign = read('another-provider', 'unrelated')
+  append('turn/end', { turn: 1 })
+  append('turn/start', { turn: 2 })
+  compact(old, failed, foreign)
+  expect(await plan()).toBeUndefined()
+  const ptc = read('role-exp-ptc', '文'.repeat(1500), false, true)
+  const large = read('role-exp-large', '大'.repeat(1501))
+  const mid = read('role-exp-mid', 'm'.repeat(1500))
+  const fits = read('role-exp-fits', 'f'.repeat(1000))
+  const extra = read('role-exp-extra', 'exceeds budget')
+  compact(again, ptc, large, mid, fits, extra)
+  const recovery = (await plan())!
+  expect(recovery.source).toMatchObject({
+    names: ['role-exp-first', 'role-exp-ptc', 'role-exp-large', 'role-exp-mid', 'role-exp-fits', 'role-exp-extra'],
+    restored: ['role-exp-ptc', 'role-exp-mid', 'role-exp-fits'],
+  })
+  const text = JSON.stringify(recovery.content)
+  expect(text).toContain('文'.repeat(1500))
+  expect(text).toContain(locale === 'zh' ? '先用 skill 重读' : 'reload via skill')
+  expect(text).not.toMatch(/old SOP|大大|exceeds budget|error text|unrelated/)
+  const injected = append('user/message', recovery)
+  expect(await plan()).toBeUndefined()
+  read('role-exp-first', 'read again')
+  compact(injected)
+  const twice = (await plan())!
+  expect(JSON.stringify(twice.content)).toContain('文'.repeat(1500))
+  expect(JSON.stringify(twice)).not.toContain('role-exp-first')
+  const last = append('user/message', twice)
+  append('turn/end', { turn: 2 })
+  compact(last)
+  expect((await plan())!.source).toMatchObject({ restored: [] })
+})
+
+it('uses the enclosing result seq for repeated role skill dispatches within a real PTC program', async () => {
+  const create = await host('ptc'), agent = await create('B')
+  agent.ctx.tools.register({
+    name: 'skill', description: 'Load fixture card', parameters: { type: 'object', properties: { name: { type: 'string' } } },
+    output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'Old PTC instructions' }] },
+    execute: async () => 'Old PTC instructions',
+  })
+  await installFederatedPrompt(agent, runId, 'B', role, 'en', topology, briefs)
+  await human(agent)
+  const id = crypto.randomUUID() as ToolCallId
+  const code = 'await tools.skill({ name: "role-exp-ptc" });'.repeat(2)
+  const { results } = await ctx.tools.execute({ agent, signal: signal(), toolStep: admit(agent), log: { turn: 1, step: 1 },
+    calls: [{ type: 'tool-call', id, name: 'run_code', arguments: JSON.stringify({ code, description: 'Read cards' }) }] })
+  expect(results[0].result.isError, textOf(results[0].result)).toBeFalsy()
+  const events = agent.session.ownEvents()
+  expect(events.filter(e => e.type === 'tool/ptc-dispatch' && e.data.name === 'skill' && !e.data.isError)).toHaveLength(2)
+  compactNotice(agent, events.find(e => e.type === 'tool/result' && e.data.message.toolCallId === id)!.seq)
+  await human(agent)
+  const notices = noticesOf(agent, 'team-experience-recovery')
+  expect(notices).toHaveLength(1)
+  expect(notices[0].data.source).toMatchObject({ names: ['role-exp-ptc'], restored: [] })
+  expect(JSON.stringify(notices[0].data.content)).not.toContain('Old PTC instructions')
 })

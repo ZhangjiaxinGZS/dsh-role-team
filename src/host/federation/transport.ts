@@ -5,6 +5,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subagent'
 import { z } from 'zod'
 import { FederationError, type FederatedSeat } from '../../shared/federation.js'
+import { normalizeScopeLabel } from '../../shared/federation-tasks.js'
 import type { FederationStore } from './store.js'
 import { withFederationFile } from './tasks.js'
 import { authorizeMessage } from './topology.js'
@@ -44,6 +45,17 @@ export function queueByKey<T>(queues: Map<string, Promise<unknown>>, key: string
   return current
 }
 
+export type ScopeWarnings = { scopeConflicts?: string[]; externalScopeConflict?: true }
+
+export type IdleNotice = {
+  accepted: false; status: 'not_sent'; reason: 'recipient_idle'; recipientWoken: false; guidance: string
+}
+
+function messageScopes(values?: string[]) {
+  const scopes = new Set(values?.map(normalizeScopeLabel).filter(Boolean))
+  return scopes.size ? [...scopes] : undefined
+}
+
 export interface FederationMessage {
   /** Host-owned identity and last observed sender seq at dispatch, never taken from tool arguments. */
   from: RootBinding
@@ -56,6 +68,7 @@ export interface FederationMessage {
   mode: DeliveryMode
   causality?: DeliveryCausality
   intent?: MessageIntent
+  scopes?: string[]
   urgent?: boolean
 }
 export interface SettlementMessage extends FederationMessage { parent: RootBinding }
@@ -63,7 +76,7 @@ const receipt = z.object({
   from: binding, to: binding, deliveryId: z.string(), turn: z.int(), senderSeq: z.int(),
   relation: z.enum(['parent', 'sibling', 'child']), kind: z.enum(['direct', 'settlement']),
   topologyRevision: z.int(), textHash: z.string(), requestedMode: z.enum(['steer', 'followup', 'inject', 'wake']),
-  intent: messageIntent.optional(), urgent: z.boolean().optional(),
+  scopes: z.array(z.string()).optional(), intent: messageIntent.optional(), urgent: z.boolean().optional(),
   status: z.enum(['unconfirmed', 'confirmed']),
   confirmationOrder: z.int().positive().optional(),
 })
@@ -81,8 +94,8 @@ function directMessageText(message: FederationMessage, relation: DeliveryReceipt
     ? { parent: '下属来信', child: '上级来信', sibling: '同级来信' }
     : { parent: 'Direct report', child: 'Supervisor message', sibling: 'Peer message' }
   const hint = relation !== 'sibling' ? '' : zh
-    ? ' 纯文字不会发回同级。需回复请用 send_message，确认收到可用 intent: "notice"。'
-    : ' Plain text is not sent back. Reply via send_message if needed. Use intent: "notice" for acknowledgments.'
+    ? ' 纯文字不会发回同级。仅需实质回复时用 send_message，无需礼貌回复收到。'
+    : ' Plain text is not sent back. Use send_message only for substantive replies. Skip courtesy acknowledgments.'
   const name = sender.replace(/[\r\n\u2028\u2029]+/gu, ' ').trim()
   return '[' + label[relation] + ' · ' + name + ' · ' + intent + ']' + hint + '\n' + message.text
 }
@@ -111,6 +124,11 @@ export interface FederationHost {
   hasUnreadReport?(sessionId: string): boolean
 }
 
+export function isBufferedReport({ source }: UserMessage) {
+  return source.kind === 'agent-message' && 'deliveryKind' in source && (source.deliveryKind === 'settlement' ||
+    (source.deliveryKind === 'direct' && 'intent' in source && source.intent === 'report' && 'relation' in source && source.relation === 'parent'))
+}
+
 export function nativeFederationHost(ctx: Context): FederationHost {
   return { hasUnreadReport(id) {
     const inbox = ctx.agents?.get(SessionId(id))?.inbox
@@ -137,9 +155,7 @@ export function nativeFederationHost(ctx: Context): FederationHost {
         return ids
       },
       isRunning: () => agent.status === 'running',
-      hasBufferedSettlements: () => agent.inbox.nextStep.some(({ source }) =>
-        source.kind === 'agent-message' && 'deliveryKind' in source && (source.deliveryKind === 'settlement' ||
-          (source.deliveryKind === 'direct' && 'intent' in source && source.intent === 'report' && 'relation' in source && source.relation === 'parent'))),
+      hasBufferedSettlements: () => agent.inbox.nextStep.some(isBufferedReport),
       enqueue(mode, message) { agent[mode](message) },
       async flush() {
         // Host and browser Cordis services share the 'sessions' type slot in this package.
@@ -159,6 +175,8 @@ export class FederationTransport {
   private readonly journalQueues = new Map<string, Promise<unknown>>()
   private readonly knownAccepted = new Map<string, Set<string>>()
   private readonly assigning = new Map<string, number>()
+  private scopeCheck?: (receipt: DeliveryReceipt) => Promise<ScopeWarnings>
+  setScopeCheck(check: (receipt: DeliveryReceipt) => Promise<ScopeWarnings>) { this.scopeCheck = check }
   private canReport?: (from: RootBinding) => Promise<boolean>
   private readonly confirmedListeners = new Set<(records: readonly DeliveryReceipt[], quiet: ReadonlySet<string>) => Promise<void> | void>()
   constructor(readonly store: Pick<FederationStore, 'read'>, readonly directory: string, private readonly host: FederationHost) {}
@@ -232,10 +250,18 @@ export class FederationTransport {
     return { to, relation, topologyRevision: run.topologyRevision, senderName: sender.displayName } as const
   }
 
-  async send(message: FederationMessage, signal?: AbortSignal) {
+  async send(message: FederationMessage, signal?: AbortSignal): Promise<(DeliveryReceipt & ScopeWarnings) | IdleNotice> {
     // Enforce the same durable, non-waking next-step splice for every direct caller, including retries.
     const direct = message.intent === 'notice' ? { ...message, mode: 'inject', causality: 'notice' } as const : message
     const [result] = await this.deliver([direct], 'direct', signal)
+    if (!result) return {
+      accepted: false, status: 'not_sent', reason: 'recipient_idle', recipientWoken: false,
+      guidance: message.locale === 'zh'
+        ? '对方空闲，知会未发送。需对方行动请用 question、handoff 或 assign，否则跳过。'
+        : 'Recipient idle. Notice not sent. Use question, handoff or assign if action is needed, otherwise skip.',
+    }
+    if (result.status === 'confirmed' && result.scopes && this.scopeCheck)
+      return { ...result, ...await this.scopeCheck(result) }
     return result
   }
 
@@ -261,9 +287,11 @@ export class FederationTransport {
         const count = rows.length
         const records = messages.map((m, i) => {
           const route = initial[i]
+          const intent = m.intent ?? defaultIntent(route.relation, kind)
+          const scopes = intent === 'assign' || intent === 'handoff' ? messageScopes(m.scopes) : undefined
           const expected = receipt.parse({ ...route, from: m.from, turn: m.turn, senderSeq: m.senderSeq,
             requestedMode: m.mode, textHash: federationDigest(m.text), deliveryId: m.deliveryId, kind, status: 'unconfirmed',
-            intent: m.intent ?? defaultIntent(route.relation, kind), urgent: m.urgent })
+            intent, ...(scopes && { scopes }), urgent: m.urgent })
           const prior = rows.find(r => r.deliveryId === m.deliveryId && r.kind === kind)
           if (!prior) { rows.push(expected); return expected }
           const compatibleMode = prior.requestedMode === m.mode ||
@@ -274,6 +302,7 @@ export class FederationTransport {
             : prior.intent === expected.intent
           const compatibleUrgency = prior.intent === undefined || (prior.urgent === true) === (m.urgent === true)
           if (!sameRoot(expected.to, prior.to) || !sameRoot(expected.from, prior.from) || prior.turn !== m.turn ||
+            JSON.stringify(prior.scopes) !== JSON.stringify(scopes) ||
             prior.textHash !== expected.textHash || !compatibleMode || !compatibleIntent || !compatibleUrgency)
             throw new FederationError('OPERATION_ID_CONFLICT')
           if (prior.status === 'unconfirmed') retry.add(key(prior))
@@ -295,11 +324,16 @@ export class FederationTransport {
       // Check only fresh upward finals, outside the receipts lock, immediately before the splice.
       const report = fresh.find(r => r.kind === 'direct' && r.relation === 'parent' && r.intent === 'report')
       const buffered = report && await this.shouldBufferReport?.(report.from, report.to)
-      if (report && this.canReport && (!await this.canReport(report.from) || this.hasPendingChildren(sender))) {
+      // Reconcile accepted retries above. Never leave a reservation for a rejected fresh notice.
+      const idle = fresh.find(r => r.kind === 'direct' && r.intent === 'notice' && !agent.isRunning?.())
+      const rejected = idle ?? (report && this.canReport &&
+        (!await this.canReport(report.from) || this.hasPendingChildren(sender)) ? report : undefined)
+      if (rejected) {
         await this.journal(target.runId, async (rows, save) => {
-          const i = rows.findIndex(r => key(r) === key(report) && r.status === 'unconfirmed')
+          const i = rows.findIndex(r => key(r) === key(rejected) && r.status === 'unconfirmed')
           if (i >= 0) { rows.splice(i, 1); await save() }
         })
+        if (idle) return []
         throw new ReportNotReady('Review outstanding child results before reporting.')
       }
       const waking = buffered ? undefined : fresh.findLast(r => r.requestedMode !== 'inject')
