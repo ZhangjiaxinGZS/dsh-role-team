@@ -87,6 +87,16 @@ const memberRules = {
   en: supervisorPriority.en + ' ' + specialistInitiative.en + ' Follow your direct supervisor’s assignments and brief. Ask them for clarification. Clarify direct user requests with the user and proactively report the result to your supervisor.',
 }
 
+const sopRules = {
+  zh: '用户指令与角色 SOP 优先于默认协作和节省消息。严守审批、首样确认、写前核验最新状态及独立合规复核。遇待决门控、真实跨支阻塞或范围冲突，立即向直属上级发 question，无上级时自行协调、必要时请示用户，受影响部分等待放行。禁止用上行 question 报进度，非阻塞进展并入终稿 report。上级或简报已确认的全局阻塞，无新事实或待决项不重复转述。归属不等于放行。冲突时（含 pending_release）新方仅可只读准备，待旧主明确停写、释放范围或旧委派结单后才可写重叠部分，用户显式覆盖除外。',
+  en: 'User instructions and role SOPs take priority over defaults and reducing messages. Honor approvals, first-sample sign-off, fresh pre-write checks and independent compliance reviews. For pending gates, actual cross-branch blockers or scope conflicts, immediately send a question to your supervisor. If you have none, coordinate directly and ask the user when needed. Await clearance on the affected part. Never use upward questions for progress. Fold nonblocking updates into the final report. Do not relay global blockers acknowledged by the supervisor or brief without new facts or decisions needed. Ownership does not grant clearance. On conflict (including pending_release), the new owner may only prepare read-only until the prior owner explicitly stops writing or releases the overlap, or the old delegation closes, unless the user explicitly overrides.',
+}
+
+const schedulingRules = {
+  zh: '自领 ownScopes 或给忙席叠派前，查 directReportsLoad 中职责匹配且 idle、openDelegations 和 unreadBufferedReports 均为 0 的直属。勿为用空闲席而错派专岗。idle 且 openDelegations>0 按待审批或待决处理，未完工。暂难处理的确凿次级阻塞记入 update_scoped_brief 待办或派给上述合适直属。',
+  en: 'Before claiming ownScopes or stacking work on a busy seat, check directReportsLoad for idle direct reports with matching duties and both openDelegations and unreadBufferedReports at 0. Never misassign specialist work to fill capacity. Treat idle with openDelegations>0 as awaiting approval or a decision, still unfinished. Record verified deferred blockers as todos in update_scoped_brief or assign them to such qualified available reports.',
+}
+
 const managementScope = {
   zh: '本条替代此前的管理席协作策略。分工、派单时机和复核遵循用户指令、本条自定义规则、角色职责和任务的明确要求。有冲突先澄清，未规定时才用默认做法。',
   en: 'This policy replaces earlier management policies. Follow explicit instructions from the user, this policy’s custom rules, your role and the task on assignments, dispatch timing and reviews. Clarify conflicts. Defaults apply only where unspecified.',
@@ -165,7 +175,7 @@ export function federatedPolicyRules(policy: LeaderPolicy | undefined, locale: '
     ? '严禁为凑验证证据临时修改生产代码、正式配置或交付物插入探针。'
     : 'Never temporarily modify production code, official configuration or deliverables to insert probes for verification evidence.']
   if (role === 'member') {
-    return { tag, mode: 'delegate' as const, text: [memberRules[locale], ...shared, dispatchDeliveryRule[locale]].join('\n') }
+    return { tag, mode: 'delegate' as const, text: [sopRules[locale], memberRules[locale], ...shared, dispatchDeliveryRule[locale]].join('\n') }
   }
 
   const mode = policy?.mode ?? 'delegate'
@@ -180,7 +190,7 @@ export function federatedPolicyRules(policy: LeaderPolicy | undefined, locale: '
       mode !== 'delegate' && (locale === 'zh' ? '无其他安排时，' : 'Use this fallback unless instructed otherwise. ') + leadFallback[locale],
       leadDelivery[locale], leadWaiting[locale], leadBriefRules[locale]]
     : [rules, supervisorRules[locale]]
-  return { tag, mode, text: [managementScope[locale], ...scope, ...shared, reviewRules[locale],
+  return { tag, mode, text: [managementScope[locale], sopRules[locale], schedulingRules[locale], ...scope, ...shared, reviewRules[locale],
     handoffRules[locale], role === 'supervisor' ? supervisorOwnership[locale] : mode === 'delegate' && leadOwnership[locale],
     taskBoardGuidance[locale], roster, dispatchFallback[locale]].filter(Boolean).join('\n') }
 }

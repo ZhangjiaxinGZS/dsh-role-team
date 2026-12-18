@@ -88,6 +88,9 @@ function ownershipWarnings(seats: readonly FederatedSeat[], viewer: string, scop
   })
   if (conflicts.size) warnings.scopeConflicts = [...conflicts]
   if (subtreeScopeConflicts.length) warnings.subtreeScopeConflicts = subtreeScopeConflicts
+  // A delivery acknowledgement does not release the prior owner. Never persist this observation.
+  if (conflicts.size || subtreeScopeConflicts.length || warnings.externalScopeConflict)
+    warnings.ownershipTransferState = 'pending_release'
   return warnings
 }
 

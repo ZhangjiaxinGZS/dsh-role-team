@@ -18,7 +18,7 @@ import type { ActiveDelegation, FederationSettlement } from './settlement.js'
 import type { FederationStore } from './store.js'
 import { mayManageTask, type TeamTaskStore } from './tasks.js'
 import type { ScopedBriefStore } from './briefs.js'
-import { messageIntent, rejectUpwardNotice, ReportNotReady, rootBinding, type FederationMessage, type DeliveryReceipt, type IdleNotice, type ScopeWarnings, type RootBinding } from './transport.js'
+import { isBufferedReport, messageIntent, rejectUpwardNotice, ReportNotReady, rootBinding, type FederationMessage, type DeliveryReceipt, type IdleNotice, type ScopeWarnings, type RootBinding } from './transport.js'
 import { isDescendantOf, projectNeighborhood } from './topology.js'
 
 type ScheduleEdit = Omit<Input<'changeTeamSchedule'>, 'runId' | 'expectedUpdatedAt'> & { expectedUpdatedAt?: string | null }
@@ -170,7 +170,7 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
   hasNativeSubagents: (signal: AbortSignal) => Promise<boolean>, seen: Set<MessageId>, signal: AbortSignal) {
   const activeOf = async () => (await services.delegations?.activeOf(parent)) ?? []
   const { quiescence } = services
-  return new Promise<WaitResult>((resolve, reject) => {
+  return new Promise<{ result: WaitResult; active: readonly ActiveDelegation[] }>((resolve, reject) => {
     let done = false
     let checking = 0
     let fanIn: { delivered: boolean } | undefined
@@ -202,8 +202,8 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
         if (!seats.has(toSeatId)) seats.set(toSeatId, toDisplayName)
       }
       const activeDelegations = [...seats.values()]
-      resolve({ timedOut: false, allSettled: !active.length && !question, activeDelegations, reason,
-        ...(reason === 'delegations_idle' ? { idleDelegations: activeDelegations } : {}) })
+      resolve({ active, result: { timedOut: false, allSettled: !active.length && !question, activeDelegations, reason,
+        ...(reason === 'delegations_idle' ? { idleDelegations: activeDelegations } : {}) } })
     })
     const wakingInputs = (hasOpenDelegations: boolean) => [...(agent.inbox?.nextStep ?? []), ...inserted.values()]
       .filter(message => !seen.has(message.id) && isWakingInboxMessage(message, hasOpenDelegations || fanIn !== undefined))
@@ -468,6 +468,43 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       }
     }) }
   }
+  // Read only the caller's direct edges and inbox. Never cache activity in topology or the system prefix.
+  function projectLoad(active: readonly ActiveDelegation[]) {
+    const current = activeState()
+    const children = current?.seats.filter(s => s.runId === runId && s.status === 'active' && s.parentSeatId === seatId)
+    if (!children?.length) return
+    const names = new Map<string, number>()
+    for (const child of children) names.set(child.displayName, (names.get(child.displayName) ?? 0) + 1)
+    const rows = new Map(children.map(child => [child.seatId, {
+      seat: child.displayName, ...(names.get(child.displayName)! > 1 && { seatId: child.seatId }),
+      status: scope.agents.get(child.currentSessionId as SessionId)?.status === 'running' ? 'running' : 'idle',
+      openDelegations: 0, unreadBufferedReports: 0,
+    }]))
+    const bySession = new Map(children.map(child => [child.currentSessionId, child]))
+    for (const edge of active) {
+      const child = bySession.get(edge.toSessionId)
+      if (child && child.seatId === edge.toSeatId && child.currentGeneration === edge.toGeneration)
+        rows.get(child.seatId)!.openDelegations++
+    }
+    for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
+      const { source } = message
+      if (!isBufferedReport(message) || source.kind !== 'agent-message' ||
+          !('senderSeatId' in source) || !('senderGeneration' in source) ||
+          ('causality' in source && source.causality === 'notice')) continue
+      const child = bySession.get(source.senderSessionId)
+      if (child && child.seatId === source.senderSeatId && child.currentGeneration === source.senderGeneration)
+        rows.get(child.seatId)!.unreadBufferedReports++
+    }
+    return rows
+  }
+  async function readLoad(self: FederatedSeat) {
+    if (!services.delegations) return
+    // A failed diagnostic read must not turn an acknowledged send or saved brief into a retry.
+    const active = await services.delegations.activeOf(rootBinding(self)).catch(() => undefined)
+    if (active) return projectLoad(active)
+  }
+  const loadTail = (rows: ReturnType<typeof projectLoad>) => rows && { directReportsLoad: [...rows.values()] }
+
   function liveTurn(seat: FederatedSeat) {
     const live = scope.agents.get(seat.currentSessionId as SessionId)
     if (live?.status !== 'running') return null
@@ -502,18 +539,23 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       if (receipt.status === 'not_sent') return receipt
       const accepted = receipt.status === 'confirmed'
       const notice = args.intent === 'notice' && accepted
+      const down = (args.intent === undefined || args.intent === 'assign' || args.intent === 'handoff')
+        && children.some(child => child.seatId === toSeatId)
       return { deliveryId: exec.callId, status: receipt.status, accepted,
         ...(notice && { parked: true, recipientWoken: false,
           deliveryEffect: 'queued_for_running_turn' }),
         ...(receipt.scopes && { scopes: receipt.scopes }),
         ...(receipt.scopeConflicts && { scopeConflicts: receipt.scopeConflicts }),
-        ...(receipt.externalScopeConflict && { externalScopeConflict: true }) }
+        ...(receipt.externalScopeConflict && { externalScopeConflict: true }),
+        ...(receipt.ownershipTransferState && { ownershipTransferState: receipt.ownershipTransferState }),
+        ...(down && loadTail(await readLoad(self))) }
     })
   tool('list_agents', language === 'zh'
     ? '查看当前邻域地址和用于打断的运行标记。直属下属的完成回报由宿主自动送达，无需轮询 list_agents。可用 wait_agent 等待（若可用），或结束本轮等待回报。'
     : 'Read current local addresses and interrupt stamps for active work. Completion reports from direct reports arrive automatically. Do not poll list_agents. Use wait_agent if available, or end the turn and wait for delivery.',
     async (_, { seats, self }) => {
       const n = neighborhoodWithDuties(seats, self, services.dutyOf)
+      const load = n.children.length ? await readLoad(self) : undefined
       const byId = new Map(seats.map(s => [s.seatId, s]))
       const withStatus = <T extends (typeof n.siblings)[number]>(node: T) => ({
         ...node, status: scope.agents.get(byId.get(node.seatId)!.currentSessionId as SessionId)?.status === 'running' ? 'running' : 'inactive',
@@ -523,7 +565,8 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
         siblings: n.siblings.map(withStatus),
         children: n.children.map(child => {
           const seat = byId.get(child.seatId)!
-          return { ...withStatus(child), generation: seat.currentGeneration, turn: liveTurn(seat)?.turn ?? null }
+          return { ...withStatus(child), generation: seat.currentGeneration, turn: liveTurn(seat)?.turn ?? null,
+            ...(load && { directReportsLoad: load.get(child.seatId) }) }
         }),
       }
     })
@@ -545,8 +588,9 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     async (_, { self }, exec) => {
       if (!reportedInput || reportedInput.rootCallId !== exec.rootCallId)
         reportedInput = { rootCallId: exec.rootCallId, ids: new Set() }
-      return waitForAgent(scope, agent, services, rootBinding(self), hasNativeSubagents,
+      const { result, active } = await waitForAgent(scope, agent, services, rootBinding(self), hasNativeSubagents,
         reportedInput.ids, AbortSignal.any([exec.signal, lifetime.signal]))
+      return { ...result, ...loadTail(projectLoad(active)) }
     })
   tool('team_task_create', 'Create a pending task with optional description, visible dependencies, and writeScopes listing files or directories this task owns. Address the owner by seat ID or unique display name. The board revision is optional.',
     async (args, { seats }) => {
@@ -627,7 +671,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       })
       const ownership = await services.updateOwnScopes?.(rootBinding(self), agent.session.seq, saved, ownScopes)
       services.onBriefChanged?.()
-      return { briefId: saved.briefId, hash: saved.hash, bindingRevision: saved.bindingRevision, ...ownership }
+      return { briefId: saved.briefId, hash: saved.hash, bindingRevision: saved.bindingRevision, ...ownership, ...loadTail(await readLoad(self)) }
     })
 
   tool('update_team_charter', charterWritingGuide[language],

@@ -26,6 +26,11 @@ const delegation = (seatId: 'a' | 'b'): Active[number] => ({
   toSessionId: sid(seatId), toGeneration: 1,
 })
 
+const workersLoad = (a = 0, b = 0) => ({ directReportsLoad: [
+  { seat: 'WorkerA', status: 'idle', openDelegations: a, unreadBufferedReports: 0 },
+  { seat: 'WorkerB', status: 'idle', openDelegations: b, unreadBufferedReports: 0 },
+] })
+
 function fixture() {
   const seats: FederatedSeat[] = ([
     ['lead', null, 'Lead'], ['manager', 'lead', 'Manager'],
@@ -194,7 +199,7 @@ it('short-circuits immediately with no delegation, private work or unreported in
   const { call } = testScope(services)
   const start = performance.now()
   await expect(call('wait_agent', {})).resolves.toEqual({
-    timedOut: false, allSettled: true, activeDelegations: [], reason: 'all_settled',
+    ...workersLoad(), timedOut: false, allSettled: true, activeDelegations: [], reason: 'all_settled',
   })
   expect(performance.now() - start).toBeLessThan(50)
 })
@@ -212,7 +217,7 @@ it('waits without a timer until the last delegation settles', async () => {
     expect(vi.getTimerCount()).toBe(0)
     setActive([])
     changed(0)
-    await expect(result).resolves.toEqual({ timedOut: false, allSettled: true, activeDelegations: [], reason: 'all_settled' })
+    await expect(result).resolves.toEqual({ ...workersLoad(), timedOut: false, allSettled: true, activeDelegations: [], reason: 'all_settled' })
     expect(ledgerListeners.size).toBe(0)
     expect(handlers.get('agent/inbox/inserted')?.size).toBe(0)
     expect(handlers.get('agent/disposed')?.size).toBe(0)
@@ -231,7 +236,7 @@ it('lists each active seat once in first-seen order and preserves names shared b
   expect(finished()).toBe(false)
   deliver(inbox({ kind: 'user' }))
   await expect(result).resolves.toEqual({
-    timedOut: false, allSettled: false, reason: 'input_arrived', activeDelegations: ['WorkerA', 'WorkerB', 'WorkerA'],
+    ...workersLoad(2, 1), timedOut: false, allSettled: false, reason: 'input_arrived', activeDelegations: ['WorkerA', 'WorkerB', 'WorkerA'],
   })
 })
 
@@ -243,7 +248,7 @@ it('returns all_settled when the final inbox report wakes the wait before the le
   await flush()
   setActive([])
   deliver(report({ deliveryMode: 'steer' }))
-  await expect(result).resolves.toEqual({ timedOut: false, allSettled: true, activeDelegations: [], reason: 'all_settled' })
+  await expect(result).resolves.toEqual({ ...workersLoad(), timedOut: false, allSettled: true, activeDelegations: [], reason: 'all_settled' })
   expect(ledgerListeners.size).toBe(0)
 })
 
@@ -272,7 +277,7 @@ it('keeps ordinary reports behind the Fan-In barrier until final delivery comple
   expect(finished()).toBe(false)
   expect(services.waitForDeliveries).toHaveBeenCalledExactlyOnceWith(sid('manager'))
   barrier.resolve()
-  await expect(result).resolves.toEqual({ timedOut: false, allSettled: true, activeDelegations: [], reason: 'all_settled' })
+  await expect(result).resolves.toEqual({ ...workersLoad(), timedOut: false, allSettled: true, activeDelegations: [], reason: 'all_settled' })
   expect(ledgerListeners.size).toBe(0)
   expect(handlers.get('agent/inbox/inserted')?.size).toBe(0)
 })
@@ -292,7 +297,7 @@ it.each([
   const result = call('wait_agent', {})
   deliver(input(), false)
   await expect(result).resolves.toEqual({
-    timedOut: false, allSettled: false, activeDelegations: ['WorkerA', 'WorkerB'], reason: 'input_arrived',
+    ...workersLoad(1, 1), timedOut: false, allSettled: false, activeDelegations: ['WorkerA', 'WorkerB'], reason: 'input_arrived',
   })
   expect(ledgerListeners.size).toBe(0)
   expect(handlers.get('agent/inbox/inserted')?.size).toBe(0)
@@ -313,7 +318,7 @@ it.each([
   expect(finished()).toBe(false)
   deliver(interrupt(), nextStep)
   await expect(result).resolves.toEqual({
-    timedOut: false, allSettled: false, activeDelegations: ['WorkerA'], reason: 'input_arrived',
+    ...workersLoad(1), timedOut: false, allSettled: false, activeDelegations: ['WorkerA'], reason: 'input_arrived',
   })
 })
 
@@ -446,6 +451,63 @@ it('projects visible task owners by name, uses subtree authority and supports wr
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+it('projects current-generation reports only on downward dispatch, with stable IDs for duplicate names', async () => {
+  const { services, seat, setActive } = fixture()
+  const { call, nextStep, children } = testScope(services)
+  seat('a').displayName = seat('b').displayName = 'Peer'
+  setActive([delegation('b'), { ...delegation('a'), toGeneration: 0 }])
+  children.set(sid('a'), { status: 'running' })
+  const from = { senderSeatId: 'a', senderSessionId: sid('a'), senderGeneration: 1 }
+  nextStep.push(report(from), report({ ...from, senderGeneration: 0 }), report({ ...from, senderSeatId: 'hidden' }),
+    report({ ...from, deliveryKind: 'direct', intent: 'question' }), report({ ...from, causality: 'notice' }))
+  const expected = [
+    { seat: 'Peer', seatId: 'a', status: 'running', openDelegations: 0, unreadBufferedReports: 1 },
+    { seat: 'Peer', seatId: 'b', status: 'idle', openDelegations: 1, unreadBufferedReports: 0 },
+  ]
+  const send = (agent: string, intent?: string) => call('send_message', { agent, message: 'Scope', intent })
+  for (const intent of [undefined, 'assign', 'handoff']) {
+    const receipt = await send('a', intent)
+    expect(receipt).toHaveProperty('directReportsLoad', expected)
+  }
+  for (const intent of ['question', 'notice']) expect(await send('a', intent)).not.toHaveProperty('directReportsLoad')
+  expect(await send('lead', 'question')).not.toHaveProperty('directReportsLoad')
+  expect(await call('list_agents', {})).toMatchObject({ children: expected.map(directReportsLoad => ({ directReportsLoad })) })
+  const leaf = testScope(services, 'b')
+  expect(JSON.stringify(await leaf.call('list_agents', {}))).not.toContain('directReportsLoad')
+  expect(await leaf.call('send_message', { agent: 'a', message: 'Peer', intent: 'handoff' })).not.toHaveProperty('directReportsLoad')
+})
+
+it('replays Jedi D K receiving A’s report: a stopped gate, buffered delivery and consumed result are distinct', async () => {
+  const { services, seat, setActive } = fixture()
+  seat('manager').displayName = 'K'
+  seat('a').displayName = 'A'
+  seat('b').status = 'archived'
+  const { call, nextStep } = testScope(services)
+  const check = async (openDelegations: number, unreadBufferedReports: number) => {
+    expect(await call('list_agents', {})).toMatchObject({ children: [
+      { directReportsLoad: { seat: 'A', status: 'idle', openDelegations, unreadBufferedReports } },
+    ] })
+  }
+  // K@36 and K@78 both reached A before its single turn/end at A@93.
+  const first = { ...delegation('a'), id: 'K36', toDisplayName: 'A' }
+  setActive([first])
+  await check(1, 0)
+  setActive([first, { ...first, id: 'K78', scopes: ['jedi/inference/finder.py'] }])
+  await check(2, 0)
+  setActive([])
+  nextStep.push(report({ senderSessionId: sid('a'), senderSeatId: 'a', senderGeneration: 1 }))
+  await check(0, 1)
+  nextStep.shift()
+  await check(0, 0)
+  expect(await call('wait_agent', {})).toHaveProperty('directReportsLoad', [
+    { seat: 'A', status: 'idle', openDelegations: 0, unreadBufferedReports: 0 },
+  ])
+  seat('a').status = 'archived'
+  seat('manager').status = 'archived'
+  const solo = testScope(services, 'lead')
+  expect(await solo.call('list_agents', {})).toEqual({ parent: null, siblings: [], children: [] })
+})
+
 type Quiescence = NonNullable<FederatedToolServices['quiescence']>
 function idleSubtree(services: FederatedToolServices) {
   const listeners = new Set<Parameters<Quiescence['onActivity']>[0]>()
@@ -483,7 +545,7 @@ it('returns only deduplicated direct names after two stable idle snapshots', asy
     expect(finished()).toBe(false)
     await vi.advanceTimersByTimeAsync(500)
     await expect(result).resolves.toEqual({
-      reason: 'delegations_idle', timedOut: false, allSettled: false, activeDelegations: ['WorkerA'], idleDelegations: ['WorkerA'],
+      reason: 'delegations_idle', ...workersLoad(2), timedOut: false, allSettled: false, activeDelegations: ['WorkerA'], idleDelegations: ['WorkerA'],
     })
     expect(snapshot).toHaveBeenCalledTimes(2)
     expect(listeners.size).toBe(0)

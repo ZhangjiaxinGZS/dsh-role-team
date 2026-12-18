@@ -928,29 +928,31 @@ it('projects only one direct branch and caller labels in a four-level chain, inc
   const send = await scopedSend('hidden-manager', 'hidden-worker', 'three', ['a/b/secret'])
   expect(send).not.toHaveProperty('scopeConflicts')
   expect(await claimScope('root', ['./a\\b/', 'a/b', '  '])).toEqual({
-    ownScopes: ['a/b'], subtreeScopeConflicts: [{ childSeat: 'a', scopes: ['a/b'] }],
+    ownershipTransferState: 'pending_release', ownScopes: ['a/b'], subtreeScopeConflicts: [{ childSeat: 'a', scopes: ['a/b'] }],
   })
   expect(await claimScope('root', ['.'])).toEqual({
-    ownScopes: ['.'], subtreeScopeConflicts: [{ childSeat: 'a', scopes: ['.'] }],
+    ownershipTransferState: 'pending_release', ownScopes: ['.'], subtreeScopeConflicts: [{ childSeat: 'a', scopes: ['.'] }],
   })
   restart()
   const reverse = await scopedSend('hidden-manager', 'hidden-worker', 'four', ['doc-23'])
   expect(reverse).toMatchObject({ status: 'confirmed', externalScopeConflict: true })
   expect(reverse).not.toHaveProperty('scopeConflicts')
   expect(await claimScope('root', [])).toEqual({ ownScopes: [] })
-  expect(await scopedSend('hidden-manager', 'hidden-worker', 'five', ['doc-23'])).not.toHaveProperty('externalScopeConflict')
+  const clean = await scopedSend('hidden-manager', 'hidden-worker', 'five', ['doc-23'])
+  expect(clean).not.toHaveProperty('externalScopeConflict')
+  expect(clean).not.toHaveProperty('ownershipTransferState')
 })
 
 it('serializes concurrent personal claims, masks hidden branches and disambiguates local names', async () => {
   const [first, second] = await Promise.all([claimScope('a', ['doc']), claimScope('b', ['doc/part'])])
   expect(first).toEqual({ ownScopes: ['doc'] })
-  expect(second).toEqual({ ownScopes: ['doc/part'], scopeConflicts: ['a'] })
+  expect(second).toEqual({ ownershipTransferState: 'pending_release', ownScopes: ['doc/part'], scopeConflicts: ['a'] })
   team.push(seat('secret', 'x'))
   expect(await claimScope('x', ['doc/part'])).toEqual({
-    ownScopes: ['doc/part'], scopeConflicts: ['a'], externalScopeConflict: true,
+    ownershipTransferState: 'pending_release', ownScopes: ['doc/part'], scopeConflicts: ['a'], externalScopeConflict: true,
   })
   for (const row of team.filter(s => s.parentSeatId === 'root')) row.displayName = 'Team'
-  expect(await claimScope('root', ['doc'])).toEqual({ ownScopes: ['doc'], subtreeScopeConflicts: [
+  expect(await claimScope('root', ['doc'])).toEqual({ ownershipTransferState: 'pending_release', ownScopes: ['doc'], subtreeScopeConflicts: [
     { childSeat: 'Team', childSeatId: 'a', scopes: ['doc'] },
     { childSeat: 'Team', childSeatId: 'b', scopes: ['doc'] },
   ] })
@@ -989,6 +991,7 @@ it.each(['reset', 'remove', 'shrink', 'archive', 'archive-run'])('prunes claims 
   const original = structuredClone(team)
   await claimScope('a', ['doc'])
   await scopedSend('a', 'x', 'open', ['src'])
+  expect(await claimScope('b', ['doc', 'src'])).toHaveProperty('ownershipTransferState', 'pending_release')
   if (action === 'reset') Object.assign(team[1], { currentGeneration: 2, currentSessionId: 'replacement' })
   if (action === 'remove') team[1].status = 'archived'
   if (action === 'shrink') team = team.slice(0, 1)
@@ -998,6 +1001,34 @@ it.each(['reset', 'remove', 'shrink', 'archive', 'archive-run'])('prunes claims 
   team = original
   restart()
   expect(await ownership('a')).toEqual({ ownScopes: [], active: [] })
+  expect(await claimScope('b', ['doc', 'src'])).toEqual({ ownScopes: ['doc', 'src'] })
+})
+
+it('keeps Commit0 C main.py pending across retries and a new narrower assignment until E1 settles', async () => {
+  team = [seat('R', null), seat('I', 'R'), seat('T', 'R'), seat('E1', 'I'), seat('G', 'T')]
+  // Commit0 C delivery records, with private text replaced. The unscoped T@94 cannot itself warn.
+  await scopedSend('I', 'E1', 'I45', modules('cli', 'main'))
+  const assign = (id: string) => scopedSend('T', 'G', id, modules('main'))
+  const check = (receipt: unknown) => {
+    expect(receipt).toMatchObject({ status: 'confirmed', ownershipTransferState: 'pending_release', externalScopeConflict: true })
+    expect(JSON.stringify(receipt)).not.toContain('E1')
+  }
+  for (const receipt of await Promise.all([assign('T49'), assign('T49')])) check(receipt)
+  restart()
+  await scopedSend('I', 'E1', 'I96', modules('cli'))
+  expect(await scopedSend('T', 'G', 'T94')).not.toHaveProperty('ownershipTransferState')
+  check(await assign('T49'))
+  for (const deliveryId of ['E1@89', 'E1@96']) {
+    await bus.send(message('I', { from: binding('E1'), intent: 'question', deliveryId }))
+    check(await assign('T49'))
+  }
+  expect(await settle('E1', [start(), ev('user/message', 2, inbound('E1')), assistant(164, [text('Done.')])],
+    end('completed', 165))).toMatchObject({ closedDelegations: ['I45', 'I96'] })
+  const released = await assign('T49')
+  expect(calls.filter(c => c.id === binding('G').sessionId)).toHaveLength(2)
+  expect(await assign('after')).not.toHaveProperty('ownershipTransferState')
+  expect(released).not.toHaveProperty('ownershipTransferState')
+  expect(released).not.toHaveProperty('externalScopeConflict')
 })
 
 // Replay the order and scope sets of Commit0 v6, with no model or private conversation content.
@@ -1016,7 +1047,7 @@ it.each(['D', 'C'])('replays v6 %s ownership ordering and permits the settled ZI
     await scopedSend('I', 'F', 'I38', modules('prompt', 'replay'))
     await scopedSend('T', 'A', 'T36', modules('repository', 'vcs', 'zipfile', 'find'))
     await scopedSend('T', 'G', 'T38', modules('generate', 'environment', 'hooks', 'extensions'))
-    expect(await claimScope('R', remaining, 48)).toEqual({ ownScopes: remaining, subtreeScopeConflicts: [
+    expect(await claimScope('R', remaining, 48)).toEqual({ ownershipTransferState: 'pending_release', ownScopes: remaining, subtreeScopeConflicts: [
       { childSeat: 'I', scopes: modules('replay') },
       { childSeat: 'T', scopes: modules('environment', 'extensions', 'find') },
     ] })

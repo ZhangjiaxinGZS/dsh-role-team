@@ -1765,6 +1765,7 @@ it.each(['human followup', 'child question'] as const)('keeps a real wait open f
     else releaseDelegate.resolve()
     await vi.waitFor(() => expect(hostWaitResults(a)).toEqual([{
       reason: 'input_arrived', allSettled: false, activeDelegations: ['Delegate'], timedOut: false,
+      directReportsLoad: [{ seat: 'Delegate', status: 'running', openDelegations: 1, unreadBufferedReports: 0 }],
     }]))
     if (interrupt === 'human followup') expect(delegate.status).toBe('running')
     await run
@@ -1854,6 +1855,10 @@ it('interrupts a real wait with human input while a question and handoff for the
     await run
     expect(hostWaitResults(chief)).toEqual([{
       allSettled: false, activeDelegations: ['Operator A'], timedOut: false, reason: 'input_arrived',
+      directReportsLoad: [
+        { seat: 'Operator A', status: 'running', openDelegations: 2, unreadBufferedReports: 0 },
+        { seat: 'Operator B', status: 'idle', openDelegations: 0, unreadBufferedReports: 0 },
+      ],
     }])
     expect(a.status).toBe('running')
     expect(hostContext(chief)).toContain('Pause to answer this now.')
@@ -2420,7 +2425,10 @@ it('detects three-level idle delegations without parking idle notices, including
   expect((await hostTool(manager, hostMessage('Delegate', 'Noted.', 'notice'))).value).toMatchObject({ accepted: false, reason: 'recipient_idle' })
   expect((await hostTool(chief, hostMessage('Operator A', 'No new work.', 'notice'))).value).toMatchObject({ accepted: false, reason: 'recipient_idle' })
   expect(chief.inbox.nextStep).toEqual([])
-  await expect(wait.result).resolves.toEqual(idleResult('Operator A'))
+  await expect(wait.result).resolves.toEqual({ ...idleResult('Operator A'), directReportsLoad: [
+    { seat: 'Operator A', status: 'idle', openDelegations: 1, unreadBufferedReports: 0 },
+    { seat: 'Operator B', status: 'idle', openDelegations: 0, unreadBufferedReports: 0 },
+  ] })
   expect(model.requests).toHaveLength(steps)
   expect((await settlement.openSubtreeOf(parent)).edgeIds.size).toBe(2)
   for (const seat of [manager, leaf]) {
@@ -2902,6 +2910,12 @@ it.each([
       ownScopes: ['src/glue'], activeDelegations: [{ name: 'Worker', count: 2, scopes: ['src/lib'] }],
     })
     expect(state).toContain('Buffered reports pending: no')
+    expect(state).not.toContain('directReportsLoad')
+    expect((await hostTool(agent, { name: 'list_agents' })).value).toMatchObject({
+      children: expect.arrayContaining([expect.objectContaining({
+        directReportsLoad: { seat: 'Worker', status: 'idle', openDelegations: 2, unreadBufferedReports: 0 },
+      })]),
+    })
     const recovery = latest().find(m => m.source?.kind === 'team-experience-recovery')!
     expect(hostText(recovery.content)).toContain('role-exp-old')
     expect(hostText(recovery.content)).not.toContain('Historical SOP content')
@@ -2942,7 +2956,8 @@ it('returns soft warnings on real scoped sends and releases ownership after a fi
   const first = await assign()
   expect(first.value).toMatchObject({ accepted: true, status: 'confirmed', scopeConflicts: ['Worker'] })
   expect(hostText(first.content)).toContain('scopeConflicts')
-  expect(first.value).toMatchObject({ scopes: ['docs/one'] })
+  expect(first.value).toMatchObject({ scopes: ['docs/one'], ownershipTransferState: 'pending_release' })
+  expect(hostText(first.content)).toContain('directReportsLoad')
   await hostAgent(team, 'sibling').whenIdle()
   await settlement.flush()
   const assignment = hostAgent(team, 'sibling').session.ownEvents().find(e =>
@@ -2950,9 +2965,15 @@ it('returns soft warnings on real scoped sends and releases ownership after a fi
   expect(assignment).toMatchObject({ data: { source: { scopes: ['docs/one'] },
     content: [{ type: 'text', text: expect.stringContaining('["docs/one"]') }] } })
   expect(manager.inbox.nextStep).toHaveLength(1)
+  expect((await hostTool(manager, { name: 'list_agents' })).value).toMatchObject({ children: expect.arrayContaining([
+    expect.objectContaining({ directReportsLoad: { seat: 'Worker', status: 'idle', openDelegations: 1, unreadBufferedReports: 0 } }),
+    expect.objectContaining({ directReportsLoad: { seat: 'Sibling', status: 'idle', openDelegations: 0, unreadBufferedReports: 1 } }),
+  ]) })
   expect((await hostTool(worker, hostMessage('Manager', 'Chapter ready.', 'report'))).isError).toBeFalsy()
   await manager.whenIdle()
-  expect((await assign()).value).not.toHaveProperty('scopeConflicts')
+  const clean = await assign()
+  expect(clean.value).not.toHaveProperty('scopeConflicts')
+  expect(clean.value).not.toHaveProperty('ownershipTransferState')
   await hostAgent(team, 'sibling').whenIdle()
   await settlement.flush()
   await manager.whenIdle()
@@ -3013,10 +3034,12 @@ it.each(['delegate', 'balanced', 'custom'] as const)('persists and clears scoped
   expect((await write(lead, 'Stale', [], 'wrong-hash')).isError).toBe(true)
   expect((await write(lead, 'Updated')).value).toMatchObject({ ownScopes: ['doc'] })
   expect((await write(manager, 'Own appendix', ['doc/a'])).value).toMatchObject({
-    ownScopes: ['doc/a'], scopeConflicts: ['Chief'],
+    ownScopes: ['doc/a'], scopeConflicts: ['Chief'], ownershipTransferState: 'pending_release',
   })
   expect((await write(lead, 'Confirm')).value).toMatchObject({
     ownScopes: ['doc'], subtreeScopeConflicts: [{ childSeat: 'Manager', scopes: ['doc'] }],
+    ownershipTransferState: 'pending_release',
+    directReportsLoad: [{ seat: 'Manager', status: 'idle', openDelegations: 0, unreadBufferedReports: 0 }],
   })
   expect((await write(lead, 'Hand over', [])).value).toMatchObject({ ownScopes: [] })
   expect((await write(lead, 'Hand over')).value).toMatchObject({ ownScopes: [] })

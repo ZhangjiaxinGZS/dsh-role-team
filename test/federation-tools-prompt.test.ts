@@ -975,6 +975,29 @@ it.each(['zh', 'en'] as const)('limits charter and group brief writes to substan
   for (const part of optional) expect(descriptions.get('update_scoped_brief')).toContain(part)
 })
 
+it.each(['zh', 'en'] as const)('prioritizes SOP gates over routine progress and matches capacity to duties (%s)', locale => {
+  const safety = locale === 'zh'
+    ? ['角色 SOP 优先', '审批、首样确认、写前核验最新状态及独立合规复核', '真实跨支阻塞或范围冲突', '立即向直属上级发 question',
+      '禁止用上行 question 报进度', '无新事实或待决项不重复转述', '仅可只读准备', '旧委派结单', '用户显式覆盖']
+    : ['role SOPs take priority', 'approvals, first-sample sign-off, fresh pre-write checks and independent compliance reviews',
+      'actual cross-branch blockers or scope conflicts', 'immediately send a question', 'Never use upward questions for progress',
+      'without new facts or decisions needed', 'only prepare read-only', 'old delegation closes', 'user explicitly overrides']
+  const scheduling = locale === 'zh'
+    ? ['自领 ownScopes 或给忙席叠派前', '职责匹配', '勿为用空闲席而错派专岗', '待审批或待决', '次级阻塞记入 update_scoped_brief']
+    : ['Before claiming ownScopes or stacking work', 'matching duties', 'Never misassign specialist work',
+      'awaiting approval or a decision', 'verified deferred blockers as todos in update_scoped_brief']
+  for (const policy of [{ mode: 'delegate' }, { mode: 'balanced' }, { mode: 'custom', customText: 'audit' }] as const) {
+    for (const seat of ['leader', 'supervisor', 'member'] as const) {
+      const { text } = federatedPolicyRules(policy, locale, seat)
+      for (const phrase of [...safety, 'pending_release']) expect(text).toContain(phrase)
+      if (seat === 'member') expect(text).not.toContain('directReportsLoad')
+      else for (const phrase of [...scheduling, 'directReportsLoad', 'openDelegations>0', 'unreadBufferedReports'])
+        expect(text).toContain(phrase)
+    }
+  }
+  expect(buildStaticSeatPrefix(role, 'R', locale)).not.toMatch(/directReportsLoad|pending_release/)
+})
+
 function setReportingLines(lines: Record<string, string[]>) {
   const seat = (seatId: string, parentSeatId: string | null) => ({ runId, seatId, displayName: seatId, parentSeatId,
     roleId: null, currentGeneration: 1, currentSessionId: sid(seatId) })
@@ -994,7 +1017,8 @@ it.each<{ arm: string; lines: Record<string, string[]>; viewers: string[]; super
   const create = await host()
   for (const viewer of viewers) {
     const agent = await create(viewer)
-    install(agent, viewer)
+    installFederatedTools(agent, runId, viewer, { topology, briefs, tasks, send, schedules: scheduleServices(),
+      delegations: { activeOf: async () => [], onChanged: () => () => {} } })
     const block = planTopologySuffix(null, snapshot(), viewer, 'en').notice?.content[0]
     if (block?.type !== 'text') throw new Error('Missing topology')
     expect(block.text).toContain('assign work directly to independent workers')
@@ -1005,6 +1029,7 @@ it.each<{ arm: string; lines: Record<string, string[]>; viewers: string[]; super
     const roster = (await call(agent, 'list_agents')).value as { children: { seatId: string }[] }
     expect(roster.children.toSorted((a, b) => a.seatId.localeCompare(b.seatId))).toEqual(children.map(({ name, ...fields }) => ({
       seatId: name, displayName: name, ...fields, status: 'inactive', generation: 1, turn: null,
+      directReportsLoad: { seat: name, status: 'idle', openDelegations: 0, unreadBufferedReports: 0 },
     })))
   }
 })
@@ -1012,7 +1037,11 @@ it.each<{ arm: string; lines: Record<string, string[]>; viewers: string[]; super
 it('refreshes the parent at pre-step only when a direct child gains its first report or loses its last', async () => {
   await setReportingLines({ R: ['I'] })
   const create = await host(), lead = await create('R')
-  install(lead, 'R')
+  let open = false
+  installFederatedTools(lead, runId, 'R', { topology, briefs, tasks, send, schedules: scheduleServices(),
+    delegations: { activeOf: async () => open ? [
+      { id: 'edge', toSeatId: 'I', toDisplayName: 'I', toGeneration: 1, toSessionId: sid('I') },
+    ] : [], onChanged: () => () => {} } })
   await installFederatedPrompt(lead, runId, 'R', role, 'zh', topology, briefs)
   const check = async (canDelegate: boolean, count: number) => {
     await human(lead)
@@ -1026,11 +1055,15 @@ it('refreshes the parent at pre-step only when a direct child gains its first re
       children: [{ name: 'I', duty: '', canDelegate }], parent: null, siblings: [], self: { name: 'R', duty: '' },
     })
     expect((await call(lead, 'list_agents')).value).toEqual({ parent: null, siblings: [], children: [
-      { seatId: 'I', displayName: 'I', duty: '', canDelegate, status: 'inactive', generation: 1, turn: null },
+      { seatId: 'I', displayName: 'I', duty: '', canDelegate, status: 'inactive', generation: 1, turn: null,
+        directReportsLoad: { seat: 'I', status: 'idle', openDelegations: Number(open), unreadBufferedReports: 0 } },
     ] })
     return source.cursor.neighborhoodHash
   }
   const leaf = await check(false, 1)
+  open = true
+  expect(await check(false, 1)).toBe(leaf)
+  open = false
   await setReportingLines({ R: ['I'], I: ['Secret1'] })
   const manager = await check(true, 2)
   expect(manager).not.toBe(leaf)

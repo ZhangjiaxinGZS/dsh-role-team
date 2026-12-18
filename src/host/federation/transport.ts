@@ -45,7 +45,11 @@ export function queueByKey<T>(queues: Map<string, Promise<unknown>>, key: string
   return current
 }
 
-export type ScopeWarnings = { scopeConflicts?: string[]; externalScopeConflict?: true }
+export type ScopeWarnings = {
+  scopeConflicts?: string[]
+  externalScopeConflict?: true
+  ownershipTransferState?: 'pending_release'
+}
 
 export type IdleNotice = {
   accepted: false; status: 'not_sent'; reason: 'recipient_idle'; recipientWoken: false; guidance: string
