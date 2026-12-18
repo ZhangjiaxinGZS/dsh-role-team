@@ -21,7 +21,7 @@
 
 ---
 
-## 2. 协作理论模型：四条第一性公式与实测标定
+## 2. 协作理论模型：五条第一性公式与实测标定
 
 ### 公式 1：多 Agent 协作总成本守恒式
 
@@ -62,11 +62,26 @@ $$\text{Seat State} = \underbrace{\text{Control Plane（宿主托管 · 压缩�
 
 - **公理**：任何“被压缩摘要抹掉就会导致下一步犯错（重复派单、撞写文件、遗漏业务 SOP 步骤、忘了下属阻塞）”的协作状态，都不允许只存在于聊天记录中，必须由宿主在 `Control Plane` 持久化并在压缩后按需重建投影。
 
+### 公式 5：分布式归属与视图对称律（由 `v6` 3/4 层复验补齐）
+
+公式 4 仅覆盖“单席跨时间（压缩/重启）”的状态不丢失；在**并发执行 + 邻域隔离 + 共享可写资源**的多层组织中，跨席位空间与因果一致性还必须满足三条子公理：
+
+1. **契约双向对称公理（Symmetric Contract View）**：
+   $$\forall e = (u \xrightarrow{\text{assign/handoff}} v,\; S,\; \text{rev}):\quad \text{View}_u(e) \equiv \text{View}_v(e)$$
+   发送方在一条边上登记的任何结构化范围（`scopes`）与约束版本，必须如实呈现在接收方收件内容中，严禁出现“发方以为划了 5+5、收方完全看不见”的单向盲写。
+2. **单一归属账本与三态公理（Single Ownership Ledger · 3-State Machine）**：
+   $$\text{State}(r) \in \big\{\,\underbrace{\text{Unknown（未核实）}}_{\neq\;\text{Unclaimed!}},\;\; \text{Claimed}(\text{seat}, \text{gen}, \text{rev}),\;\; \text{Released}\,\big\}$$
+   - 在邻域隔离的多层树里，“上级首次派单未列出某项”只表示 **`Unknown`**，绝不等于全树无人认领；
+   - **消灭账外特权通道**：管理者自领（`ownScopes`）与子委派（`assign/handoff scopes`）必须查同一本宿主归属账本；
+   - **严格区分两种祖先-后代重叠**：祖先向后代合法细分下派（`R→T→G`）为 0 告警；但**祖先自领（`ownScopes`）与下级活跃委派重叠**（无论先子派后自领，还是先自领后子派）均属于真实冲突，绝不能被“祖先委派排除规则”误放行。
+3. **乐观版本与局部止损公理（Bounded Causal Convergence）**：
+   在异步并发下不靠全树大锁同步；发现版本或归属冲突时仅暂停/纠偏受影响的重叠项，无关分支保持并行。
+
 ---
 
-## 3. 用数据说话：五项核心机制的数据裁决
+## 3. 用数据说话：六项核心机制的数据裁决
 
-以下 5 项决策均直接由 `v4` / `v5` 全量日志给出结论，拒绝拍脑袋折中，并逐项通过三标尺核验。
+以下 6 项决策均直接由 `v4` / `v5` / `v6` 全量日志给出结论，拒绝拍脑袋折中，并逐项通过三标尺核验。
 
 ---
 
@@ -189,20 +204,53 @@ $$\text{Seat State} = \underbrace{\text{Control Plane（宿主托管 · 压缩�
   1. **客观边界合法结案**：当成员明确汇报工具/沙箱/账号权限/外部依赖等客观不可达限制，且已在允许范围内完成最大验证，**上级必须认可该限制并结案向用户如实披露**，严禁反复施压返工；
   2. **红线禁令**：**严禁为了凑验证证据而临时修改生产代码/线上配置/正式交付物插入探针**；
   3. **低耦合轻路由**：当任务各子项彼此独立（$\kappa \approx 0$）时，中层仅做一次性分发与汇总，不做逐项预防性复核；
-  4. **Player-Coach 合法化**：管理席不抢已有专责归属的工作，但可在声明唯一归属后承担跨组胶水或无人认领的公共模块。
+  4. **Player-Coach 合法化（限定中层与有依据补位）**：中层小组主管在不抢已有专责归属的前提下，核实未重叠并显式登记归属后可承担跨组胶水或无人认领公共模块；`L0` 总队长默认只协调派发，仅在无匹配专责、下属尝试受阻或显式交回后自领兜底。
+
+---
+
+### 决策 6：双向透传 `scopes`、统一自领归属账本与 10 类极端边界工况兜底（`v7`）
+
+#### 实测数据证据（`v6` Commit0 `C` 与 `D` 专项取证）
+
+- `v6` 3 层 `C`（`R@45` 写 7 次）与 4 层 `D`（`R@50` 对同 6 模块写 16 次 + 后期 `zipfile.py` 1 次）**100% 复现**总队长单方自留 6 模块，而 `v6 B`（可见全员 12 席）与 `v5 D`（先问再分）均为 `R = 0` 写。
+- 根因并非单一提示词或第四层独有，而是三环耦合：① `R@34/36` 传给 `I/T` 的 5+5 `scopes` 未进入 `I/T@15` 收件正文；② `I/T@36/38` 在 +25s 已把 `find/environment/extensions/replay/log` 派出，而 `R@50` 在 +27.3s 通过 `update_scoped_brief` 自由文本自留完全绕过 `settlement` 归属账本（0 冲突提示）；③ 策略未区分“未列举 ≠ 子树已接 ≠ 确认无主”。
+
+#### 机制修法（3 步协同）
+
+1. **派单 `scopes` 双向透传**：`send_message(assign/handoff)` 携带非空 `scopes` 时，一并渲染进收件人可读头/正文与结构化 `source`（标明未列举不等于排除或自动归属他人）；不传 `scopes` 100% 保持原样。
+2. **统一自领与子委派归属账本**：`update_scoped_brief` 增加可选 `ownScopes?: string[]`（传 `undefined` 保持原自领不变，显式传 `[]` 清空，回执返回当前生效 `ownScopes`），持久化于宿主归属账本并与 `activeDelegations` 双向互检：
+   - 管理者自领撞上直属子树内孙席占用 → 仅返 `subtreeScopeConflicts: [{ childSeat, scopes }]`（绝不泄漏隐藏孙席名）；撞上其他隐藏分支 → 仅返 `externalScopeConflict: true`；
+   - 子席派单撞上上级自领（`ownScopes`）→ 必须报冲突（不可按“祖先委派细分”误排除！）。
+3. **“未知先核实、无主需证据”**：`L0` 与中层职责分层，明确首次派单未列举为 `Unknown` 而非无主；保留合法补位（旧委派结单交回后 0 冲突自领）与非代码通用性。
+
+#### 10 类极端边界工况防呆矩阵
+
+| 极端工况 | 系统不变式与防呆设计 |
+|---|---|
+| **1. 单人团队（仅 `L0` 1 人，`children = []`）** | `hasReports === false` 时不挂载 `update_scoped_brief`、不注入团队委派策略与“先问直属”约束，零干扰退化为纯单 Agent；若团队中途动态缩编至 1 人，撤席时自动清空所有残留派单与 `ownScopes`。 |
+| **2. 1+1 极简团队 / 极窄 4 层单链（无同级）** | `siblings = []` 正常工作；单链 4 层 `A→B→C→D` 中 `A` 细分下派 0 误报，`A` 自领撞上 `D` 时只向 `A` 投影直属 `B` 的 `subtreeScopeConflicts`，严守邻域隔离。 |
+| **3. 全员不匹配 / 纯总队长交付 / `balanced` & `custom` 模式** | `balanced`、`custom` 模式、简单单步任务与用户显式指定总队长执行不受“禁止自领”硬卡死；仅在 `delegate` 模式下要求对可能落入直属领域的未列余项先核实。 |
+| **4. 混用 `scopes` / 路径粒度差异 / 粗粒度根目录** | 路径归一化（去前导 `./`、统一 `/`、去尾 `/`、去重）；不传 `scopes` 零假冲突；祖先给目录 `a/`、后代给 `a/b.py` 0 误报；自领 `.` 立刻命中所有活跃子委派并弹出 `subtreeScopeConflicts`。 |
+| **5. 连续改简报 + 异步 Fan-In 生命周期（防过早释放与跨天僵尸锁）** | `update_scoped_brief` 省略 `ownScopes` 时保留当前自领，显式传 `[]` 或清空简报时释放；`turn/end` 时若本席位**已无活跃子委派且无未结父委派（彻底收尾回到空闲）**自动释放 `ownScopes`，若仍有未结委派（异步 Fan-In 等待期）则保持存活；换代（`generation+1`）/撤席/归档立即释放。 |
+| **6. 压缩恢复 + 崩溃重启 + 定时任务唤醒** | `ownScopes` 持久化于 federation store（非纯内存），压缩后与 `activeDelegations` 一并重建进 `team-delegation-state`；已收尾任务自动清空，不污染次日定时任务。 |
+| **7. 同名席位（如两个直属都叫“开发”）** | `scopeConflicts` 与 `subtreeScopeConflicts` 遇同名席位时按既有邻域规则附带唯一 `seatId`，避免歧义。 |
+| **8. 叶席权限边界** | 叶席无 `update_scoped_brief`，无法越权登记 `ownScopes`；叶席同级 `handoff` 带 `scopes` 正常纳入归属账本。 |
+| **9. 双向冲突对称性（先子派后自领 vs 先自领后子派）** | 先子派后自领触发 `subtreeScopeConflicts`；先自领后子派触发对上级自领的冲突告警（绝不被祖先委派排除规则误放行）。 |
+| **10. 用户直接插话改向 + 并发双认领 / 幂等重试** | 全程软告警不硬拦截（保障用户直聊任意席位最高优先级）；同 `deliveryId` 重试严格幂等；并发双认领按账本串行队列顺序裁决。 |
 
 ---
 
 ## 4. 演进回归验证清单（未来改动的硬验收门禁）
 
-后续落地上述机制改动（如规划 `v6`）时，每项必须通过对应的自动化单测与隔离实测验收，不再靠主观体感判断：
+后续落地上述机制改动（`v6` / `v7`）时，每项必须通过对应的自动化单测与隔离实测验收，不再靠主观体感判断：
 
 | 验证维度 | 核心验收门禁（对应三标尺） |
 |---|---|
 | **`notice` 空闲拒发** | ① `running` 席位收到 `notice` 保持 100% 送达不唤醒；② `idle` 席位返回 `accepted: false, reason: 'recipient_idle'`，会话结束时 `canceled` 死信数 = **0**；③ 上行 `notice` 仍 100% 拒绝。 |
 | **上行协同保真** | 保持四原语不变；`Commit0 D` 同类强耦合场景跨分支阻塞仍可实时经 `question` 唤醒路由，不退化为二轮串行返工。 |
-| **主路径 `scopes` 防撞** | ① 不传 `scopes` 与旧行为 100% 兼容；② `assign`/`handoff` 传入重叠 `scopes` 时当场返回 `scopeConflicts`（含当前持有席位），但不硬阻断发送；③ 结单/撤销后 `scopes` 自动释放，不产生残留假冲突。 |
-| **压缩免疫控制面** | 构造真实触发 `compaction/summary` 的集成测试：① 压缩后下一 `pre-step` 自动恢复 `topology` + `policy` + `briefs` + **跨回合未结的活跃委派与 `scopes` 快照**；② **跨回合**加载过且被压缩驱逐的 `role-exp-*` 卡必触发 1～2 行显式驱逐告知（重新调用 `skill` 后清除告知）；**同轮中途**被驱逐的小卡按预算直注，历史旧任务大卡不塞全文；③ `CONTEXT_WINDOW_EXCEEDED` 溢出重试覆盖全席。 |
+| **主路径 `scopes` 防撞与双向透传** | ① 不传 `scopes` 与旧行为 100% 兼容；② `assign`/`handoff` 携带的 `scopes` 完整呈现在收件人内容与 `source`；③ 跨分支重叠返回 `scopeConflicts`/`externalScopeConflict`，祖先细分下派 0 误报，结单/撤销自动释放。 |
+| **统一自领账本与 10 类极端工况** | ① `update_scoped_brief({ ownScopes })` 与活跃委派双向互检（先子派后自领弹 `subtreeScopeConflicts` 不漏孙席名；先自领后子派不被祖先规则误放行）；② 覆盖单人团队、动态缩编至 1 人、1+1/单链 4 层、异步 Fan-In 存活与完全收尾自动释放、换代/重启/压缩恢复、同名席位、`balanced` 模式、`v6 C/D` 真实开局事件回放。 |
+| **压缩免疫控制面** | 构造真实触发 `compaction/summary` 的集成测试：① 压缩后下一 `pre-step` 自动恢复 `topology` + `policy` + `briefs` + **跨回合未结的活跃委派与 `ownScopes`/`scopes` 快照**；② **跨回合**加载过且被压缩驱逐的 `role-exp-*` 卡必触发 1～2 行显式驱逐告知（重新调用 `skill` 后清除告知）；**同轮中途**被驱逐的小卡按预算直注，历史旧任务大卡不塞全文；③ `CONTEXT_WINDOW_EXCEEDED` 溢出重试覆盖全席。 |
 | **全层级止损与防污染** | 在 `SWE12 C` 同类只读测试沙箱场景下：总队长与中层在收到明确沙箱只读说明后停止无反例二次 `assign`/`question`；**0 次**临时修改生产文件插探针；团队墙钟与二轮返工税相对 `v5 C-clean` 显著下降且不损失通过率。 |
 
 ---
@@ -211,5 +259,7 @@ $$\text{Seat State} = \underbrace{\text{Control Plane（宿主托管 · 压缩�
 
 - 套件 1（`Commit0-Lite Cookiecutter 2.6.0` 五臂 `v5` 实测）：`commit0-v2-v5-gpt61terra-medium/report.md`
 - 套件 2（`Multi-Repo SWE 12` 四臂 `v5` 实测含 AC 电源 `C-clean`）：`swe12-v2-v5-gpt61terra-medium/report-clean.md`
+- `v6` 定向三臂对照实测（`SWE12 C`、`Commit0 C`、`Commit0 B`、`Commit0 D`）：`v6-targeted-verify/{report.md,report-commit0-B.md,report-commit0-D.md}`
+- `v6` 3/4 层总队长自留根因专项取证：`forensic-analysis/v6-d-leader-execution-root.md`
 - `v4` 逐行取证与协议可扩展性审计：`forensic-analysis/{commit0-forensic.md,swe12-forensic.md,protocol-scalability-audit.md}`
 - 历史铁律基线：[`FEDERATION-IRON-LAWS.md`](./FEDERATION-IRON-LAWS.md)

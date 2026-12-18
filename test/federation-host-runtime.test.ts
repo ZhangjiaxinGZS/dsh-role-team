@@ -624,7 +624,9 @@ it('saves and clears a shared charter with CAS and rejects charter writes in a o
   const { results } = await ctx.tools.execute({ agent, signal: new AbortController().signal,
     calls: [{ type: 'tool-call', id: crypto.randomUUID() as ToolCallId, name: 'update_team_charter', arguments: '{"text":"Denied"}' }] })
   expect(results[0].result.isError).toBe(true)
+  expect(ctx.tools.get('update_scoped_brief', agent)).toBeUndefined()
   await prompt(agent.id, 'Check solo notices')
+  expect(agent.session.ownEvents().filter(e => e.type === 'user/message' && e.data.source.kind === 'team-policy')).toEqual([])
   expect(agent.session.ownEvents().filter(e => e.type === 'user/message' && e.data.source.kind === 'team-charter')).toEqual([])
 })
 
@@ -2845,6 +2847,9 @@ it.each([
       await transport.send({ from, toSeatId: 'worker', mode: 'inject', turn: 1, senderSeq: 1, deliveryId,
         text: 'Continue later', scopes: ['src/lib'] })
     }
+    const claim = await hostTool(agent, { name: 'update_scoped_brief',
+      args: { text: 'handoff notes', ownScopes: [' ./src/glue/', 'src/glue'] } })
+    expect(claim.value).toMatchObject({ ownScopes: ['src/glue'] })
     expect(JSON.stringify(latest())).not.toContain('team-delegation-state')
   }
   const kinds = () => latest().map(m => m.source?.kind)
@@ -2893,6 +2898,9 @@ it.each([
     const state = hostText(snapshots[0].content)
     expect(state.split('\n')).toHaveLength(3)
     expect(state).toContain('"name":"Worker","count":2,"scopes":["src/lib"]')
+    expect(JSON.parse(state.split('\n')[1])).toEqual({
+      ownScopes: ['src/glue'], activeDelegations: [{ name: 'Worker', count: 2, scopes: ['src/lib'] }],
+    })
     expect(state).toContain('Buffered reports pending: no')
     const recovery = latest().find(m => m.source?.kind === 'team-experience-recovery')!
     expect(hostText(recovery.content)).toContain('role-exp-old')
@@ -2934,8 +2942,13 @@ it('returns soft warnings on real scoped sends and releases ownership after a fi
   const first = await assign()
   expect(first.value).toMatchObject({ accepted: true, status: 'confirmed', scopeConflicts: ['Worker'] })
   expect(hostText(first.content)).toContain('scopeConflicts')
+  expect(first.value).toMatchObject({ scopes: ['docs/one'] })
   await hostAgent(team, 'sibling').whenIdle()
   await settlement.flush()
+  const assignment = hostAgent(team, 'sibling').session.ownEvents().find(e =>
+    e.type === 'user/message' && e.data.source.kind === 'agent-message')
+  expect(assignment).toMatchObject({ data: { source: { scopes: ['docs/one'] },
+    content: [{ type: 'text', text: expect.stringContaining('["docs/one"]') }] } })
   expect(manager.inbox.nextStep).toHaveLength(1)
   expect((await hostTool(worker, hostMessage('Manager', 'Chapter ready.', 'report'))).isError).toBeFalsy()
   await manager.whenIdle()
@@ -2983,4 +2996,42 @@ it('restores verbatim small cards at the next step of an open turn and tracks th
     expect(hostText(data.content)).toContain(body)
     expect(hostText(data.content)).not.toContain('<skill_content')
   }
+})
+
+it.each(['delegate', 'balanced', 'custom'] as const)('persists and clears scoped ownership through real host tools in %s mode', async mode => {
+  const team = await org('en', 'Ownership', mode === 'custom' ? { mode, customText: 'Lead owns integration.' } : { mode })
+  const manager = hostAgent(team, 'manager')
+  const lead = hostAgent(team, 'chief')
+  const worker = hostAgent(team, 'worker')
+  const write = (agent: HostAgent, text: string, ownScopes?: string[], expectedHash?: string) =>
+    hostTool(agent, { name: 'update_scoped_brief', args: { text, ownScopes, expectedHash } })
+  const root = rootBinding(team.seats.find(s => s.seatId === 'chief')!)
+  const state = () => federationRuntime().settlement.delegationStateOf(root)
+  expect(ctx.tools.get('update_scoped_brief', worker)).toBeUndefined()
+  expect((await write(worker, 'Unauthorized', ['.'])).isError).toBe(true)
+  expect((await write(lead, 'Direct task', [' ./doc/ ', 'doc'])).value).toMatchObject({ ownScopes: ['doc'] })
+  expect((await write(lead, 'Stale', [], 'wrong-hash')).isError).toBe(true)
+  expect((await write(lead, 'Updated')).value).toMatchObject({ ownScopes: ['doc'] })
+  expect((await write(manager, 'Own appendix', ['doc/a'])).value).toMatchObject({
+    ownScopes: ['doc/a'], scopeConflicts: ['Chief'],
+  })
+  expect((await write(lead, 'Confirm')).value).toMatchObject({
+    ownScopes: ['doc'], subtreeScopeConflicts: [{ childSeat: 'Manager', scopes: ['doc'] }],
+  })
+  expect((await write(lead, 'Hand over', [])).value).toMatchObject({ ownScopes: [] })
+  expect((await write(lead, 'Hand over')).value).toMatchObject({ ownScopes: [] })
+  await write(lead, 'New integration', ['chapter'])
+  expect((await write(lead, '')).value).toMatchObject({ ownScopes: [] })
+  const saved = await write(lead, 'Own this', ['doc'])
+  const { briefId, hash, bindingRevision } = saved.value as { briefId: string; hash: string; bindingRevision: number }
+  expect(await service.saveScopedBrief({ runId: root.runId, ownerSeatId: 'chief', text: '', briefId,
+    expectedHash: hash, expectedBindingRevision: bindingRevision })).toMatchObject({ ok: true })
+  expect((await state()).ownScopes).toEqual([])
+  await write(lead, 'Restart test', ['new'])
+  await pluginFiber.dispose()
+  await activateRoleTeam()
+  expect((await state()).ownScopes).toEqual(['new'])
+  await prompt(lead.id, 'Finish the task.')
+  await federationRuntime().settlement.flush()
+  expect((await state()).ownScopes).toEqual([])
 })

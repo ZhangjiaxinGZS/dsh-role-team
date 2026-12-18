@@ -228,7 +228,8 @@ export class ScopedBriefStore {
       if ((input.expectedHash !== undefined && input.expectedHash !== current?.hash) ||
           (input.expectedBindingRevision !== undefined && input.expectedBindingRevision !== current?.bindingRevision))
         throw new ScopedBriefError('BRIEF_CONFLICT', summary(current))
-      const text = checkedText(input.text, 'leader')
+      // Only an explicit empty string can withdraw an existing supervisor brief.
+      const text = current && input.text === '' ? '' : checkedText(input.text, 'leader')
       if (current?.text === text) return current
       return { runId: input.runId, briefId: current?.briefId ?? randomUUID(), ownerSeatId: input.ownerSeatId,
         bindingRevision: current?.bindingRevision ?? nextBindingRevision(rows), text, hash: digest(text),

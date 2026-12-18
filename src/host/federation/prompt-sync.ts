@@ -23,7 +23,7 @@ type BriefReminderScope = Pick<TopologyCursor, 'generation' | 'tenure'>
 export interface FederatedPromptOptions {
   dutyOf?: (seat: FederatedSeat) => string
   policyOf?: () => LeaderPolicy | undefined
-  delegationState?: () => Promise<{ active: ActiveDelegation[]; buffered: boolean }>
+  delegationState?: () => Promise<{ active: ActiveDelegation[]; ownScopes?: string[]; buffered: boolean }>
   taskSummaryOf?: (seatId: string) => Promise<{ open: number; handoff: number } | null>
 }
 export interface TopologyCursor {
@@ -376,17 +376,18 @@ export class SeatPromptJournal {
     }
     const compactionSeq = this.delegationCheck
     if (compactionSeq !== undefined && hasReports && options.delegationState) {
-      const { active, buffered } = await options.delegationState()
+      const { active, ownScopes = [], buffered } = await options.delegationState()
       const direct = active.filter(edge => cursor.childIds.includes(edge.toSeatId))
       // An overflow retry can append assistant output without ever entering pre-step.
       // Consume a non-empty projection only when its notice is committed.
-      if (!direct.length) this.delegationCheck = undefined
+      if (!direct.length && !ownScopes.length) this.delegationCheck = undefined
       else {
         const owners = [...Map.groupBy(direct, edge => edge.toSeatId).values()].map(group => ({
           name: group[0].toDisplayName, count: group.length, scopes: [...new Set(group.flatMap(edge => edge.scopes ?? []))],
         }))
         const summary = en ? 'Open delegations (read only)' : '未结委派（只读）'
-        const text = [summary + ' × ' + direct.length, JSON.stringify(owners),
+        const text = [summary + ' × ' + direct.length,
+          JSON.stringify(ownScopes.length ? { ownScopes, activeDelegations: owners } : owners),
           en ? 'Buffered reports pending: ' + (buffered ? 'yes' : 'no') : '待收缓冲结算：' + (buffered ? '有' : '无')].join('\n')
         notices.push(createUserMessage({ source: { kind: 'team-delegation-state', form: 'notice', summary, compactionSeq },
           content: [{ type: 'text', text }] }))

@@ -73,7 +73,7 @@ afterEach(async () => {
 })
 const binding = (id: string) => rootBinding(team.find(s => s.seatId === id)!)
 const message = (toSeatId: string, options: Partial<FederationMessage> = {}): FederationMessage =>
-  ({ from: binding('x'), toSeatId, deliveryId: 'call-1', text: 'changes', turn: 1, senderSeq: 4, mode: 'steer', ...options })
+  ({ from: options.from ?? binding('x'), toSeatId, deliveryId: 'call-1', text: 'changes', turn: 1, senderSeq: 4, mode: 'steer', ...options })
 function settle(id: string, history: SessionEvent[], close = end()) {
   const from = binding(id)
   return settlement.settle(from, log(from.sessionId), history, close)
@@ -893,4 +893,143 @@ it('transfers scoped ownership with a peer handoff and frees it on settlement', 
   expect(await settlement.activeDelegationsOf('org', binding('a'))).toMatchObject([{ toSeatId: 'y', scopes: ['docs/guide'] }])
   await bus.send(message('a', { from: binding('y'), intent: 'report', deliveryId: 'done' }))
   expect(await settlement.activeDelegationsOf('org', binding('a'))).toEqual([])
+})
+
+const claimScope = (id: string, scopes?: string[], seq = 3, text = 'Plan') =>
+  settlement.updateOwnScopes(binding(id), seq, { briefId: 'brief-' + id, bindingRevision: 1, text }, scopes)
+const ownership = (id: string) => settlement.delegationStateOf(binding(id))
+const scopedSend = (from: string, to: string, deliveryId: string, scopes?: string[]) =>
+  bus.send(message(to, { deliveryId, from: binding(from), scopes, intent: 'assign' }))
+
+it.each(['zh', 'en'] as const)('delivers the same normalized assign and handoff contract exactly once (%s)', async locale => {
+  for (const intent of ['assign', 'handoff'] as const) {
+    const m = message('y', { locale, intent, from: binding(intent === 'assign' ? 'a' : 'x'), deliveryId: intent,
+      scopes: [' ./a\\b/ ', 'a/b', '', ' doc-1 '] })
+    await bus.send(m)
+    const retry = await bus.send({ ...m, scopes: ['a/b', 'doc-1'] })
+    expect(retry).toMatchObject({ status: 'confirmed', scopes: ['a/b', 'doc-1'] })
+    expect(retry).not.toHaveProperty('scopeConflicts')
+    expect(calls.at(-1)?.msg.source).toMatchObject({ intent, scopes: ['a/b', 'doc-1'], topologyRevision: 4 })
+    expect(messages().at(-1)).toContain('["a/b","doc-1"]')
+    expect(messages().at(-1)).toMatch(locale === 'zh' ? /未列出.*先核实/ : /Confirm unlisted.*before acting/)
+  }
+  expect(calls).toHaveLength(2)
+  await bus.send(message('y', { from: binding('a'), deliveryId: 'plain', locale }))
+  expect(messages().at(-1)).toBe(locale === 'zh' ? '[上级来信 · a · assign]\nchanges' : '[Supervisor message · a · assign]\nchanges')
+  expect(calls.at(-1)?.msg.source).not.toHaveProperty('scopes')
+  await bus.send(message('y', { deliveryId: 'ask', intent: 'question', scopes: ['.'] }))
+  expect(calls.at(-1)?.msg.source).not.toHaveProperty('scopes')
+})
+
+it('projects only one direct branch and caller labels in a four-level chain, including a root claim', async () => {
+  team = [seat('root', null), seat('a', 'root'), seat('hidden-manager', 'a'), seat('hidden-worker', 'hidden-manager')]
+  await scopedSend('root', 'a', 'one')
+  await scopedSend('a', 'hidden-manager', 'two', ['other'])
+  const send = await scopedSend('hidden-manager', 'hidden-worker', 'three', ['a/b/secret'])
+  expect(send).not.toHaveProperty('scopeConflicts')
+  expect(await claimScope('root', ['./a\\b/', 'a/b', '  '])).toEqual({
+    ownScopes: ['a/b'], subtreeScopeConflicts: [{ childSeat: 'a', scopes: ['a/b'] }],
+  })
+  expect(await claimScope('root', ['.'])).toEqual({
+    ownScopes: ['.'], subtreeScopeConflicts: [{ childSeat: 'a', scopes: ['.'] }],
+  })
+  restart()
+  const reverse = await scopedSend('hidden-manager', 'hidden-worker', 'four', ['doc-23'])
+  expect(reverse).toMatchObject({ status: 'confirmed', externalScopeConflict: true })
+  expect(reverse).not.toHaveProperty('scopeConflicts')
+  expect(await claimScope('root', [])).toEqual({ ownScopes: [] })
+  expect(await scopedSend('hidden-manager', 'hidden-worker', 'five', ['doc-23'])).not.toHaveProperty('externalScopeConflict')
+})
+
+it('serializes concurrent personal claims, masks hidden branches and disambiguates local names', async () => {
+  const [first, second] = await Promise.all([claimScope('a', ['doc']), claimScope('b', ['doc/part'])])
+  expect(first).toEqual({ ownScopes: ['doc'] })
+  expect(second).toEqual({ ownScopes: ['doc/part'], scopeConflicts: ['a'] })
+  team.push(seat('secret', 'x'))
+  expect(await claimScope('x', ['doc/part'])).toEqual({
+    ownScopes: ['doc/part'], scopeConflicts: ['a'], externalScopeConflict: true,
+  })
+  for (const row of team.filter(s => s.parentSeatId === 'root')) row.displayName = 'Team'
+  expect(await claimScope('root', ['doc'])).toEqual({ ownScopes: ['doc'], subtreeScopeConflicts: [
+    { childSeat: 'Team', childSeatId: 'a', scopes: ['doc'] },
+    { childSeat: 'Team', childSeatId: 'b', scopes: ['doc'] },
+  ] })
+  await claimScope('root', [])
+  expect(await scopedSend('root', 'b', 'overlap', ['doc'])).toMatchObject({ scopeConflicts: ['Team (a)'], externalScopeConflict: true })
+})
+
+it('keeps ownership across idle Fan-In and restart, releases on the final turn, and ignores stale end replay', async () => {
+  team = [seat('root', null), seat('a', 'root')]
+  await claimScope('root', ['doc'])
+  await scopedSend('root', 'a', 'work', ['src'])
+  await settle('root', [start(), human(2)])
+  restart()
+  expect(await ownership('root')).toMatchObject({ ownScopes: ['doc'], active: [{ scopes: ['src'] }] })
+  await bus.send(message('root', { from: binding('a'), intent: 'report', deliveryId: 'return' }))
+  await settle('root', [start(10, 2), human(11)], end('completed', 15, 2))
+  restart()
+  expect(await ownership('root')).toEqual({ ownScopes: [], active: [] })
+  await claimScope('root', ['new'], 20)
+  await settle('root', [start(10, 2), human(11)], end('completed', 15, 2))
+  expect((await ownership('root')).ownScopes).toEqual(['new'])
+})
+
+it('keeps the supervisor claim during an open inbound assignment and releases after actual completion', async () => {
+  await scopedSend('root', 'a', 'work', ['docs'])
+  expect(await claimScope('a', ['docs/page'])).toEqual({ ownScopes: ['docs/page'] })
+  await bus.send(message('root', { from: binding('a'), deliveryId: 'blocker', intent: 'question' }))
+  await settle('a', [start(), relay(2)])
+  expect((await ownership('a')).ownScopes).toEqual(['docs/page'])
+  await bus.send(message('root', { from: binding('a'), deliveryId: 'done', intent: 'report', turn: 2 }))
+  await settle('a', [start(10, 2), relay(11)], end('completed', 15, 2))
+  expect((await ownership('a')).ownScopes).toEqual([])
+})
+
+it.each(['reset', 'remove', 'shrink', 'archive', 'archive-run'])('prunes claims and edges on %s and never resurrects them', async action => {
+  const original = structuredClone(team)
+  await claimScope('a', ['doc'])
+  await scopedSend('a', 'x', 'open', ['src'])
+  if (action === 'reset') Object.assign(team[1], { currentGeneration: 2, currentSessionId: 'replacement' })
+  if (action === 'remove') team[1].status = 'archived'
+  if (action === 'shrink') team = team.slice(0, 1)
+  if (action === 'archive') restart({ isArchived: id => id === 'session-a' })
+  if (action === 'archive-run') restart({ isRunArchived: () => true })
+  await settlement.reconcile('org')
+  team = original
+  restart()
+  expect(await ownership('a')).toEqual({ ownScopes: [], active: [] })
+})
+
+// Replay the order and scope sets of Commit0 v6, with no model or private conversation content.
+const modules = (...names: string[]) => names.map(name => 'cookiecutter/' + name + '.py')
+it.each(['D', 'C'])('replays v6 %s ownership ordering and permits the settled ZIP takeover', async arm => {
+  team = [seat('R', null), seat('I', 'R'), seat('T', 'R'), seat('E', 'I'), seat('F', 'I'),
+    seat('A', 'T'), seat('G', 'T'), seat('G1', arm === 'C' ? 'T' : 'G'), seat('G2', arm === 'C' ? 'T' : 'G')]
+  const i = modules('cli', 'main', 'prompt', 'exceptions', 'config')
+  const t = modules('generate', 'repository', 'vcs', 'zipfile', 'hooks')
+  const remaining = modules('utils', 'environment', 'extensions', 'find', 'replay', 'log')
+  await scopedSend('R', 'I', 'R34', i)
+  await scopedSend('R', 'T', 'R36', t)
+  expect(calls.map(c => c.msg.source)).toMatchObject([{ scopes: i }, { scopes: t }])
+  if (arm === 'D') {
+    await scopedSend('I', 'E', 'I36', modules('main', 'cli', '__main__'))
+    await scopedSend('I', 'F', 'I38', modules('prompt', 'replay'))
+    await scopedSend('T', 'A', 'T36', modules('repository', 'vcs', 'zipfile', 'find'))
+    await scopedSend('T', 'G', 'T38', modules('generate', 'environment', 'hooks', 'extensions'))
+    expect(await claimScope('R', remaining, 48)).toEqual({ ownScopes: remaining, subtreeScopeConflicts: [
+      { childSeat: 'I', scopes: modules('replay') },
+      { childSeat: 'T', scopes: modules('environment', 'extensions', 'find') },
+    ] })
+    await bus.send(message('T', { from: binding('A'), deliveryId: 'A-done', intent: 'report' }))
+  } else {
+    expect(await claimScope('R', remaining, 43)).toEqual({ ownScopes: remaining })
+    expect(await scopedSend('T', 'G', 'T41', modules('main'))).toMatchObject({ scopeConflicts: ['I'] })
+    expect(await scopedSend('T', 'G1', 'T43', modules('find', 'generate'))).toMatchObject({ status: 'confirmed', scopeConflicts: ['R'] })
+    expect(await scopedSend('T', 'G2', 'T45', modules('environment', 'extensions', 'hooks'))).toMatchObject({ scopeConflicts: ['R'] })
+  }
+  expect(await claimScope('R', modules('zipfile'))).toHaveProperty('subtreeScopeConflicts')
+  for (const id of ['G', ...(arm === 'C' ? ['G1', 'G2'] : [])])
+    await bus.send(message('T', { from: binding(id), deliveryId: id + '-done', intent: 'report' }))
+  await bus.send(message('R', { from: binding('T'), deliveryId: 'T-done', intent: 'report' }))
+  expect(await claimScope('R', modules('zipfile'), 289)).toEqual({ ownScopes: modules('zipfile') })
 })

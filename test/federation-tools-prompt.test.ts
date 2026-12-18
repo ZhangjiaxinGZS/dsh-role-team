@@ -773,6 +773,12 @@ it.each(['zh', 'en'] as const)('keeps evidence, review authority and silent noti
     for (const role of ['leader', 'supervisor', 'member'] as const) {
       const { text } = federatedPolicyRules(policy, locale, role)
       for (const clause of shared) expect(text).toContain(clause)
+      const zh = locale === 'zh'
+      for (const phrase of zh ? ['首次派单未列项属于未核实', '并行向相关直属核实承接', '下属明确受阻或显式交回']
+        : ['unknown ownership', 'Check coverage in parallel', 'reports a blocker or explicitly hands the work back'])
+        expect(text.includes(phrase)).toBe(role === 'leader' && !policy)
+      expect(text.includes(zh ? '可承担跨组衔接' : 'Supervisors may handle integration glue')).toBe(role === 'supervisor')
+      expect(text.includes('ownScopes')).toBe(role !== 'member')
       for (const clause of locale === 'zh'
         ? ['各级管理席（含 L0）', '权限内可修', 'question 或二次 assign', '环境、沙箱、权限或外部不可达', '必须结案并向用户如实披露', '声明唯一归属', '无人认领的公共模块']
         : ['At every level including L0', 'fixable within current permissions', 'question or a second assign', 'environment, sandbox, permission or external access', 'disclose those limits to the user', 'declaring sole ownership', 'unclaimed shared modules'])

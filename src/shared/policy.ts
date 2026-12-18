@@ -120,8 +120,18 @@ const supervisorDelegation = {
 }
 
 const handoffRules = {
-  zh: '派单时直接交给职责匹配的直属下属。撤销原分工前，先确认新负责人已接手。冲突只暂停重叠部分，解决后明确通知恢复范围。管理席不抢专责工作，声明唯一归属后可承担跨组胶水或无人认领的公共模块。',
-  en: 'Assign work directly to matching direct reports. Confirm the new owner has accepted before revoking an assignment. Pause only the overlapping scope and explicitly release it when resolved. Managers may handle integration glue or unclaimed shared modules after declaring sole ownership. Respect existing specialist ownership.',
+  zh: '派单时直接交给职责匹配的直属下属。撤销原分工前，先确认新负责人已接手。冲突只暂停重叠部分，解决后明确通知恢复范围。不抢专责工作。自领无人认领的公共模块也须核实无重叠，用 update_scoped_brief 的 ownScopes 登记并声明唯一归属。遇 subtreeScopeConflicts 先与相应直属协调。',
+  en: 'Assign work directly to matching direct reports. Confirm the new owner has accepted before revoking an assignment. Pause only the overlapping scope and explicitly release it when resolved. Respect specialist ownership. Even for unclaimed shared modules, check for overlap and register ownScopes via update_scoped_brief when declaring sole ownership. Resolve subtreeScopeConflicts with the indicated direct report.',
+}
+
+const leadOwnership = {
+  zh: '默认由总队长协调派发。首次派单未列项属于未核实，不等于无主。可能属于直属领域的余项，先并行向相关直属核实承接。除用户明确指定外，仅在无匹配专责、下属明确受阻或显式交回后自领兜底。',
+  en: 'Coordinate and delegate by default. Items omitted from initial assignments have unknown ownership. Check coverage in parallel with relevant direct reports first. Unless explicitly directed by the user, take over only if no specialist matches, the assignee reports a blocker or explicitly hands the work back.',
+}
+
+const supervisorOwnership = {
+  zh: '主管核实无重叠并登记 ownScopes 后，可承担跨组衔接或无人认领的公共模块。',
+  en: 'Supervisors may handle integration glue or unclaimed shared modules after checking for overlap and registering ownScopes.',
 }
 
 const taskBoardGuidance = {
@@ -171,5 +181,6 @@ export function federatedPolicyRules(policy: LeaderPolicy | undefined, locale: '
       leadDelivery[locale], leadWaiting[locale], leadBriefRules[locale]]
     : [rules, supervisorRules[locale]]
   return { tag, mode, text: [managementScope[locale], ...scope, ...shared, reviewRules[locale],
-    handoffRules[locale], taskBoardGuidance[locale], roster, dispatchFallback[locale]].filter(Boolean).join('\n') }
+    handoffRules[locale], role === 'supervisor' ? supervisorOwnership[locale] : mode === 'delegate' && leadOwnership[locale],
+    taskBoardGuidance[locale], roster, dispatchFallback[locale]].filter(Boolean).join('\n') }
 }

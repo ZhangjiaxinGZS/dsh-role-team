@@ -51,7 +51,7 @@ export type IdleNotice = {
   accepted: false; status: 'not_sent'; reason: 'recipient_idle'; recipientWoken: false; guidance: string
 }
 
-function messageScopes(values?: string[]) {
+export function messageScopes(values?: string[]) {
   const scopes = new Set(values?.map(normalizeScopeLabel).filter(Boolean))
   return scopes.size ? [...scopes] : undefined
 }
@@ -88,7 +88,7 @@ function defaultIntent(relation: DeliveryReceipt['relation'], kind: DeliveryRece
   return relation === 'parent' && kind === 'settlement' ? 'report' : 'question'
 }
 
-function directMessageText(message: FederationMessage, relation: DeliveryReceipt['relation'], sender: string, intent: MessageIntent) {
+function directMessageText(message: FederationMessage, relation: DeliveryReceipt['relation'], sender: string, intent: MessageIntent, scopes?: string[]) {
   const zh = message.locale === 'zh'
   const label = zh
     ? { parent: '下属来信', child: '上级来信', sibling: '同级来信' }
@@ -97,7 +97,10 @@ function directMessageText(message: FederationMessage, relation: DeliveryReceipt
     ? ' 纯文字不会发回同级。仅需实质回复时用 send_message，无需礼貌回复收到。'
     : ' Plain text is not sent back. Use send_message only for substantive replies. Skip courtesy acknowledgments.'
   const name = sender.replace(/[\r\n\u2028\u2029]+/gu, ' ').trim()
-  return '[' + label[relation] + ' · ' + name + ' · ' + intent + ']' + hint + '\n' + message.text
+  const scopeLine = scopes?.length ? (zh
+    ? '本次派单范围 ' + JSON.stringify(scopes) + '。未列出的共享或相邻项不自动归属任何人，先核实再动。'
+    : 'Current assignment scope ' + JSON.stringify(scopes) + '. Confirm unlisted shared or adjacent items before acting. Omission does not determine ownership.') + '\n' : ''
+  return '[' + label[relation] + ' · ' + name + ' · ' + intent + ']' + hint + '\n' + scopeLine + message.text
 }
 
 function legacyIntent(receipt: DeliveryReceipt): MessageIntent {
@@ -351,10 +354,10 @@ export class FederationTransport {
           senderSeatId: r.from.seatId, senderName: current.senderName, senderGeneration: r.from.generation,
           deliveryId: r.deliveryId, topologyRevision: r.topologyRevision, turn: r.turn,
           deliveryKind: kind, federationKey: key(r), relation: r.relation, intent: r.intent ?? legacyIntent(r),
-          deliveryMode: mode, ...(urgent ? { urgent: true } : {}),
+          deliveryMode: mode, ...(r.scopes?.length && { scopes: r.scopes }), ...(urgent ? { urgent: true } : {}),
           causality: m.causality ?? (kind === 'settlement' || r.relation === 'parent' ? 'report' :
             r.relation === 'child' ? 'delegation' : 'peer') } as const
-        const text = kind === 'direct' ? directMessageText(m, r.relation, current.senderName, source.intent) : m.text
+        const text = kind === 'direct' ? directMessageText(m, r.relation, current.senderName, source.intent, r.scopes) : m.text
         agent.enqueue(mode, createUserMessage({ source, content: [{ type: 'text', text }] }))
       }
       let durable = false

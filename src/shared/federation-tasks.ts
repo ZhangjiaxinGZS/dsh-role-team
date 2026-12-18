@@ -30,7 +30,8 @@ export type TaskAction = 'claim' | 'complete' | 'release' | 'reassign' | 'edit' 
 
 // Delegations also accept logical resource IDs. Only task-board paths require validation.
 export function normalizeScopeLabel(value: string): string {
-  return value.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '')
+  const label = value.trim().replaceAll('\\', '/').replace(/\/+$/u, '')
+  return label.replace(/^(?:\.\/)+/u, '')
 }
 
 export function normalizeWriteScope(value: string): string {
@@ -43,7 +44,7 @@ export function normalizeWriteScope(value: string): string {
 
 /** Compare normalized workspace-relative paths on component boundaries. */
 export function writeScopesOverlap(a: string, b: string): boolean {
-  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/')
+  return a === '.' || b === '.' || a === b || a.startsWith(b + '/') || b.startsWith(a + '/')
 }
 
 export function projectWriteConflicts(task: FederationTask, candidates: readonly FederationTask[],

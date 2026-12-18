@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
+import type { ScopedBrief } from '../../shared/federation-briefs.js'
 import type { FederatedSeat } from '../../shared/federation.js'
 import {
   collectInboxMessageIds, isDirectNoticeSource, isHumanInputSource, isInboundWorkMessage, isRelayInputSource,
@@ -12,7 +13,7 @@ import type { ScheduleBinding } from './schedules.js'
 import { withFederationFile } from './tasks.js'
 import {
   FederationTransport, binding, deliveryKey, federationDigest, queueByKey, rootBinding, sameRoot,
-  type DeliveryReceipt, type RootBinding, type SettlementMessage,
+  messageScopes, type ScopeWarnings, type DeliveryReceipt, type RootBinding, type SettlementMessage,
 } from './transport.js'
 
 type ToolClassifiers = {
@@ -23,7 +24,10 @@ type End = SessionEvent<'turn/end'>
 type SettlementSchedule = Pick<ScheduleBinding, 'scheduleId' | 'ownerSeatId' | 'reportToParent' | 'status'>
 type RootLog = Pick<Session, 'id' | 'isOwnSeq'> & { header: Pick<Session['header'], 'origin'> }
 const delegation = z.strictObject({ id: z.string(), from: binding, to: binding, createdAtSeq: z.int(), scopes: z.array(z.string()).optional() })
+const claim = z.object({ owner: binding, seq: z.int(), briefId: z.string(), bindingRevision: z.int(), scopes: z.array(z.string()) })
+type Claim = z.infer<typeof claim>
 const delegationSchema = z.object({
+  claims: z.array(claim).optional(),
   edges: z.array(delegation),
   closedIds: z.array(z.string()).default([]),
   pendingWakeups: z.array(binding).optional(),
@@ -33,6 +37,59 @@ type Delegations = Map<string, Delegation>
 export type ActiveDelegation = { id: string; toSeatId: string; toDisplayName: string; toSessionId: string; toGeneration: number; scopes?: string[] }
 type DelegationsChanged = { runId: string; parentSessionId: string; remaining: number }
 type PendingDelegationChange = { event?: DelegationsChanged; deliveryIds: Set<string>; unread: Set<string> }
+
+type OwnershipWarnings = ScopeWarnings & {
+  subtreeScopeConflicts?: { childSeat: string; childSeatId?: string; scopes: string[] }[]
+}
+
+// Match inside the ledger, then project only the caller's labels and local addresses.
+function ownershipWarnings(seats: readonly FederatedSeat[], viewer: string, scopes: string[],
+  open: readonly Delegation[], claims: Iterable<Claim>, send?: DeliveryReceipt): OwnershipWarnings {
+  const { parent, children, siblings } = projectNeighborhood(seats, viewer)
+  const visible = new Map([...children, ...siblings, ...(parent ? [parent] : [])].map(s => [s.seatId, s.displayName]))
+  const self = seats.find(s => s.seatId === viewer)!
+  visible.set(viewer, self.displayName)
+  const ambiguous = (name: string) => [...visible.values()].filter(n => n === name).length > 1
+  const conflicts = new Set<string>()
+  const subtrees = new Map<string, Set<string>>()
+  const warnings: OwnershipWarnings = {}
+  function check(owner: string, occupied?: string[]) {
+    if (!occupied?.length) return
+    const overlap = scopes.filter(label => occupied.some(other => writeScopesOverlap(label, other)))
+    if (!overlap.length) return
+    if (!send) {
+      const child = children.find(s => s.seatId === owner || isDescendantOf(seats, owner, s.seatId))
+      if (child) {
+        const labels = subtrees.get(child.seatId) ?? new Set<string>()
+        for (const label of overlap) labels.add(label)
+        subtrees.set(child.seatId, labels)
+        return
+      }
+    }
+    const name = visible.get(owner)
+    if (name === undefined) warnings.externalScopeConflict = true
+    else conflicts.add(ambiguous(name) ? name + ' (' + owner + ')' : name)
+  }
+  const target = send?.to.seatId ?? viewer
+  for (const edge of open) {
+    const owner = edge.to.seatId
+    if (edge.id === send?.deliveryId || owner === target || (send?.intent === 'handoff' && owner === viewer)) continue
+    // Subdivision of an incoming assignment is legitimate. A manager's personal claim is not a subdivision grant.
+    if (isDescendantOf(seats, target, owner) || (send && isDescendantOf(seats, owner, target))) continue
+    check(owner, edge.scopes)
+  }
+  for (const claim of claims) {
+    if (claim.owner.seatId !== target) check(claim.owner.seatId, claim.scopes)
+  }
+  const subtreeScopeConflicts = children.flatMap(({ seatId, displayName }) => {
+    const labels = subtrees.get(seatId)
+    return labels ? [{ childSeat: displayName, ...(ambiguous(displayName) && { childSeatId: seatId }),
+      scopes: scopes.filter(s => labels.has(s)) }] : []
+  })
+  if (conflicts.size) warnings.scopeConflicts = [...conflicts]
+  if (subtreeScopeConflicts.length) warnings.subtreeScopeConflicts = subtreeScopeConflicts
+  return warnings
+}
 
 function settlementKey(from: RootBinding, seq: number) {
   return JSON.stringify([from.runId, from.seatId, from.generation, from.sessionId, seq])
@@ -360,6 +417,8 @@ export class FederationSettlement {
   constructor(private readonly transport: FederationTransport,
     private readonly options: ToolClassifiers & {
       listSchedules?: (runId: string) => Promise<readonly SettlementSchedule[]>
+      listBriefs?: (runId: string) => Promise<readonly ScopedBrief[]>
+      isRunArchived?: (runId: string) => boolean
       isArchived?: (sessionId: string) => boolean
       onReconcileError?: (error: unknown) => void
     } = {}) {
@@ -380,7 +439,7 @@ export class FederationSettlement {
       if (!direct.length) return
       const runId = direct[0].from.runId
       let needsReconcile = false
-      await this.delegations(runId, (edges, closed, replayedThrough, wakeups) => {
+      await this.delegations(runId, ({ edges, closed, replayedThrough, wakeups }) => {
         const quietParents: RootBinding[] = []
         for (const r of direct) {
           if ((r.confirmationOrder ?? 0) <= replayedThrough) continue
@@ -404,23 +463,30 @@ export class FederationSettlement {
     })
   }
 
-  private async scopeWarnings({ from, to, scopes, intent }: DeliveryReceipt) {
-    const { open } = await this.delegations(from.runId)
-    const { seats } = this.transport.store.read(from.runId)
-    const { parent, children, siblings } = projectNeighborhood(seats, from.seatId)
-    const visible = new Map([...children, ...siblings, ...(parent ? [parent] : [])].map(s => [s.seatId, s.displayName]))
-    const conflicts = new Set<string>()
-    let external = false
-    for (const edge of open) {
-      const owner = edge.to.seatId
-      if (owner === to.seatId || (intent === 'handoff' && owner === from.seatId) ||
-        !edge.scopes?.some(a => scopes?.some(b => writeScopesOverlap(a, b))) ||
-        isDescendantOf(seats, owner, to.seatId) || isDescendantOf(seats, to.seatId, owner)) continue
-      const name = visible.get(owner)
-      if (name !== undefined) conflicts.add(name)
-      else external = true
-    }
-    return { ...(conflicts.size && { scopeConflicts: [...conflicts] }), ...(external && { externalScopeConflict: true as const }) }
+  private async scopeWarnings(receipt: DeliveryReceipt) {
+    const { from, scopes } = receipt
+    const { open, claims } = await this.delegations(from.runId)
+    return ownershipWarnings(this.transport.store.read(from.runId).seats, from.seatId, scopes ?? [], open, claims.values(), receipt)
+  }
+
+  async updateOwnScopes(owner: RootBinding, seq: number, brief: Pick<ScopedBrief, 'briefId' | 'bindingRevision' | 'text'>,
+    values?: string[]) {
+    const { runId, seatId, sessionId } = owner
+    const { open, claims } = await this.delegations(runId, ({ claims: current }) => {
+      if (!brief.text || values !== undefined) {
+        const scopes = brief.text && messageScopes(values)
+        if (scopes) current.set(sessionId, { owner, seq, scopes, briefId: brief.briefId, bindingRevision: brief.bindingRevision })
+        else current.delete(sessionId)
+      }
+    })
+    const ownScopes = claims.get(sessionId)?.scopes ?? []
+    return { ownScopes, ...(ownScopes.length && ownershipWarnings(this.transport.store.read(runId).seats,
+      seatId, ownScopes, open, claims.values())) }
+  }
+
+  async delegationStateOf(parent: RootBinding) {
+    const { open, claims } = await this.delegations(parent.runId)
+    return { active: this.projectDirectDelegations(parent.runId, parent, open), ownScopes: claims.get(parent.sessionId)?.scopes ?? [] }
   }
 
   async activeDelegationsOf(runId: string, parent: RootBinding): Promise<ActiveDelegation[]> {
@@ -546,8 +612,10 @@ export class FederationSettlement {
       this.transport.store.read(root.runId).seats.some(seat => seat.status === 'active' && sameRoot(rootBinding(seat), root))
   }
 
-  private delegations<T>(runId: string, update?: (edges: Delegations, closed: Set<string>, replayedThrough: number,
-    wakeups: Map<string, RootBinding>, recovered: ReadonlyMap<string, ReadonlySet<string>>) => T | Promise<T>,
+  private delegations<T>(runId: string, update?: (state: {
+    edges: Delegations; closed: Set<string>; replayedThrough: number; claims: Map<string, Claim>
+    wakeups: Map<string, RootBinding>; recovered: ReadonlyMap<string, ReadonlySet<string>>
+  }) => T | Promise<T>,
     waitForDelivery?: Map<string, Set<string>>) {
     return queueByKey(this.delegationQueues, runId, async () => {
       const changes: DelegationsChanged[] = []
@@ -557,13 +625,16 @@ export class FederationSettlement {
         value => delegationSchema.parse(value), async (ledger, save) => {
           const edges = new Map(ledger.edges.map(edge => [edge.id, edge]))
           const closed = new Set(ledger.closedIds)
+          const previousClaims = ledger.claims ?? []
+          const claims = new Map(previousClaims.map(row => [row.owner.sessionId, row]))
           const previousWakeups = ledger.pendingWakeups ?? []
           const wakeups = new Map(previousWakeups.map(root => [root.sessionId, root]))
           const replayedThrough = this.reconciledThrough.get(runId) ?? await this.reconcileDelegations(runId, edges, closed, recovered)
           const prune = () => {
             const seats = new Map(this.transport.store.read(runId).seats.map(seat => [seat.seatId, seat]))
             const detached: RootBinding[] = []
-            const active = (root: RootBinding, seat?: FederatedSeat) => seat?.status === 'active' &&
+            const archived = this.options.isRunArchived?.(runId)
+            const active = (root: RootBinding, seat?: FederatedSeat) => !archived && seat?.status === 'active' &&
               sameRoot(rootBinding(seat), root) && !this.options.isArchived?.(root.sessionId)
             for (const edge of edges.values()) {
               const from = seats.get(edge.from.seatId)
@@ -574,21 +645,38 @@ export class FederationSettlement {
               }
               if (closed.has(edge.id)) edges.delete(edge.id)
             }
+            if (claims.size) {
+              const managers = new Set([...seats.values()].filter(s => s.status === 'active' &&
+                !this.options.isArchived?.(s.currentSessionId)).map(s => s.parentSeatId))
+              for (const [id, { owner }] of claims)
+                if (!managers.has(owner.seatId) || !active(owner, seats.get(owner.seatId))) claims.delete(id)
+            }
             const parentsWithChildren = new Set([...edges.values()].map(edge => edge.from.sessionId))
             for (const root of detached) if (!parentsWithChildren.has(root.sessionId)) wakeups.set(root.sessionId, root)
             for (const [sessionId, root] of wakeups)
               if (parentsWithChildren.has(sessionId) || !active(root, seats.get(root.seatId))) wakeups.delete(sessionId)
           }
           prune()
-          const result = await update?.(edges, closed, replayedThrough, wakeups, recovered)
+          const result = await update?.({ edges, closed, replayedThrough, wakeups, recovered, claims })
+          if (claims.size && this.options.listBriefs) {
+            // A cleared, moved or archived brief cannot carry an old claim into its next binding.
+            const briefs = new Map((await this.options.listBriefs(runId)).map(b => [b.briefId, b]))
+            for (const [id, row] of claims) {
+              const b = briefs.get(row.briefId)
+              if (!b?.text || b.archived || b.bindingRevision !== row.bindingRevision ||
+                b.ownerSeatId !== row.owner.seatId) claims.delete(id)
+            }
+          }
           prune()
           const open = [...edges.values()]
           const pending = [...wakeups.values()]
-          if (open.length !== ledger.edges.length || open.some((edge, i) => edge !== ledger.edges[i]) ||
+          if (claims.size !== previousClaims.length || previousClaims.some(row => claims.get(row.owner.sessionId) !== row) ||
+            open.length !== ledger.edges.length || open.some((edge, i) => edge !== ledger.edges[i]) ||
             closed.size !== ledger.closedIds.length || ledger.closedIds.some(id => !closed.has(id)) ||
             pending.length !== previousWakeups.length || pending.some((root, i) => root !== previousWakeups[i])) {
             const before = countDelegations(ledger.edges)
             const after = countDelegations(open)
+            ledger.claims = claims.size ? [...claims.values()] : undefined
             ledger.edges = open
             ledger.closedIds = [...closed]
             ledger.pendingWakeups = pending.length ? pending : undefined
@@ -600,7 +688,7 @@ export class FederationSettlement {
             }
           }
           this.reconciledThrough.set(runId, replayedThrough)
-          return { result, pending, open }
+          return { result, pending, open, claims }
         })
       const notifications = this.pendingDelegationChanges.get(runId) ?? new Map<string, PendingDelegationChange>()
       for (const [sessionId, deliveryIds] of recovered)
@@ -624,7 +712,7 @@ export class FederationSettlement {
         const ready = async () => this.isActive(root) &&
           (await this.delegations(runId)).pending.some(target => sameRoot(target, root))
         if (await this.transport.wakeBufferedSettlements(root, ready))
-          await this.delegations(runId, (_, __, ___, wakeups) => { wakeups.delete(root.sessionId) })
+          await this.delegations(runId, ({ wakeups }) => { wakeups.delete(root.sessionId) })
       }
     }))
   }
@@ -818,7 +906,7 @@ export class FederationSettlement {
       .map(({ turn }) => this.transport.waitForDeliveries(turn.from.sessionId)))
     // Publish each parent's committed count only once its corresponding reports have reached the inbox.
     const waitForDelivery = new Map<string, Set<string>>()
-    const { result: outbound, pending } = await this.delegations(runId, async (edges, closed, _, wakeups, recovered) => {
+    const { result: outbound, pending } = await this.delegations(runId, async ({ edges, closed, wakeups, recovered, claims }) => {
       const seats = this.transport.store.read(runId).seats
       const snapshot = [...edges.values()]
       return this.settlementJournal(runId, async (reports, save) => {
@@ -875,6 +963,14 @@ export class FederationSettlement {
 
         const batch = [...plans.values()]
         applyPlans(edges, closed, batch.map(({ report }) => report))
+        // Replay can see earlier turns of this session. Only the registering turn or a later
+        // close can release a claim, and only after both sides of the delegation have settled.
+        for (const { turn } of batch) {
+          const row = claims.get(turn.from.sessionId)
+          if (row && sameRoot(row.owner, turn.from) && turn.end.seq >= row.seq &&
+            ![...edges.values()].some(e => sameRoot(e.from, row.owner) || sameRoot(e.to, row.owner)))
+            claims.delete(turn.from.sessionId)
+        }
         const waiting = new Set([...edges.values()].map(edge => edge.from.sessionId))
         for (const { turn, report, fresh } of batch) {
           if (report.status !== 'pending' || !report.parent) continue
@@ -924,7 +1020,7 @@ export class FederationSettlement {
     const waking = new Set(delivered.filter(({ message }) => message.mode === 'wake').map(({ message }) => message.parent.sessionId))
     const quietParents = delivered.filter(({ message, report }) => message.mode === 'inject' &&
       report.causality === 'report' && !waking.has(message.parent.sessionId)).map(({ message }) => message.parent)
-    if (quietParents.length) await this.delegations(runId, (edges, _, __, wakeups) => {
+    if (quietParents.length) await this.delegations(runId, ({ edges, wakeups }) => {
       const waiting = new Set([...edges.values()].map(edge => edge.from.sessionId))
       for (const root of quietParents) if (!waiting.has(root.sessionId)) wakeups.set(root.sessionId, root)
     })

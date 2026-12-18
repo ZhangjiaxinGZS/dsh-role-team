@@ -14,7 +14,7 @@ import { inferScheduleScope, scheduleChange, scheduleDraft, scheduleScope } from
 import type { Input } from '../../shared/runtime.js'
 import { readToolRegistry, registerSeatTool } from '../isolation/index.js'
 import { scheduleTiming, timingFields, toolTiming } from '../team-runtime/schedules.js'
-import type { ActiveDelegation } from './settlement.js'
+import type { ActiveDelegation, FederationSettlement } from './settlement.js'
 import type { FederationStore } from './store.js'
 import { mayManageTask, type TeamTaskStore } from './tasks.js'
 import type { ScopedBriefStore } from './briefs.js'
@@ -39,6 +39,7 @@ export interface FederatedToolServices {
     change(input: ScheduleEdit): Promise<boolean>
   }
   locale?: 'zh' | 'en'
+  updateOwnScopes?: FederationSettlement['updateOwnScopes']
   onBriefChanged?: () => void
   onTasksChanged?: () => void
   dutyOf?: (seat: FederatedSeat) => string
@@ -52,7 +53,7 @@ export interface FederatedToolServices {
     onActivity(listener: (sessionId: string, recheck: boolean) => void): () => void
   }
   hasActiveNativeSubagents?: (agent: Agent) => Promise<boolean> | boolean
-  send(input: FederationMessage, signal: AbortSignal): Promise<(Pick<DeliveryReceipt, 'status'> & ScopeWarnings) | IdleNotice>
+  send(input: FederationMessage, signal: AbortSignal): Promise<(Pick<DeliveryReceipt, 'status' | 'scopes'> & ScopeWarnings) | IdleNotice>
 }
 
 // Keep the tool result and the prompt on the same visibility boundary.
@@ -90,7 +91,9 @@ const toolSpecs = {
     owner: id.optional(), title: id.optional(), description: id.optional(), blockedBy: z.array(id).optional(),
     writeScopes: z.array(id).optional(), expectedRevision: revision.optional(),
   })),
-  update_scoped_brief: toolSpec('non-work', z.strictObject({ text: id, expectedHash: id.optional(), expectedBindingRevision: revision.optional() })),
+  update_scoped_brief: toolSpec('non-work', z.strictObject({
+    text: z.string(), ownScopes: z.array(z.string()).optional(), expectedHash: id.optional(), expectedBindingRevision: revision.optional(),
+  })),
   update_team_charter: toolSpec('non-work', z.strictObject({ text: id, expectedHash: id.nullish() })),
   team_schedule_list: toolSpec('non-work', z.strictObject({}), true),
   team_schedule_create: toolSpec('non-work', scheduleDraft.omit({ timing: true }).extend({ ...timingFields, scope: scheduleScope.optional() })),
@@ -468,7 +471,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     return turn.openTurnStartSeq === null ? null : { live, turn: turn.lastTurn }
   }
 
-  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice only for non-actionable updates to running peers or direct reports. Peer questions are for short consultations. Transfer work via handoff or have the common supervisor assign it. Optional scopes on assign/handoff list shared paths or resource IDs for overlap warnings. For your parent, ask a question or finish your turn for automatic delivery. Omitted intent defaults to assign for direct reports and question for other neighbors.',
+  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice only for non-actionable updates to running peers or direct reports. Peer questions are for short consultations. Transfer work via handoff or have the common supervisor assign it. Optional scopes on assign/handoff share paths or resource IDs with the recipient and check for overlap. For your parent, ask a question or finish your turn for automatic delivery. Omitted intent defaults to assign for direct reports and question for other neighbors.',
     async (args, { seats, self }, exec) => {
       const { parent, siblings, children } = projectNeighborhood(seats, seatId)
       const toSeatId = resolveAddress(args.agent, parent ? [parent, ...siblings, ...children] : children)
@@ -498,6 +501,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       return { deliveryId: exec.callId, status: receipt.status, accepted,
         ...(notice && { parked: true, recipientWoken: false,
           deliveryEffect: 'queued_for_running_turn' }),
+        ...(receipt.scopes && { scopes: receipt.scopes }),
         ...(receipt.scopeConflicts && { scopeConflicts: receipt.scopeConflicts }),
         ...(receipt.externalScopeConflict && { externalScopeConflict: true }) }
     })
@@ -607,15 +611,19 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
         }
       }
     })
-  tool('update_scoped_brief', groupBriefWritingGuide[language],
-    async (args, { seats, leaderSeatId }) => {
+  tool('update_scoped_brief', groupBriefWritingGuide[language] + (language === 'zh'
+    ? '用 ownScopes 登记本席自领范围。省略保留，传 [] 或清空简报释放。仅协调回执中重叠的范围。'
+    : ' Register your own scope in ownScopes. Omit to retain, use [] or clear the brief to release. Coordinate only overlaps in the receipt.'),
+    async ({ ownScopes, ...args }, { seats, leaderSeatId, self }) => {
       if (!projectNeighborhood(seats, seatId).children.length)
         throw new Error('BRIEF_TARGET_MUST_HAVE_REPORTS: update_scoped_brief requires a current direct report.')
+      if (ownScopes !== undefined && !services.updateOwnScopes) return unavailable()
       const saved = await briefs.writeSupervisorBrief({
         ...args, runId, ownerSeatId: seatId, updatedByRole: seatId === leaderSeatId ? 'leader' : 'supervisor',
       })
+      const ownership = await services.updateOwnScopes?.(rootBinding(self), agent.session.seq, saved, ownScopes)
       services.onBriefChanged?.()
-      return { briefId: saved.briefId, hash: saved.hash, bindingRevision: saved.bindingRevision }
+      return { briefId: saved.briefId, hash: saved.hash, bindingRevision: saved.bindingRevision, ...ownership }
     })
 
   tool('update_team_charter', charterWritingGuide[language],

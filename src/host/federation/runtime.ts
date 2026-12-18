@@ -229,6 +229,8 @@ export class FederationRuntime implements FederatedRuntimeView {
     this.settlement = new FederationSettlement(this.transport, {
       listSchedules: id => this.coordinator.schedules.list(id),
       isArchived: id => this.team.native.isArchived(id),
+      isRunArchived: id => this.metadata.get(id)?.meta.status === 'archived',
+      listBriefs: id => this.coordinator.briefs.list(id),
       onReconcileError: error => this.ctx.logger.warn(String(error)),
       // PTC roots only expose run_code. Never substitute a same-named root tool.
       classifyDispatch: event => knownEffect(event.data.name) ?? (this.readOnlyDispatches.has(event) ? 'non-work' : 'work'),
@@ -814,6 +816,7 @@ export class FederationRuntime implements FederatedRuntimeView {
           expectedHash: row.hash,
           expectedBindingRevision: row.bindingRevision,
         })
+        if (!brief.text) await this.reconcile(x.runId)
         this.emit('brief', x.runId)
         return { ok: true, brief }
       })
@@ -1168,6 +1171,7 @@ export class FederationRuntime implements FederatedRuntimeView {
               await this.settlement.waitForRun(runId)
               await this.transport.waitForDeliveries(sessionId)
             },
+            updateOwnScopes: this.settlement.updateOwnScopes.bind(this.settlement),
             locale, onBriefChanged: () => this.emit('brief', runId),
             onTasksChanged: () => this.emit('tasks', runId),
             dutyOf: s => this.seatDuty(s),
@@ -1187,7 +1191,7 @@ export class FederationRuntime implements FederatedRuntimeView {
             dutyOf: s => this.seatDuty(s),
             policyOf: () => this.metadata.get(runId)?.meta.leaderPolicy,
             delegationState: async () => ({
-              active: await this.settlement.activeDelegationsOf(runId, caller),
+              ...await this.settlement.delegationStateOf(caller),
               buffered: agent.inbox.nextStep.some(isBufferedReport),
             }),
             taskSummaryOf: async seatId => {
