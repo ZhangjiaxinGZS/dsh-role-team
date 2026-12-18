@@ -20,6 +20,7 @@ import { TeamTaskStore } from '../src/host/federation/tasks.js'
 import { ScopedBriefStore } from '../src/host/federation/briefs.js'
 import { applyTopology } from '../src/host/federation/topology.js'
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
+import { isAmbientContextSource, isSilentTeamNotice, isTranscriptMessageSource } from '../src/shared/message-taxonomy.js'
 import { buildStaticSeatPrefix, installFederatedPrompt, planTopologySuffix, SeatPromptJournal } from '../src/host/federation/prompt-sync.js'
 import { installFederatedTools } from '../src/host/federation/tools.js'
 import { delegationTemplate, federatedPolicyRules } from '../src/shared/policy.js'
@@ -983,8 +984,8 @@ it.each(['zh', 'en'] as const)('prioritizes SOP gates over routine progress and 
       'actual cross-branch blockers or scope conflicts', 'immediately send a question', 'Never use upward questions for progress',
       'without new facts or decisions needed', 'only prepare read-only', 'old delegation closes', 'user explicitly overrides']
   const scheduling = locale === 'zh'
-    ? ['自领 ownScopes 或给忙席叠派前', '职责匹配', '勿为用空闲席而错派专岗', '待审批或待决', '次级阻塞记入 update_scoped_brief']
-    : ['Before claiming ownScopes or stacking work', 'matching duties', 'Never misassign specialist work',
+    ? ['优先读取最近调度回执中的 directReportsLoad，首次正常派发无需专门调用 list_agents', '自领 ownScopes 或给忙席叠派前', '职责匹配', '勿为用空闲席而错派专岗', '待审批或待决', '次级阻塞记入 update_scoped_brief']
+    : ['Prefer directReportsLoad from recent dispatch receipts; normal initial dispatch does not require calling list_agents', 'Before claiming ownScopes or stacking work', 'matching duties', 'Never misassign specialist work',
       'awaiting approval or a decision', 'verified deferred blockers as todos in update_scoped_brief']
   for (const policy of [{ mode: 'delegate' }, { mode: 'balanced' }, { mode: 'custom', customText: 'audit' }] as const) {
     for (const seat of ['leader', 'supervisor', 'member'] as const) {
@@ -1352,4 +1353,114 @@ it('uses the enclosing result seq for repeated role skill dispatches within a re
   expect(notices).toHaveLength(1)
   expect(notices[0].data.source).toMatchObject({ names: ['role-exp-ptc'], restored: [] })
   expect(JSON.stringify(notices[0].data.content)).not.toContain('Old PTC instructions')
+})
+
+it.each(['en', 'zh'] as const)('injects delivery-boundary note once per undelivered draft on vertical steer and respects all boundaries (%s)', async locale => {
+  expect(isSilentTeamNotice({ kind: 'team-delivery-boundary' })).toBe(true)
+  expect(isAmbientContextSource({ kind: 'team-delivery-boundary', form: 'notice' })).toBe(true)
+  expect(isTranscriptMessageSource({ kind: 'team-delivery-boundary', form: 'notice' })).toBe(false)
+
+  const expectedText = locale === 'en'
+    ? 'Delivery note: your earlier message in this turn was not sent to your supervisor because this turn is still active. Only your final closing message on turn end will be delivered—include all still-needed findings and omit any superseded draft.'
+    : '交付提醒：本轮此前的正文因回合尚未结束并未送达上级。最终仅以本轮结束时的终稿作为对外交付——请保留仍需上报的完整结论，丢弃已作废草稿。'
+
+  const parentSteer = (intent: 'question' | 'assign' | 'notice' = 'question') => createUserMessage({
+    source: {
+      kind: 'agent-message', form: 'relay', senderSessionId: sid('A'), senderSeatId: 'A', senderName: 'Name-A',
+      senderGeneration: 1, deliveryId: 'd-' + intent, topologyRevision: 1, turn: 1, deliveryKind: 'direct',
+      federationKey: 'k-' + intent, relation: 'child', intent, deliveryMode: intent === 'notice' ? 'inject' : 'steer',
+      causality: intent === 'notice' ? 'notice' : 'delegation',
+    } as never,
+    content: [{ type: 'text', text: 'Vertical message' }],
+  })
+  const humanSteer = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Human steer' }] })
+  const childUpward = createUserMessage({
+    source: {
+      kind: 'agent-message', form: 'relay', senderSessionId: sid('D'), senderSeatId: 'D', senderName: 'Name-D',
+      senderGeneration: 1, deliveryId: 'd-child', topologyRevision: 1, turn: 1, deliveryKind: 'direct',
+      federationKey: 'k-child', relation: 'parent', intent: 'question', deliveryMode: 'steer', causality: 'report',
+    } as never,
+    content: [{ type: 'text', text: 'Child question' }],
+  })
+
+  const makeJournal = () => {
+    const events: SessionEvent[] = []
+    const append = (type: SessionEvent['type'], data: unknown) => {
+      const seq = events.length
+      events.push({ type, data, seq, time: seq } as SessionEvent)
+      return seq
+    }
+    const planStep = async (seatId: string, turn: number, step: number, messages: readonly ReturnType<typeof createUserMessage>[],
+      options?: Parameters<SeatPromptJournal['plan']>[5]) => {
+      const journal = new SeatPromptJournal()
+      for (const e of events) journal.observe(e)
+      const notices = await journal.plan(snapshot(), seatId, locale, briefs, step === 1 ? 'agent-message' : undefined, options,
+        { turn, step, messages })
+      return notices.find(m => m.source.kind === 'team-delivery-boundary')
+    }
+    return { append, planStep }
+  }
+
+  // 1. Only tool-call / reasoning / empty text -> never triggers; tool-free text -> triggers once; multi-step loop -> no repeat;
+  //    new tool-free text + second steer -> triggers once for new seq; compaction before steer -> does NOT miss; compaction after -> does NOT false-trigger.
+  const j = makeJournal()
+  j.append('turn/start', { turn: 1 })
+  j.append('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Calling tool...' }, { type: 'tool-call', id: 'tc1', name: 'read', arguments: '{}' }] } })
+  expect(await j.planStep('B', 1, 2, [parentSteer('question')])).toBeUndefined()
+  j.append('assistant/message', { turn: 1, step: 2, message: { content: [{ type: 'reasoning', text: 'Thinking only' }] } })
+  expect(await j.planStep('B', 1, 3, [parentSteer('question')])).toBeUndefined()
+
+  const draft1 = j.append('assistant/message', { turn: 1, step: 3, message: { content: [{ type: 'text', text: 'Full 3000-char policy report.' }] } })
+  // Pure notice inject does NOT trigger
+  expect(await j.planStep('B', 1, 4, [parentSteer('notice')])).toBeUndefined()
+  // Upward child question does NOT trigger
+  expect(await j.planStep('B', 1, 4, [childUpward])).toBeUndefined()
+  // Compaction evicting draft1 BEFORE steer MUST still trigger (no missed reminder)
+  j.append('compaction/summary', { shadowedSeqs: [draft1] })
+  const note1 = await j.planStep('B', 1, 4, [parentSteer('question')])
+  expect(note1?.source).toMatchObject({ kind: 'team-delivery-boundary', turn: 1, undeliveredSeq: draft1 })
+  expect(note1?.content).toEqual([{ type: 'text', text: expectedText }])
+
+  // Commit note1 -> subsequent tool loop and repeat steer for same (turn, draft1) do NOT re-trigger
+  const note1Seq = j.append('user/message', note1!)
+  expect(await j.planStep('B', 1, 5, [])).toBeUndefined()
+  expect(await j.planStep('B', 1, 5, [parentSteer('assign')])).toBeUndefined()
+  // Compaction evicting note1 AFTER it was already reminded does NOT falsely re-trigger
+  j.append('compaction/summary', { shadowedSeqs: [note1Seq] })
+  expect(await j.planStep('B', 1, 6, [])).toBeUndefined()
+  expect(await j.planStep('B', 1, 6, [parentSteer('question')])).toBeUndefined()
+
+  // New tool-free draft in same turn + human steer -> triggers once for the new draft seq
+  const draft2 = j.append('assistant/message', { turn: 1, step: 6, message: { content: [{ type: 'text', text: 'Updated synthesis.' }] } })
+  const note2 = await j.planStep('B', 1, 7, [humanSteer])
+  expect(note2?.source).toMatchObject({ kind: 'team-delivery-boundary', turn: 1, undeliveredSeq: draft2 })
+  expect(note2?.content).toEqual([{ type: 'text', text: expectedText }])
+
+  // Confirmed explicit direct report to parent after draft2 suppresses reminder
+  expect(await j.planStep('B', 1, 7, [parentSteer('question')], {
+    hasDirectParentReportAfter: async (turn, afterSeq) => turn === 1 && afterSeq === draft2,
+  })).toBeUndefined()
+  const reportCallSeq = j.append('tool/call', { name: 'send_message', callId: 'rep-1', arguments: JSON.stringify({ agent: 'Name-A', intent: 'report', message: 'Sent.' }) })
+  expect(reportCallSeq).toBeGreaterThan(draft2)
+  j.append('tool/result', { message: { toolCallId: 'rep-1', isError: false, content: [{ type: 'text', text: JSON.stringify({ accepted: true, status: 'confirmed' }) }] } })
+  expect(await j.planStep('B', 1, 8, [parentSteer('question')])).toBeUndefined()
+
+  // After turn/end + compaction, Turn 2 Step 1 has zero carryover
+  j.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  j.append('turn/start', { turn: 2 })
+  expect(await j.planStep('B', 2, 1, [parentSteer('assign')])).toBeUndefined()
+
+  // 2. Team lead L0 (seat A) and single-member team ALWAYS have zero injection even on human steer
+  const leadJournal = makeJournal()
+  leadJournal.append('turn/start', { turn: 1 })
+  leadJournal.append('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Leader draft.' }] } })
+  expect(await leadJournal.planStep('A', 1, 2, [humanSteer])).toBeUndefined()
+
+  await change({ kind: 'draft', draft: { leaderSeatId: 'A', seats: [{
+    runId, seatId: 'A', displayName: 'Solo', parentSeatId: null, roleId: null, currentGeneration: 1, currentSessionId: sid('A'),
+  }] } })
+  expect(await leadJournal.planStep('A', 1, 2, [humanSteer])).toBeUndefined()
+
+  // 3. Static prefix and neighborhoodHash are completely unaffected
+  expect(buildStaticSeatPrefix(role, 'B', locale)).not.toContain(expectedText)
 })

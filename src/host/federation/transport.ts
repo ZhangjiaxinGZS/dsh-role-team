@@ -6,6 +6,7 @@ import type {} from '@deepseek-ai/dsh-subagent'
 import { z } from 'zod'
 import { FederationError, type FederatedSeat } from '../../shared/federation.js'
 import { normalizeScopeLabel } from '../../shared/federation-tasks.js'
+import { isDirectNoticeSource } from '../../shared/message-taxonomy.js'
 import type { FederationStore } from './store.js'
 import { withFederationFile } from './tasks.js'
 import { authorizeMessage } from './topology.js'
@@ -129,6 +130,7 @@ export interface Recipient {
 export interface FederationHost {
   resolveAgent(sessionId: string): Promise<Recipient>
   hasUnreadReport?(sessionId: string): boolean
+  queuedDeliveryIds?(sessionId: string): ReadonlySet<string>
 }
 
 export function isBufferedReport({ source }: UserMessage) {
@@ -142,6 +144,17 @@ export function nativeFederationHost(ctx: Context): FederationHost {
     return !!inbox && [...inbox.nextStep, ...inbox.nextTurn].some(({ source }) =>
       source.kind === 'agent-message' && 'relation' in source && source.relation === 'parent' &&
       'intent' in source && (source.intent === 'report' || source.intent === 'question') && !('causality' in source && source.causality === 'notice'))
+  }, queuedDeliveryIds(id) {
+    const inbox = ctx.agents?.get(SessionId(id))?.inbox
+    const ids = new Set<string>()
+    if (!inbox) return ids
+    for (const { source } of [...inbox.nextStep, ...inbox.nextTurn]) {
+      if (source.kind === 'agent-message' && !isDirectNoticeSource(source) &&
+        'deliveryKind' in source && source.deliveryKind === 'direct' &&
+        'deliveryId' in source && typeof source.deliveryId === 'string')
+        ids.add(source.deliveryId)
+    }
+    return ids
   }, async resolveAgent(id) {
     const result = await ctx.sessionController.resolveAgent(SessionId(id))
     if ('error' in result) throw result.error
@@ -197,6 +210,10 @@ export class FederationTransport {
 
   hasPendingChildren(sessionId: string) {
     return this.assigning.has(sessionId) || !!this.host.hasUnreadReport?.(sessionId)
+  }
+
+  queuedDeliveryIds(sessionId: string): ReadonlySet<string> {
+    return this.host.queuedDeliveryIds?.(sessionId) ?? new Set()
   }
 
   onConfirmed(listener: (records: readonly DeliveryReceipt[], quiet: ReadonlySet<string>) => Promise<void> | void) {
@@ -302,7 +319,9 @@ export class FederationTransport {
           const prior = rows.find(r => r.deliveryId === m.deliveryId && r.kind === kind)
           if (!prior) { rows.push(expected); return expected }
           const compatibleMode = prior.requestedMode === m.mode ||
-            (kind === 'settlement' && prior.requestedMode === 'followup' && m.mode === 'wake')
+            (kind === 'settlement' && prior.requestedMode === 'followup' && m.mode === 'wake') ||
+            (kind === 'direct' && prior.relation === 'sibling' && prior.requestedMode === 'steer' &&
+              (m.mode === 'followup' || m.mode === 'wake'))
           // A retry of a pre-intent operation keeps its recorded legacy semantics.
           const compatibleIntent = prior.intent === undefined
             ? m.intent === undefined || m.intent === legacyIntent(prior)
@@ -352,7 +371,7 @@ export class FederationTransport {
         signal?.throwIfAborted()
         if (!sameRoot(current.to, target) || current.relation !== r.relation) unavailable()
         const mode = r !== waking ? 'inject' : r.requestedMode === 'wake'
-          ? (agent.isRunning?.() ? 'steer' : 'followup') : r.requestedMode
+          ? (agent.isRunning?.() && r.relation !== 'sibling' ? 'steer' : 'followup') : r.requestedMode
         const urgent = r.intent === undefined ? m.urgent : r.urgent
         const source = { kind: 'agent-message', form: 'relay', senderSessionId: SessionId(r.from.sessionId),
           senderSeatId: r.from.seatId, senderName: current.senderName, senderGeneration: r.from.generation,

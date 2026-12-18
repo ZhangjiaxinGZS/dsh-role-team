@@ -1654,7 +1654,7 @@ it('short-circuits an empty wait and holds a fresh wait until the final settleme
   }
 }, 15_000)
 
-it('wakes an idle peer immediately for a steer and keeps its acknowledgement local', async () => {
+it('wakes an idle peer immediately for a followup and keeps its acknowledgement local', async () => {
   const team = await org()
   const manager = hostAgent(team, 'manager'), a = hostAgent(team, 'worker'), b = hostAgent(team, 'sibling')
   const { settlement } = federationRuntime()
@@ -1675,38 +1675,39 @@ it('wakes an idle peer immediately for a steer and keeps its acknowledgement loc
   await settlement.flush()
   expect(hostContext(a)).toContain('Did the check pass?')
   expect(a.session.ownEvents().filter(event => event.type === 'agent/inbox/spliced').map(event => event.data))
-    .toContainEqual(expect.objectContaining({ target: 'next-step', inserted: [expect.objectContaining({
-      source: expect.objectContaining({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'steer' }),
+    .toContainEqual(expect.objectContaining({ target: 'next-turn', inserted: [expect.objectContaining({
+      source: expect.objectContaining({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'followup' }),
     })] }))
   expect(a.session.ownEvents().filter(event => event.type === 'turn/end')).toHaveLength(2)
   expect(hostReports(manager)).toHaveLength(1)
 })
 
-it('delivers a busy peer’s question in the same turn and sends just one final assignment result', async () => {
+it('queues a busy peer’s question for the next turn so Turn 1 settles its full report and Turn 2 ends silently', async () => {
   const team = await wavePair()
   const chief = hostAgent(team, 'chief'), a = hostAgent(team, 'operator-a'), b = hostAgent(team, 'operator-b')
   const { settlement } = federationRuntime()
   const release = Promise.withResolvers<void>(), started = Promise.withResolvers<void>()
   const peerMessage = 'Which format are you using?'
-  const completed = 'The complete assignment result for Chief.'
+  const longFinal = 'Complete 3000-char parent report: ' + 'R'.repeat(3000)
+  const peerReply = 'Short peer-only reply.'
   let steps = 0
   model.script = async request => {
     if (request.sessionId !== a.id) return { text: 'Chief acknowledged the result.' }
     if (steps++ === 0) {
       started.resolve()
       await release.promise
-      return { text: 'Initial result.' }
+      return { text: longFinal }
     }
-    return { text: completed }
+    return { text: peerReply }
   }
 
   try {
     expect((await hostTool(chief, hostMessage('Operator A', 'Complete the assigned work.', 'assign'))).isError).toBeFalsy()
     await started.promise
     expect((await hostTool(b, hostMessage('Operator A', peerMessage, 'question'))).isError).toBeFalsy()
-    expect(a.inbox.nextTurn).toHaveLength(0)
-    expect(a.inbox.nextStep).toContainEqual(expect.objectContaining({
-      source: expect.objectContaining({ relation: 'sibling', deliveryMode: 'steer' }),
+    expect(a.inbox.nextStep).toHaveLength(0)
+    expect(a.inbox.nextTurn).toContainEqual(expect.objectContaining({
+      source: expect.objectContaining({ relation: 'sibling', deliveryMode: 'followup' }),
     }))
     release.resolve()
     await a.whenIdle()
@@ -1714,9 +1715,9 @@ it('delivers a busy peer’s question in the same turn and sends just one final 
     await chief.whenIdle()
     expect(steps).toBe(2)
     expect(hostContext(a)).toContain(peerMessage)
-    expect(a.session.ownEvents().filter(event => event.type === 'turn/end').map(event => event.data.turn)).toEqual([1])
+    expect(a.session.ownEvents().filter(event => event.type === 'turn/end').map(event => event.data.turn)).toEqual([1, 2])
     expect(await settlement.activeDelegationsOf(team.run.runId, rootBinding(team.seats.find(seat => seat.seatId === 'chief')!))).toEqual([])
-    expect(hostReports(chief).map(report => hostText(report.content).split('\n').slice(1).join('\n'))).toEqual([completed])
+    expect(hostReports(chief).map(report => hostText(report.content).split('\n').slice(1).join('\n'))).toEqual([longFinal])
   } finally {
     release.resolve()
     await a.whenIdle()
@@ -1724,7 +1725,7 @@ it('delivers a busy peer’s question in the same turn and sends just one final 
   }
 })
 
-it.each(['human followup', 'child question'] as const)('keeps a real wait open for a sibling steer and releases it for %s', async interrupt => {
+it.each(['human followup', 'child question'] as const)('keeps a real wait open for a sibling followup and releases it for %s', async interrupt => {
   const team = await wavePair('operator-a', true)
   const a = hostAgent(team, 'operator-a'), b = hostAgent(team, 'operator-b'), delegate = hostAgent(team, 'delegate')
   const { settlement } = federationRuntime()
@@ -1749,10 +1750,11 @@ it.each(['human followup', 'child question'] as const)('keeps a real wait open f
   try {
     await vi.waitFor(() => expect(activeLookup).toHaveBeenCalled())
     const lookupsBeforePeer = activeLookup.mock.calls.length
-    const sent = await hostTool(b, hostMessage('Operator A', 'A question for your next step.', 'question'))
+    const sent = await hostTool(b, hostMessage('Operator A', 'A question for your next turn.', 'question'))
     expect(sent.isError, hostText(sent.content)).toBeFalsy()
-    expect(a.inbox.nextStep).toContainEqual(expect.objectContaining({
-      source: expect.objectContaining({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'steer' }),
+    expect(a.inbox.nextStep).toHaveLength(0)
+    expect(a.inbox.nextTurn).toContainEqual(expect.objectContaining({
+      source: expect.objectContaining({ deliveryKind: 'direct', relation: 'sibling', deliveryMode: 'followup' }),
     }))
     await vi.waitFor(() => expect(activeLookup.mock.calls.length).toBeGreaterThan(lookupsBeforePeer))
     await activeLookup.mock.results.at(-1)?.value
@@ -3057,4 +3059,318 @@ it.each(['delegate', 'balanced', 'custom'] as const)('persists and clears scoped
   await prompt(lead.id, 'Finish the task.')
   await federationRuntime().settlement.flush()
   expect((await state()).ownScopes).toEqual([])
+})
+
+it('consumes multiple consecutive sibling questions in separate follow-up turns without hijacking Turn 1', async () => {
+  const team = await wavePair()
+  const chief = hostAgent(team, 'chief'), a = hostAgent(team, 'operator-a'), b = hostAgent(team, 'operator-b')
+  const { settlement } = federationRuntime()
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  const primaryReport = 'Primary 3000-char deliverable: ' + 'D'.repeat(3000)
+  let turnCalls = 0
+  model.script = async request => {
+    if (request.sessionId !== a.id) return { text: 'Chief received.' }
+    const call = ++turnCalls
+    if (call === 1) {
+      started.resolve()
+      await release.promise
+      return { text: primaryReport }
+    }
+    return { text: 'Peer reply #' + (call - 1) }
+  }
+  try {
+    expect((await hostTool(chief, hostMessage('Operator A', 'Produce primary report.', 'assign'))).isError).toBeFalsy()
+    await started.promise
+    expect((await hostTool(b, hostMessage('Operator A', 'Peer Q1', 'question'))).isError).toBeFalsy()
+    expect((await hostTool(b, hostMessage('Operator A', 'Peer Q2', 'question'))).isError).toBeFalsy()
+    expect(a.inbox.nextStep).toHaveLength(0)
+    expect(a.inbox.nextTurn).toHaveLength(2)
+    release.resolve()
+    await a.whenIdle()
+    await settlement.flush()
+    await chief.whenIdle()
+
+    expect(turnCalls).toBe(3)
+    expect(a.session.ownEvents().filter(e => e.type === 'turn/end').map(e => e.data.turn)).toEqual([1, 2, 3])
+    expect(hostContext(a)).toContain('Peer Q1')
+    expect(hostContext(a)).toContain('Peer Q2')
+    expect(hostReports(chief).map(r => hostText(r.content).split('\n').slice(1).join('\n'))).toEqual([primaryReport])
+    expect(await settlement.activeDelegationsOf(team.run.runId,
+      rootBinding(team.seats.find(s => s.seatId === 'chief')!))).toEqual([])
+  } finally {
+    release.resolve()
+    await a.whenIdle()
+    await settlement.flush()
+  }
+})
+
+it.each(['sender-first', 'receiver-first'] as const)('transfers a sibling handoff to a running peer via followup without premature closure (%s)', async order => {
+  const team = await wavePair()
+  const chief = hostAgent(team, 'chief'), a = hostAgent(team, 'operator-a'), b = hostAgent(team, 'operator-b')
+  const { settlement } = federationRuntime()
+  const aStarted = Promise.withResolvers<void>(), releaseA1 = Promise.withResolvers<void>()
+  const bHandedOff = Promise.withResolvers<void>(), releaseB = Promise.withResolvers<void>()
+  const releaseA2 = Promise.withResolvers<void>()
+  let aStep = 0, bStep = 0
+  model.script = async request => {
+    if (request.sessionId === chief.id) return { text: 'Chief consolidated both deliverables.' }
+    if (request.sessionId === a.id) {
+      if (++aStep === 1) {
+        aStarted.resolve()
+        await releaseA1.promise
+        return { text: 'Task 1 complete.' }
+      }
+      await releaseA2.promise
+      return { text: 'Handed-off Task 2 complete.' }
+    }
+    if (++bStep === 1) {
+      return { calls: [{ name: 'send_message', args: { agent: 'Operator A', intent: 'handoff', message: 'Take over Task 2.', scopes: ['mod.ts'] } }] }
+    }
+    bHandedOff.resolve()
+    await releaseB.promise
+    return { text: '' }
+  }
+
+  try {
+    expect((await hostTool(chief, hostMessage('Operator A', 'Do Task 1.', 'assign'))).isError).toBeFalsy()
+    await aStarted.promise
+    expect((await hostTool(chief, hostMessage('Operator B', 'Do Task 2.', 'assign'))).isError).toBeFalsy()
+    await bHandedOff.promise
+    expect(a.inbox.nextStep).toHaveLength(0)
+    expect(a.inbox.nextTurn).toContainEqual(expect.objectContaining({
+      source: expect.objectContaining({ relation: 'sibling', intent: 'handoff', deliveryMode: 'followup' }),
+    }))
+
+    if (order === 'sender-first') {
+      releaseB.resolve()
+      await b.whenIdle()
+      await settlement.flush()
+      releaseA1.resolve()
+      await vi.waitFor(() => expect(a.session.ownEvents().filter(e => e.type === 'turn/end').map(e => e.data.turn)).toContain(1))
+      await settlement.flush()
+      // Turn 1 MUST NOT close the unclaimed handoff edge.
+      const remaining = await settlement.activeDelegationsOf(team.run.runId,
+        rootBinding(team.seats.find(s => s.seatId === 'chief')!))
+      expect(remaining).toHaveLength(1)
+      expect(remaining[0]).toMatchObject({ toSeatId: 'operator-a', scopes: ['mod.ts'] })
+      releaseA2.resolve()
+    } else {
+      releaseA1.resolve()
+      await vi.waitFor(() => expect(a.session.ownEvents().filter(e => e.type === 'turn/end').map(e => e.data.turn)).toContain(1))
+      await settlement.flush()
+      releaseB.resolve()
+      await b.whenIdle()
+      await settlement.flush()
+      // B settling after A's Turn 1 MUST NOT misclassify A's Turn 1 report as having completed the handoff.
+      const remaining = await settlement.activeDelegationsOf(team.run.runId,
+        rootBinding(team.seats.find(s => s.seatId === 'chief')!))
+      expect(remaining).toHaveLength(1)
+      expect(remaining[0]).toMatchObject({ toSeatId: 'operator-a', scopes: ['mod.ts'] })
+      releaseA2.resolve()
+    }
+
+    await a.whenIdle()
+    await settlement.flush()
+    await chief.whenIdle()
+
+    expect(a.session.ownEvents().filter(e => e.type === 'turn/end').map(e => e.data.turn)).toEqual([1, 2])
+    expect(await settlement.activeDelegationsOf(team.run.runId,
+      rootBinding(team.seats.find(s => s.seatId === 'chief')!))).toEqual([])
+    const reports = hostReports(chief).map(r => hostText(r.content))
+    expect(reports.some(t => t.includes('Task 1 complete.'))).toBe(true)
+    expect(reports.some(t => t.includes('Handed-off Task 2 complete.'))).toBe(true)
+  } finally {
+    releaseB.resolve(); releaseA1.resolve(); releaseA2.resolve()
+    await Promise.allSettled([a.whenIdle(), b.whenIdle(), chief.whenIdle()])
+    await settlement.flush()
+  }
+})
+
+it.each(['en', 'zh'] as const)('injects delivery-boundary honesty note once on vertical steer after a tool-free draft (%s)', async locale => {
+  const team = await org(locale)
+  const chief = hostAgent(team, 'chief'), manager = hostAgent(team, 'manager')
+  const { settlement } = federationRuntime()
+  const draftStreamed = Promise.withResolvers<void>(), releaseStep1 = Promise.withResolvers<void>()
+  const draft = 'Full 3000-char policy analysis: ' + 'P'.repeat(3000)
+  const expectedNote = locale === 'en'
+    ? 'Delivery note: your earlier message in this turn was not sent to your supervisor because this turn is still active. Only your final closing message on turn end will be delivered—include all still-needed findings and omit any superseded draft.'
+    : '交付提醒：本轮此前的正文因回合尚未结束并未送达上级。最终仅以本轮结束时的终稿作为对外交付——请保留仍需上报的完整结论，丢弃已作废草稿。'
+  let managerSteps = 0
+  model.script = async request => {
+    if (request.sessionId !== manager.id) return { text: 'Chief received full synthesis.' }
+    const step = ++managerSteps
+    if (step === 1) {
+      return { text: draft, beforeFinish: async () => {
+        draftStreamed.resolve()
+        await releaseStep1.promise
+      } }
+    }
+    if (step === 2) return { calls: [{ name: 'list_agents' }] }
+    return { text: 'Combined final report including 16k correction and full analysis.' }
+  }
+
+  try {
+    expect((await hostTool(chief, hostMessage('Manager', 'Prepare complete policy analysis.', 'assign'))).isError).toBeFalsy()
+    await draftStreamed.promise
+    // Replicate HR Policy@99 -> L0@103: supervisor sends downward question steer right before Step 1 completes
+    expect((await hostTool(chief, hostMessage('Manager', 'Verify the 16k figure as well.', 'question'))).isError).toBeFalsy()
+    releaseStep1.resolve()
+    await manager.whenIdle()
+    await settlement.flush()
+    await chief.whenIdle()
+
+    const boundaryNotices = manager.session.ownEvents()
+      .filter(e => e.type === 'user/message')
+      .filter(e => e.data.source.kind === 'team-delivery-boundary')
+    expect(boundaryNotices).toHaveLength(1)
+    expect(hostText(boundaryNotices[0].data.content)).toBe(expectedNote)
+    expect(managerSteps).toBe(3)
+    expect(hostReports(chief).map(r => hostText(r.content).split('\n').slice(1).join('\n')))
+      .toEqual(['Combined final report including 16k correction and full analysis.'])
+
+    // Pure notice inject after tool-free draft MUST NOT trigger delivery-boundary note
+    const noticeStreamed = Promise.withResolvers<void>(), releaseNotice = Promise.withResolvers<void>()
+    let noticeStep = 0
+    model.script = async request => {
+      if (request.sessionId !== manager.id) return { text: 'Chief ok.' }
+      if (++noticeStep === 1) return { text: 'Turn 2 draft.', beforeFinish: async () => {
+        noticeStreamed.resolve()
+        await releaseNotice.promise
+      } }
+      return { text: 'Turn 2 final.' }
+    }
+    expect((await hostTool(chief, hostMessage('Manager', 'Run Turn 2.', 'assign'))).isError).toBeFalsy()
+    await noticeStreamed.promise
+    expect((await hostTool(chief, hostMessage('Manager', 'Passive FYI only.', 'notice'))).isError).toBeFalsy()
+    releaseNotice.resolve()
+    await manager.whenIdle()
+    await settlement.flush()
+    expect(manager.session.ownEvents().filter(e =>
+      e.type === 'user/message' && e.data.source.kind === 'team-delivery-boundary')).toHaveLength(1)
+
+    // L0 (team lead) receiving human steer after tool-free draft MUST have zero injection
+    const leadStreamed = Promise.withResolvers<void>(), releaseLead = Promise.withResolvers<void>()
+    let leadStep = 0
+    model.script = async () => {
+      if (++leadStep === 1) return { text: 'Leader draft.', beforeFinish: async () => {
+        leadStreamed.resolve()
+        await releaseLead.promise
+      } }
+      return { text: 'Leader final.' }
+    }
+    const leadRun = prompt(chief.id, 'Start leader work.')
+    await leadStreamed.promise
+    chief.steer(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Quick follow-up.' }] }))
+    releaseLead.resolve()
+    await leadRun
+    expect(chief.session.ownEvents().filter(e =>
+      e.type === 'user/message' && e.data.source.kind === 'team-delivery-boundary')).toHaveLength(0)
+  } finally {
+    releaseStep1.resolve()
+    await Promise.allSettled([manager.whenIdle(), chief.whenIdle()])
+    await settlement.flush()
+  }
+})
+
+it('preserves delivery-boundary honesty across mid-turn compaction, suppresses after direct report, and stays silent for solo teams', async () => {
+  const team = await org('en')
+  const manager = hostAgent(team, 'manager'), worker = hostAgent(team, 'worker')
+  const { settlement } = federationRuntime()
+  const draftStreamed = Promise.withResolvers<void>(), releaseStep1 = Promise.withResolvers<void>()
+  let workerStep = 0
+  model.script = async request => {
+    if (request.sessionId !== worker.id) return { text: 'Manager ok.' }
+    if (++workerStep === 1) return { text: 'Initial worker findings.', beforeFinish: async () => {
+      draftStreamed.resolve()
+      await releaseStep1.promise
+    } }
+    return { text: 'Complete worker final.' }
+  }
+  // Evict Step 1's undelivered assistant/message before Step 2 consumes the human steer.
+  const off = ctx.on('agent/pre-step', async ({ agent, step }, next) => {
+    if (agent === worker && step === 2) {
+      const draftEvent = worker.session.ownEvents().findLast(e => e.type === 'assistant/message')!
+      worker.session.append('compaction/summary', {
+        compactionId: crypto.randomUUID() as import('@deepseek-ai/dsh-compaction/types').CompactionId,
+        summary: [{ type: 'text', text: 'Compressed mid-turn' }], shadowedSeqs: [draftEvent.seq],
+        shadowedRange: { start: draftEvent.seq, end: draftEvent.seq }, shadowedTokenCount: 10, provider: 'fixture', model: 'fixture',
+      })
+    }
+    return next()
+  }, { prepend: true })
+  try {
+    expect((await hostTool(manager, hostMessage('Worker', 'Audit findings.', 'assign'))).isError).toBeFalsy()
+    await draftStreamed.promise
+    worker.steer(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Also verify item B.' }] }))
+    releaseStep1.resolve()
+    await worker.whenIdle()
+    await settlement.flush()
+    await manager.whenIdle()
+  } finally {
+    off()
+    releaseStep1.resolve()
+  }
+  expect(worker.session.ownEvents().filter(e =>
+    e.type === 'user/message' && e.data.source.kind === 'team-delivery-boundary')).toHaveLength(1)
+
+  // Confirmed explicit direct report after a tool-free draft suppresses any reminder on a subsequent parent steer.
+  const draft2Streamed = Promise.withResolvers<void>(), releaseDraft2 = Promise.withResolvers<void>()
+  let step2 = 0
+  model.script = async request => {
+    if (request.sessionId !== worker.id) return { text: 'Manager ok.' }
+    const s = ++step2
+    if (s === 1) return { text: 'Draft before direct report.', beforeFinish: async () => {
+      draft2Streamed.resolve()
+      await releaseDraft2.promise
+    } }
+    if (s === 2) return { calls: [hostMessage('Manager', 'Explicit confirmed report.', 'report')] }
+    if (s === 3) {
+      // Send parent steer after Step 2's confirmed direct report; Step 3 has only a tool call (no new tool-free text),
+      // so Step 4 consumes the parent steer with lastUndeliveredSeq still at Step 1 and direct report at Step 2 > Step 1.
+      expect((await hostTool(manager, hostMessage('Worker', 'Follow-up after your direct report.', 'question'))).isError).toBeFalsy()
+      return { calls: [{ name: 'list_agents' }] }
+    }
+    return { text: 'Closing after direct report.' }
+  }
+  try {
+    expect((await hostTool(manager, hostMessage('Worker', 'Run direct report turn.', 'assign'))).isError).toBeFalsy()
+    await draft2Streamed.promise
+    // Park a passive notice so Step 2 runs without triggering the boundary note, then Step 2 sends a direct report.
+    expect((await hostTool(manager, hostMessage('Worker', 'Passive FYI to keep turn open.', 'notice'))).isError).toBeFalsy()
+    releaseDraft2.resolve()
+    await worker.whenIdle()
+    await settlement.flush()
+    await manager.whenIdle()
+  } finally {
+    releaseDraft2.resolve()
+  }
+  expect(step2).toBe(4)
+  expect(hostContext(worker)).toContain('Follow-up after your direct report.')
+  // Neither Step 2 (pure notice) nor Step 4 (parent steer after confirmed direct report) may emit a reminder.
+  const allNotes = worker.session.ownEvents().filter(e =>
+    e.type === 'user/message' && e.data.source.kind === 'team-delivery-boundary')
+  expect(allNotes).toHaveLength(1)
+
+  // Solo team (single seat, no supervisor) MUST have zero delivery-boundary injection on human steer.
+  const solo = await service.createFederatedTeam({
+    operationId: 'solo-delivery-boundary', title: 'Solo', workspaceCwd: cwd, leaderSeatId: 'only', locale: 'en',
+    seats: [{ seatId: 'only', parentSeatId: null, roleId: null, displayName: 'Solo' }],
+  })
+  const soloAgent = ctx.agents.get(solo.seats[0].currentSessionId as SessionId)!
+  const soloStreamed = Promise.withResolvers<void>(), releaseSolo = Promise.withResolvers<void>()
+  let soloStep = 0
+  model.script = async () => {
+    if (++soloStep === 1) return { text: 'Solo draft.', beforeFinish: async () => {
+      soloStreamed.resolve()
+      await releaseSolo.promise
+    } }
+    return { text: 'Solo final.' }
+  }
+  const soloRun = prompt(soloAgent.id, 'Start solo work.')
+  await soloStreamed.promise
+  soloAgent.steer(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Add one note.' }] }))
+  releaseSolo.resolve()
+  await soloRun
+  expect(soloAgent.session.ownEvents().filter(e =>
+    e.type === 'user/message' && e.data.source.kind === 'team-delivery-boundary')).toHaveLength(0)
 })

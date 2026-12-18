@@ -93,8 +93,8 @@ const sopRules = {
 }
 
 const schedulingRules = {
-  zh: '自领 ownScopes 或给忙席叠派前，查 directReportsLoad 中职责匹配且 idle、openDelegations 和 unreadBufferedReports 均为 0 的直属。勿为用空闲席而错派专岗。idle 且 openDelegations>0 按待审批或待决处理，未完工。暂难处理的确凿次级阻塞记入 update_scoped_brief 待办或派给上述合适直属。',
-  en: 'Before claiming ownScopes or stacking work on a busy seat, check directReportsLoad for idle direct reports with matching duties and both openDelegations and unreadBufferedReports at 0. Never misassign specialist work to fill capacity. Treat idle with openDelegations>0 as awaiting approval or a decision, still unfinished. Record verified deferred blockers as todos in update_scoped_brief or assign them to such qualified available reports.',
+  zh: '优先读取最近调度回执中的 directReportsLoad，首次正常派发无需专门调用 list_agents。自领 ownScopes 或给忙席叠派前，查 directReportsLoad 中职责匹配且 idle、openDelegations 和 unreadBufferedReports 均为 0 的直属。勿为用空闲席而错派专岗。idle 且 openDelegations>0 按待审批或待决处理，未完工。暂难处理的确凿次级阻塞记入 update_scoped_brief 待办或派给上述合适直属。',
+  en: 'Prefer directReportsLoad from recent dispatch receipts; normal initial dispatch does not require calling list_agents. Before claiming ownScopes or stacking work on a busy seat, check directReportsLoad for idle direct reports with matching duties and both openDelegations and unreadBufferedReports at 0. Never misassign specialist work to fill capacity. Treat idle with openDelegations>0 as awaiting approval or a decision, still unfinished. Record verified deferred blockers as todos in update_scoped_brief or assign them to such qualified available reports.',
 }
 
 const managementScope = {

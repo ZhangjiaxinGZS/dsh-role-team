@@ -426,13 +426,15 @@ it('rejects upward notices and reports the durable transport decision without sa
   expect(result).not.toHaveProperty('deliveryEffect')
 })
 
-it('steers peers, parents and children alike', async () => {
+it('routes peers to followup and keeps parent and child messages on steer', async () => {
   const { services, send } = fixture()
   await testScope(services, 'a').call('send_message', { agent: 'WorkerB', message: 'Peer question' })
+  await testScope(services, 'a').call('send_message', { agent: 'WorkerB', message: 'Peer handoff', intent: 'handoff' })
+  await testScope(services, 'a').call('send_message', { agent: 'Manager', message: 'Upward question', intent: 'question' })
   await testScope(services, 'a').call('send_message', { agent: 'Manager', message: 'Upward report', intent: 'report' })
   await testScope(services).call('send_message', { agent: 'WorkerA', message: 'Assignment' })
   expect(send.mock.calls.map(([message]) => [message.toSeatId, message.mode])).toEqual([
-    ['b', 'steer'], ['manager', 'steer'], ['a', 'steer'],
+    ['b', 'followup'], ['b', 'followup'], ['manager', 'steer'], ['manager', 'steer'], ['a', 'steer'],
   ])
 })
 

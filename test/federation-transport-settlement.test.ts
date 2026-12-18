@@ -1064,3 +1064,53 @@ it.each(['D', 'C'])('replays v6 %s ownership ordering and permits the settled ZI
   await bus.send(message('R', { from: binding('T'), deliveryId: 'T-done', intent: 'report' }))
   expect(await claimScope('R', modules('zipfile'), 289)).toEqual({ ownScopes: modules('zipfile') })
 })
+
+it('routes wake deliveries by causal authority: sibling always followup, running vertical steer, idle followup, and idempotent retries', async () => {
+  // Running targets: sibling question/handoff -> followup; parent & child -> steer; notice -> inject
+  running.add('session-y').add('session-a').add('session-x')
+  await bus.send(message('y', { deliveryId: 'sib-q-run', mode: 'wake', intent: 'question' }))
+  await bus.send(message('y', { deliveryId: 'sib-h-run', mode: 'wake', intent: 'handoff' }))
+  await bus.send(message('a', { deliveryId: 'up-q-run', mode: 'wake', intent: 'question' }))
+  await bus.send(message('x', { from: binding('a'), deliveryId: 'down-a-run', mode: 'wake', intent: 'assign' }))
+  await bus.send(message('y', { deliveryId: 'sib-notice-run', mode: 'wake', intent: 'notice' }))
+  expect(calls.map(c => [c.msg.source.kind === 'agent-message' && 'deliveryId' in c.msg.source ? c.msg.source.deliveryId : '', c.mode])).toEqual([
+    ['sib-q-run', 'followup'],
+    ['sib-h-run', 'followup'],
+    ['up-q-run', 'steer'],
+    ['down-a-run', 'steer'],
+    ['sib-notice-run', 'inject'],
+  ])
+
+  // Idle targets: wake -> followup for all relations; notice -> rejected (recipient_idle)
+  running.clear()
+  calls.length = 0
+  await bus.send(message('y', { deliveryId: 'sib-q-idle', mode: 'wake', intent: 'question' }))
+  await bus.send(message('a', { deliveryId: 'up-q-idle', mode: 'wake', intent: 'question' }))
+  await bus.send(message('x', { from: binding('a'), deliveryId: 'down-a-idle', mode: 'wake', intent: 'assign' }))
+  expect(calls.map(c => [c.msg.source.kind === 'agent-message' && 'deliveryId' in c.msg.source ? c.msg.source.deliveryId : '', c.mode])).toEqual([
+    ['sib-q-idle', 'followup'],
+    ['up-q-idle', 'followup'],
+    ['down-a-idle', 'followup'],
+  ])
+  expect(await bus.send(message('y', { deliveryId: 'sib-notice-idle', mode: 'wake', intent: 'notice' }))).toMatchObject({
+    accepted: false, status: 'not_sent', reason: 'recipient_idle', recipientWoken: false,
+  })
+
+  // Idempotent retry across followup queue (including legacy unconfirmed sibling steer -> followup upgrade)
+  calls.length = 0
+  running.add('session-y')
+  flush.mockResolvedValueOnce(false)
+  const retryHandoff = message('y', { deliveryId: 'retry-handoff', mode: 'followup', intent: 'handoff' })
+  expect(await bus.send(retryHandoff)).toMatchObject({ status: 'unconfirmed', requestedMode: 'followup' })
+  restart()
+  expect(await bus.send(retryHandoff)).toMatchObject({ status: 'confirmed', requestedMode: 'followup' })
+  expect(calls).toHaveLength(1)
+
+  calls.length = 0
+  flush.mockResolvedValueOnce(false)
+  const legacySibling = message('y', { deliveryId: 'legacy-sib', mode: 'steer', intent: 'question' })
+  expect(await bus.send(legacySibling)).toMatchObject({ status: 'unconfirmed', requestedMode: 'steer' })
+  restart()
+  expect(await bus.send({ ...legacySibling, mode: 'followup' })).toMatchObject({ status: 'confirmed', requestedMode: 'steer' })
+  expect(calls).toHaveLength(1)
+})

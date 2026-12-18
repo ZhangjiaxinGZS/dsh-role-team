@@ -1200,6 +1200,8 @@ export class FederationRuntime implements FederatedRuntimeView {
                 (task.ownerSeatId === seatId || (task.needsHandoff && task.assignedBySeatId === seatId)))
               return open.length ? { open: open.length, handoff: open.filter(task => task.needsHandoff).length } : null
             },
+            hasDirectParentReportAfter: async (turn, afterSeq) => (await this.transport.directReceipts(caller, turn))
+              .some(r => r.relation === 'parent' && r.intent === 'report' && r.senderSeq > afterSeq),
           },
         )
         // Subscribe before returning the agent without blocking cold delivery on replay of this run.

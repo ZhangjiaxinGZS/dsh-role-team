@@ -152,6 +152,7 @@ const reportSchema = z.object({
   status: z.enum(['pending', 'confirmed']), reference: z.string().optional(),
   causality: z.enum(['report', 'notice']).optional(),
   closedDelegations: z.array(z.string()).optional(),
+  deferredDelegations: z.array(z.string()).optional(),
   transfer: delegation.optional(),
   deliveryMode: z.enum(['inject', 'wake']).optional(),
   urgent: z.boolean().optional(),
@@ -164,7 +165,38 @@ interface FinishedTurn {
   end: End
   events: readonly SessionEvent[]
   pendingChildren: boolean
+  unclaimedDeliveries?: ReadonlySet<string>
   recoveryGuard?: (edges: Delegations) => boolean
+}
+
+function directDeliveryId(source: unknown): string | undefined {
+  if (!source || typeof source !== 'object' || isDirectNoticeSource(source)) return
+  const data = source as Record<string, unknown>
+  if (data.kind === 'agent-message' && data.deliveryKind === 'direct' && typeof data.deliveryId === 'string')
+    return data.deliveryId
+}
+
+function unclaimedDeliveriesAt(events: readonly SessionEvent[], endSeq: number): Set<string> {
+  const admitted = new Set<string>()
+  for (const event of events) {
+    if (event.seq >= endSeq) break
+    if (event.type !== 'user/message') continue
+    const id = directDeliveryId(event.data.source)
+    if (id) admitted.add(id)
+  }
+  const unclaimed = new Set<string>()
+  for (const event of events) {
+    if (event.type === 'agent/inbox/spliced') {
+      for (const message of event.data.inserted) {
+        const id = directDeliveryId(message.source)
+        if (id && !admitted.has(id)) unclaimed.add(id)
+      }
+    } else if (event.type === 'user/message' && event.seq >= endSeq) {
+      const id = directDeliveryId(event.data.source)
+      if (id && !admitted.has(id)) unclaimed.add(id)
+    }
+  }
+  return unclaimed
 }
 type Waiter = {
   turn: FinishedTurn
@@ -278,7 +310,10 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
   const reason = end.data.reason.kind
   const header = '[' + [settlementLabel(turn.from, parent, seats) + ' (gen ' + turn.from.generation + ')',
     'turn ' + end.data.turn, origin, reason, ...(reason === 'completed' ? [] : ['部分结果'])].join(' · ') + ']'
-  const parentEdges = edges.filter(edge => matchesDelegation(edge, parent, turn.from)).map(edge => edge.id)
+  const deferred = turn.unclaimedDeliveries?.size ? [...turn.unclaimedDeliveries] : undefined
+  const parentEdges = edges
+    .filter(edge => matchesDelegation(edge, parent, turn.from) && !turn.unclaimedDeliveries?.has(edge.id))
+    .map(edge => edge.id)
   const owesParent = parentEdges.length > 0 || relays.some(source =>
     (('senderSeatId' in source && source.senderSeatId === parent.seatId) ||
       ('senderSessionId' in source && source.senderSessionId === parent.sessionId)) &&
@@ -292,6 +327,7 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
   const wake = (causality: 'report' | 'notice', closesDelegation: boolean, output = body): SettlementReport => ({
     key, parent, action: 'wake', status: 'pending', text: header + '\n' + (output || '本轮无文本终稿'),
     causality, closedDelegations: closesDelegation ? parentEdges : [],
+    ...(deferred && { deferredDelegations: deferred }),
     ...(urgent && { urgent: true }),
   })
   const silent: SettlementReport = { key, parent, action: 'silent', status: 'confirmed', text: '' }
@@ -788,7 +824,7 @@ export class FederationSettlement {
         if (keys.size) {
           for (const event of events) {
             if (event.type === 'turn/end' && keys.delete(settlementKey(from, event.seq)))
-              turns.push([from, session, events, event])
+              turns.push([from, session, events, event, undefined, unclaimedDeliveriesAt(events, event.seq)])
           }
           if (keys.size) throw new Error('Missing source turn for pending settlement: ' + id)
         }
@@ -805,12 +841,12 @@ export class FederationSettlement {
             return current && matchesDelegation(current, edge.from, from)
           }) &&
           ![...edges.values()].some(edge => sameRoot(edge.to, from) && !ids.has(edge.id))
-        turns.push([from, session, events, end, guard])
+        turns.push([from, session, events, end, guard, unclaimedDeliveriesAt(events, end.seq)])
       } catch (error) { this.options.onReconcileError?.(error) }
     }
-    await Promise.all(turns.map(async ([from, session, events, end, guard]) => {
+    await Promise.all(turns.map(async ([from, session, events, end, guard, unclaimed]) => {
       try {
-        const result = await this.settle(from, session, events, end, guard)
+        const result = await this.settle(from, session, events, end, guard, unclaimed)
         if (result?.status === 'pending' || (!result && !guard))
           throw new Error('Unconfirmed settlement for ' + from.sessionId)
       } catch (error) { this.options.onReconcileError?.(error) }
@@ -828,7 +864,7 @@ export class FederationSettlement {
     let buffer: SessionEvent[] | undefined = []
     let turnEvents: SessionEvent[] = []
     const pending: Promise<unknown>[] = []
-    const observe = (event: SessionEvent, replay: boolean) => {
+    const observe = (event: SessionEvent, replay: boolean, replayEvents?: readonly SessionEvent[]) => {
       if (!session.isOwnSeq(event.seq)) return
       // A fast recipient can already be acting on the report while the sender is still flushing it.
       if (event.type === 'user/message') {
@@ -839,7 +875,10 @@ export class FederationSettlement {
       if (event.type === 'turn/start') turnEvents = [event]
       else if (turnEvents.length) turnEvents.push(event)
       if (event.type !== 'turn/end') return
-      const done = this.settle(binding, session, turnEvents, event).then(report => {
+      const unclaimed = replay && replayEvents ? unclaimedDeliveriesAt(replayEvents, event.seq) : undefined
+      const done = (unclaimed
+        ? this.settle(binding, session, turnEvents, event, undefined, unclaimed)
+        : this.settle(binding, session, turnEvents, event)).then(report => {
         if (report?.status === 'pending') onError(new Error('Unconfirmed federation settlement ' + report.key))
       })
       if (replay) pending.push(done)
@@ -854,8 +893,11 @@ export class FederationSettlement {
     try {
       {
         using cut = await scope.sessionQuery.observeSession(session.id, { projectionMode: 'none' })
-        for (let i = Number(cut.inheritedEventCount); i < cut.events.length; i++) observe(cut.events[i], true)
-        for (const event of buffer) if (event.seq > cut.cursor) observe(event, true)
+        const replayEvents = [
+          ...cut.events.slice(Number(cut.inheritedEventCount)),
+          ...buffer.filter(event => event.seq > cut.cursor),
+        ]
+        for (const event of replayEvents) observe(event, true, replayEvents)
         buffer = undefined
       }
       await Promise.all(pending)
@@ -864,7 +906,7 @@ export class FederationSettlement {
 
   /** The seq range must begin with this turn's own start and end at the matching close. */
   async settle(from: RootBinding, session: RootLog, history: readonly SessionEvent[], end: End,
-    recoveryGuard?: FinishedTurn['recoveryGuard']) {
+    recoveryGuard?: FinishedTurn['recoveryGuard'], unclaimedOverride?: ReadonlySet<string>) {
     if (session.id !== from.sessionId || session.header.origin === 'subagent' ||
       !session.isOwnSeq(end.seq) || end.data.reason.kind === 'forked') return
     const { seats } = this.transport.store.read(from.runId)
@@ -879,7 +921,8 @@ export class FederationSettlement {
     // Freeze at turn/end, before another turn can claim an unread final or a prior batch can finish.
     const arriving = this.pendingDelegationChanges.get(from.runId)?.get(from.sessionId)?.unread
     const pendingChildren = this.transport.hasPendingChildren(from.sessionId) || hasUnseenReport(events, arriving)
-    const turn = { key, from, parent: parent ? rootBinding(parent) : null, end, events, pendingChildren, recoveryGuard }
+    const unclaimedDeliveries = unclaimedOverride ?? this.transport.queuedDeliveryIds(from.sessionId)
+    const turn = { key, from, parent: parent ? rootBinding(parent) : null, end, events, pendingChildren, unclaimedDeliveries, recoveryGuard }
     return new Promise<SettlementReport | undefined>((resolve, reject) => {
       if (!this.scheduled) this.scheduled = setImmediate(() => this.drain())
       this.queue.push({ turn, resolve, reject })
@@ -950,9 +993,13 @@ export class FederationSettlement {
             const transfer = report.transfer!
             const handoff = (await this.transport.directReceipts(turn.from, turn.end.data.turn))
               .find(receipt => receipt.deliveryId === transfer.id)
-            const alreadyReported = receipts.some(r => r.relation === 'parent' && sameRoot(r.from, transfer.to) &&
-              sameRoot(r.to, transfer.from) && (r.confirmationOrder ?? 0) > (handoff?.confirmationOrder ?? 0) &&
-              (isDirectReport(r) || outcomes.get(r.deliveryId)?.causality === 'report'))
+            const alreadyReported = receipts.some(r => {
+              if (r.relation !== 'parent' || !sameRoot(r.from, transfer.to) ||
+                !sameRoot(r.to, transfer.from) || (r.confirmationOrder ?? 0) <= (handoff?.confirmationOrder ?? 0)) return false
+              if (isDirectReport(r)) return true
+              const outcome = outcomes.get(r.deliveryId)
+              return outcome?.causality === 'report' && !outcome.deferredDelegations?.includes(transfer.id)
+            })
             const sameBatch = [...plans.values()].find(({ turn, report }) => report.causality === 'report' &&
               report.parent && sameRoot(report.parent, transfer.from) && sameRoot(turn.from, transfer.to) &&
               turn.events.some(event => event.type === 'user/message' && 'deliveryId' in event.data.source &&

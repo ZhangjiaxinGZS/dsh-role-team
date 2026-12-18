@@ -517,7 +517,8 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       const { parent, siblings, children } = projectNeighborhood(seats, seatId)
       const toSeatId = resolveAddress(args.agent, parent ? [parent, ...siblings, ...children] : children)
       if (args.intent === 'notice' && parent?.seatId === toSeatId) rejectUpwardNotice(language)
-      const mode = args.intent === 'notice' ? 'inject' : 'steer'
+      const mode = args.intent === 'notice' ? 'inject'
+        : siblings.some(seat => seat.seatId === toSeatId) ? 'followup' : 'steer'
       let receipt
       try {
         if (args.intent === 'report' && parent?.seatId === toSeatId && sends.some(call => call.id === exec.callId) &&

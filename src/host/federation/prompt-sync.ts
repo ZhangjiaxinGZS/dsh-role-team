@@ -6,7 +6,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '../team-runtime/policy.js'
 import { dispatchDeliveryRule, federatedPolicyRules, supervisorPriority } from '../../shared/policy.js'
-import { isHumanInputSource, isRelayInputSource } from '../../shared/message-taxonomy.js'
+import { isAmbientContextSource, isDirectNoticeSource, isHumanInputSource, isRelayInputSource } from '../../shared/message-taxonomy.js'
 import type { LeaderPolicy, Snapshot } from '../../shared/index.js'
 import { FederationError, type FederatedRun, type FederatedSeat } from '../../shared/federation.js'
 import { BriefReminderTracker, planBriefDelivery, planCharterDelivery, type CharterCursor, type BriefCursor } from '../../shared/federation-briefs.js'
@@ -25,6 +25,12 @@ export interface FederatedPromptOptions {
   policyOf?: () => LeaderPolicy | undefined
   delegationState?: () => Promise<{ active: ActiveDelegation[]; ownScopes?: string[]; buffered: boolean }>
   taskSummaryOf?: (seatId: string) => Promise<{ open: number; handoff: number } | null>
+  hasDirectParentReportAfter?: (turn: number, afterSeq: number) => Promise<boolean>
+}
+export interface StepDeliveryContext {
+  turn: number
+  step: number
+  messages: readonly UserMessage[]
 }
 export interface TopologyCursor {
   topologyRevision: number
@@ -44,6 +50,7 @@ declare module '@deepseek-ai/dsh-llm' {
     'team-own-scoped-brief': { kind: 'team-own-scoped-brief'; form: 'notice'; summary: string; cursor: BriefCursor }
     'team-experience-recovery': { kind: 'team-experience-recovery'; form: 'notice'; summary: string; names: string[]; restored: string[] }
     'team-delegation-state': { kind: 'team-delegation-state'; form: 'notice'; summary: string; compactionSeq: number }
+    'team-delivery-boundary': { kind: 'team-delivery-boundary'; form: 'notice'; summary: string; turn: number; undeliveredSeq: number }
     'team-task-reminder': { kind: 'team-task-reminder'; form: 'notice'; summary: string; key: string }
     'team-scoped-brief-reminder': { kind: 'team-scoped-brief-reminder'; form: 'notice'; summary: string; emptyScope?: BriefReminderScope }
   }
@@ -115,6 +122,32 @@ function toolReceipt(content: readonly ContentBlock[]) {
   } catch { /* Older tool results may not carry a structured receipt. */ }
 }
 
+function isVerticalSteerSource(source: UserMessage['source'], parentSeatId: string, parentSessionId: string): boolean {
+  if (isAmbientContextSource(source) || isDirectNoticeSource(source)) return false
+  if (isHumanInputSource(source)) return true
+  if (source.kind !== 'agent-message') return false
+  if ('deliveryMode' in source && source.deliveryMode === 'inject') return false
+  if (('intent' in source && source.intent === 'notice') || ('causality' in source && source.causality === 'notice')) return false
+  return ('relation' in source && source.relation === 'child') ||
+    ('senderSeatId' in source && source.senderSeatId === parentSeatId) ||
+    ('senderSessionId' in source && source.senderSessionId === parentSessionId)
+}
+
+function directReportTarget(raw: unknown): string | undefined {
+  let args = raw
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args) } catch { return }
+  }
+  if (!args || typeof args !== 'object') return
+  const record = args as Record<string, unknown>
+  if (record.intent === 'report' && typeof record.agent === 'string') return record.agent
+}
+
+const DELIVERY_BOUNDARY_NOTE = {
+  en: 'Delivery note: your earlier message in this turn was not sent to your supervisor because this turn is still active. Only your final closing message on turn end will be delivered—include all still-needed findings and omit any superseded draft.',
+  zh: '交付提醒：本轮此前的正文因回合尚未结束并未送达上级。最终仅以本轮结束时的终稿作为对外交付——请保留仍需上报的完整结论，丢弃已作废草稿。',
+} as const
+
 class DocumentSubscription<Cursor, Receipt> {
   private notice: Cursor | null = null
   private readonly noticeSeqs = new Set<number>()
@@ -182,6 +215,11 @@ export class SeatPromptJournal {
   private progress: { seq: number; time: number; kind: 'human' | 'dispatch' }[] = []
   private readonly pendingPtc = new Set<string>()
   private humanSeq: number | undefined
+  private activeTurn: number | undefined
+  private lastUndeliveredSeq: number | undefined
+  private remindedDeliveryKey: string | undefined
+  private readonly directReportCalls = new Map<string, { seq: number; agent: string }>()
+  private confirmedDirectReports: { seq: number; agent: string }[] = []
 
   observe(e: SessionEvent) {
     this.experiences.observe(e)
@@ -199,11 +237,42 @@ export class SeatPromptJournal {
     if (e.type === 'turn/start') {
       this.humanSeq = undefined
       this.documentCalls.clear()
+      this.activeTurn = e.data.turn
+      this.lastUndeliveredSeq = undefined
+      this.remindedDeliveryKey = undefined
+      this.directReportCalls.clear()
+      this.confirmedDirectReports = []
+    }
+    if (e.type === 'turn/end') {
+      if (this.activeTurn === e.data.turn) {
+        this.activeTurn = undefined
+        this.lastUndeliveredSeq = undefined
+        this.remindedDeliveryKey = undefined
+        this.directReportCalls.clear()
+        this.confirmedDirectReports = []
+      }
+      return
+    }
+    if (e.type === 'assistant/message') {
+      if (e.data.turn === this.activeTurn) {
+        const blocks = e.data.message.content
+        if (!blocks.some(b => b.type === 'tool-call')) {
+          const hasPublicBody = blocks.some(b =>
+            (b.type === 'text' && b.text.trim().length > 0) ||
+            ((b.type === 'file' || b.type === 'image') && !!(b.attachment.name || b.attachment.attachmentId)))
+          if (hasPublicBody) this.lastUndeliveredSeq = e.seq
+        }
+      }
+      return
     }
     if (e.type === 'user/message') {
       if (e.sourceEventSeqs?.length) return
       const src = e.data.source
       if (src.kind === 'team-delegation-state' && src.compactionSeq === this.delegationCheck) this.delegationCheck = undefined
+      if (src.kind === 'team-delivery-boundary') {
+        if (src.turn === this.activeTurn) this.remindedDeliveryKey = `${src.turn}:${src.undeliveredSeq}`
+        return
+      }
       if (src.kind === 'team-topology') {
         if (!this.topology || this.topology.generation !== src.cursor.generation || this.topology.tenure !== src.cursor.tenure ||
           !!this.topology.childIds.length !== !!src.cursor.childIds.length) {
@@ -239,10 +308,34 @@ export class SeatPromptJournal {
       return
     }
     this.observeDocumentWrite(e)
+    this.observeDirectReport(e)
     if ((e.type === 'tool/call' || e.type === 'tool/ptc-dispatch-start' || e.type === 'tool/ptc-dispatch') && e.data.name === 'send_message') {
       if (e.type === 'tool/ptc-dispatch-start') this.pendingPtc.add(e.data.subCallId)
       if (e.type === 'tool/ptc-dispatch' && this.pendingPtc.delete(e.data.subCallId)) return
       this.count(e, 'dispatch')
+    }
+  }
+
+  private observeDirectReport(e: SessionEvent) {
+    if (this.activeTurn === undefined) return
+    if (e.type === 'tool/call' && e.data.name === 'send_message') {
+      const agent = directReportTarget(e.data.arguments)
+      if (agent) this.directReportCalls.set(e.data.callId, { seq: e.seq, agent })
+    } else if (e.type === 'tool/ptc-dispatch-start' && e.data.name === 'send_message') {
+      const agent = directReportTarget(e.data.arguments)
+      if (agent) this.directReportCalls.set(e.data.subCallId, { seq: e.seq, agent })
+    } else if (e.type === 'tool/result') {
+      const call = this.directReportCalls.get(e.data.message.toolCallId)
+      if (!call) return
+      this.directReportCalls.delete(e.data.message.toolCallId)
+      if (!e.data.message.isError && toolReceipt(e.data.message.content)?.accepted === true)
+        this.confirmedDirectReports.push(call)
+    } else if (e.type === 'tool/ptc-dispatch') {
+      const call = this.directReportCalls.get(e.data.subCallId)
+      if (!call) return
+      this.directReportCalls.delete(e.data.subCallId)
+      if (!e.data.isError && toolReceipt(e.data.content)?.accepted === true)
+        this.confirmedDirectReports.push(call)
     }
   }
 
@@ -304,7 +397,7 @@ export class SeatPromptJournal {
   }
 
   async plan(snapshot: SnapshotView, seatId: string, locale: Locale, briefs: ScopedBriefStore, firstStep: 'user' | 'agent-message' | undefined,
-    options: FederatedPromptOptions = {}) {
+    options: FederatedPromptOptions = {}, stepContext?: StepDeliveryContext) {
     const topology = planTopologySuffix(this.topology, snapshot, seatId, locale, !!this.topology && !this.topologySeqs.size, options.dutyOf)
     const cursor = topology.cursor
     const self = snapshot.seats.find(s => s.seatId === seatId)!
@@ -404,6 +497,26 @@ export class SeatPromptJournal {
       notices.push(createUserMessage({ source: { kind: 'team-experience-recovery', form: 'notice', names, restored,
         summary: en ? 'Compacted experiences' : '已压缩的经验' }, content: [{ type: 'text', text }] }))
     }
+    const parent = !cursor.leader && self.parentSeatId
+      ? snapshot.seats.find(s => s.runId === snapshot.run.runId && s.seatId === self.parentSeatId && s.status === 'active')
+      : undefined
+    if (parent && stepContext && stepContext.step > 1 && this.activeTurn === stepContext.turn &&
+      this.lastUndeliveredSeq !== undefined &&
+      this.remindedDeliveryKey !== `${stepContext.turn}:${this.lastUndeliveredSeq}` &&
+      stepContext.messages.some(m => isVerticalSteerSource(m.source, parent.seatId, parent.currentSessionId))) {
+      const undeliveredSeq = this.lastUndeliveredSeq
+      const reported = options.hasDirectParentReportAfter
+        ? await options.hasDirectParentReportAfter(stepContext.turn, undeliveredSeq)
+        : this.confirmedDirectReports.some(r => r.seq > undeliveredSeq &&
+            (r.agent === parent.seatId || r.agent === parent.displayName))
+      if (!reported) {
+        notices.push(createUserMessage({
+          source: { kind: 'team-delivery-boundary', form: 'notice', summary: en ? 'Delivery boundary note' : '交付边界提醒',
+            turn: stepContext.turn, undeliveredSeq },
+          content: [{ type: 'text', text: DELIVERY_BOUNDARY_NOTE[locale] }],
+        }))
+      }
+    }
     const compactedSeq = this.compactedSeq
     if (options.taskSummaryOf && (topology.notice || compactedSeq !== this.checkedCompactionSeq)) {
       // Restoring a document alone does not invalidate a retained task reminder.
@@ -500,12 +613,13 @@ export async function installFederatedPrompt(agent: Agent, runId: string, seatId
     if (!initial) return { kind: 'reject' as const }
     const matches = (current: ReturnType<typeof readActive>) => current?.run.topologyRevision === initial.run.topologyRevision
       && current.generation === initial.generation
-    const planned = await journal.plan(initial, seatId, locale, briefs, firstStep, options)
+    const stepContext: StepDeliveryContext = { turn: payload.turn, step: payload.step, messages: decision.messages }
+    const planned = await journal.plan(initial, seatId, locale, briefs, firstStep, options, stepContext)
     if (!planned.length && matches(readActive())) return decision
     return topology.transact(async () => {
       const latest = readActive()
       if (!latest) return { kind: 'reject' as const }
-      const notices = matches(latest) ? planned : await journal.plan(latest, seatId, locale, briefs, firstStep, options)
+      const notices = matches(latest) ? planned : await journal.plan(latest, seatId, locale, briefs, firstStep, options, stepContext)
       return notices.length ? { ...decision, messages: [...decision.messages, ...notices] } : decision
     })
   })

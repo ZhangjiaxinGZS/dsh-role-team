@@ -11,6 +11,7 @@ export const TEAM_CONTEXT_NOTICES = {
   'team-own-scoped-brief': { visibleInChat: true },
   'team-experience-recovery': { visibleInChat: false },
   'team-delegation-state': { visibleInChat: false },
+  'team-delivery-boundary': { visibleInChat: false },
   'team-task-reminder': { visibleInChat: true },
   'team-scoped-brief-reminder': { visibleInChat: true },
 } as const

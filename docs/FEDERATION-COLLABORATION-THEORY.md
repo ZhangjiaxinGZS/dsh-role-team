@@ -21,7 +21,7 @@
 
 ---
 
-## 2. 协作理论模型：五条第一性公式与实测标定
+## 2. 协作理论模型：六条第一性公式与实测标定
 
 ### 公式 1：多 Agent 协作总成本守恒式
 
@@ -80,11 +80,26 @@ $$\text{Seat State} = \underbrace{\text{Control Plane（宿主托管 · 压缩�
    - **归平台管（必须投影且永不膨胀）**：直属下属在当前运行态拓扑中是否拥有下级（`canDelegate: boolean` — 仅 1 bit 数学事实）。用户复用同一角色库角色当主管或叶席时，绝不能依赖静态文案猜测职权；
    - **归用户管（严守分层抽象、不向上堆砌）**：中层主管的高层职责范围由用户定义，宿主**不**自动把底层子孙的细碎摘要向上拼接塞进上层常驻拓扑（避免上层上下文重新膨胀与越级微观管理）；遇到用户职责描述缝隙时，靠运行时轻量“提议-确认”与统一归属账本兜底。
 
+### 公式 6：回合与因果隔离律（Turn vs. Causal Thread Isolation & Delivery-Boundary Honesty）
+
+在多席并发协作中，每个席位的单个**执行回合（Execution Turn：`turn/start → turn/end`）**与一条向上级承担交付责任的**因果线程（Causal Thread）**在结算层绑定为原子单位——自动结算只在 `turn/end` 触发，且仅取本轮最终无工具正文作为对外交付。若把不具备当前回合控制权的外部来信硬插进进行中的回合（`steer`），就会导致**执行回合与因果线程混用**；而在合法纵向打断时若不显式揭示交付边界，又会导致**交付边界静默脱节**。因此必须满足两条底层公理：
+
+$$\text{Queue}(e_{\text{in}}) = \begin{cases} \text{steer（next-step，同回合实时接管）}, & \text{rel}(e_{\text{in}}) \in \{\text{parent},\;\text{child}\} \text{ 且非 } \text{notice} \text{ 且目标 } \text{running} \\ \text{followup（next-turn，回合边界隔离排队）}, & \text{rel}(e_{\text{in}}) = \text{sibling} \text{（无论 } \text{running/idle}\text{），或非 } \text{notice} \text{ 唤醒 } \text{idle} \\ \text{inject（next-step，静默附着不唤醒）}, & \text{intent} = \text{notice（仅 } \text{running}\text{）或非末份结算缓冲} \end{cases}$$
+
+1. **公理 ①（因果权威归位律）**：
+   - **同级（`sibling`，含 `question` 与 `handoff`）**不拥有打断当前父委派执行回合的因果权威：对运行中席位必须走 `followup`（`next-turn`），让当前父委派回合完整 `turn/end` 并把完整终稿干净结算给上级，随后立刻启新回合独立处理同级来信（`question` 以 `fromSiblingOnly → silent` 闭环，`handoff` 仅在接收方实际消费该交接的新回合中承接并关闭转移边）；对空闲席位同样走 `followup` 立即唤醒；
+   - **纵向控制闭环（`parent` 上行请示/末份结算、`child` 下行派单/急令改向）**保留 `steer`（`next-step`），确保下属跨分支阻塞实时唤醒 `wait_agent`（守住决策 2），上级急令与改向实时送达运行中下属；
+   - **`notice` 与非末份结算缓冲**保持 `inject`（`running` 静默附着，`idle` 拒发 `notice`，守住决策 1）。
+2. **公理 ②（交付边界显式诚实律）**：
+   - 当**合法纵向 `steer`**（直属上级 `question`/`assign` 或人类直聊插话）落在有上级成员（非 `L0`、非单人队）已吐出非空无工具 `assistant/message` 之后、`turn/end` 之前且其后尚未发出已确认的显式 direct `report` 给上级时，前段正文并未送达上级；
+   - **严禁事后拼接历史正文**：在 `settlement.ts` 中拼接同轮多段历史输出会把已撤销、改向或纠错前的作废草稿一并泄露给上级，直接违背铁律 3（“一件事只进一次上级上下文”）；
+   - 正确解是由宿主在消费该纵向 `steer` 的下一次 `pre-step` 注入一行运行时事实提醒（不进静态前缀与 `neighborhoodHash`，零 KV 缓存破坏；同一 `(turn, lastUndeliveredSeq)` 至多提醒一次防工具循环刷屏），诚实告知前文因回合未结束并未送达、仅以本轮结束终稿对外交付，由模型自主保留仍需上报的完整结论并丢弃已作废草稿。
+
 ---
 
-## 3. 用数据说话：七项核心机制的数据裁决
+## 3. 用数据说话：八项核心机制的数据裁决
 
-以下 7 项决策依据 `v4` 至 `v7.1` 各阶段的运行记录，按完整性、时效性和稳健性逐项核验。
+以下 8 项决策依据 `v4` 至 `v7.3` 各阶段的运行记录，按完整性、时效性和稳健性逐项核验。
 
 ---
 
@@ -263,12 +278,58 @@ $$\text{Seat State} = \underbrace{\text{Control Plane（宿主托管 · 压缩�
 
 ---
 
+### 决策 8（`v7.3`）：同级回合隔离（`followup`）、纵向 `steer` 交付边界显式诚实与负载规则精炼
+
+#### 跨套件实证证据（`forensic-analysis/v72-fast-verify-process-audit.md` 跨套件 18 例实证）
+
+跨 `AutomationBench`（`HR` / `PTO` / `ACK`）与 `Commit0`（`C` / `D` / `D-clean` / 原 `D`）共 **18 例**冻结会话样本（涵盖 `v7` / `v7.1` / `v7.2`，证明为底层架构共性而非单版回归）均精确复现同一退化模式：成员在生成 1,000–5,500 字无工具终稿期间（结束前 `1.58–17.42 s`）收到入箱 `steer`，下一步作为同轮新输入消费后仅输出短答，导致 `settlement.ts` 按末段结算把前段长报告静默遮蔽：
+
+| 类别与代表样本（来源：`v72-fast-verify-process-audit.md` 第 1 节复核表） | 原答 → 末答（字符） | 根因机制 | 实测返工代价 |
+|---|---:|---|---|
+| **同级 `steer` 劫持父委派回合**（`7.2 HR` `Controls@64→74`、`Communications@51→61`、`Operations@72→77`；`7.2 PTO` `Records@53→63`；`7.2 ACK` `Records@65→75`；`7.1 HR/PTO/ACK` 6 例；`Commit0` `F2/A/E1/G2/F` 多例） | `2959→248`、`3448→482`、`2720→217`、`3682→186`、`2191→86`、`5527→305` | `tools.ts`/`transport.ts` 将同级来信打入运行中席位的 `next-step`（`steer`），劫持正在收尾的父委派回合 | `7.2 HR` 4 处主管补要完整成果，仅 `#64/#69/#77` 单流就烧 **56.8 流秒 / 17.2k 加权**；`7.2 PTO` `Records #36`（31.5s）+ `Policy #37`（22.6s）推迟放行 |
+| **合法纵向 `steer` 静默吞稿**（`7.2 HR` `Policy@99` 产出 3,308 字完整政策答复期间 `L0@83` 核对 16k 并在 `Policy@98` 入箱、`@103` 消费，`@104` 仅回 596 字核对短答） | `3308→596` | 合法纵向 `steer` 必须同回合消费，但宿主未告知 `@99` 因回合未结束并未送达 `L0`，模型误以为前稿已交付 | `L0@106#75` 再次派单补索完整政策，新增 1 整个长流返工 |
+| **首次正常派发前的多余 `list_agents`**（`v72-fast-verify-process-audit.md` 第 2 节 9 次正常查人：`D-clean` 两次独占流 `T@30`、`A@29`） | — | `schedulingRules` 要求查 `directReportsLoad` 与原 `roster` 并列，诱发初派前专门查人 | 两次独占流耗 3.7 流秒 / 1,325.2 加权，精炼措辞即可消除 |
+
+#### 为什么否决在 `settlement.ts` 中事后拼接历史正文
+
+| 候选方案 | ① 会不会漏任务/误报？ | ② 会不会拖长时间？ | ③ 衍生问题 | 裁决 |
+|---|---|---|---|---|
+| 在 `settlement.ts` 事后拼接本轮全部无工具 `assistant/message` | 表面不丢前文，但**把已撤销/改向/纠错前的作废草稿一并塞给上级** | 上级上下文膨胀并引发口径冲突 | **直接违背铁律 3**（重复与作废草稿污染上级上下文），把本应由模型自主裁决的草稿去留硬做成宿主盲拼 | **否决** |
+| 把所有来信（含上下级）都改成 `followup` | 不会遮蔽前文 | **严重拖长**：下属上行 `question` 无法实时唤醒 `wait_agent`，上级急令/叫停无法即时中断运行中下属 | 直接推翻决策 2（跨分支实时解阻退化为二轮串行返工） | **否决** |
+| **公理 ①（同级运行中与空闲一律 `followup`，纵向保持 `steer`，`notice`/缓冲保持 `inject`）+ 公理 ②（合法纵向 `steer` 落于未交付无工具正文后注入一次性双语交付边界提醒）+ `schedulingRules` 措辞精炼** | **0 静默吞稿、0 丢边**：同级来信不再劫持父委派回合；合法纵向 `steer` 显式告知未送达边界；`handoff` 未认领边不被旧回合提前关闭 | **砍掉跨套件补索返工流**：同级提问不打断父单结算，纵向 `steer` 当步合并完整结论，初派免多余 `list_agents` | 零新工具、零静态前缀/哈希变动（KV 缓存零破坏）；单人队与 `L0` 零注入；重试严格幂等 | **采纳** |
+
+#### 三标尺与极端工况检验
+
+- **完整性（标尺 ①）**：
+  - 同级 `question` 在运行中席位刚产出长终稿时到达 → 走 `followup`（`next-turn`），Turn 1 完整交付终稿并关闭父委派边，Turn 2 独立启动处理同级提问并以 `fromSiblingOnly → silent` 干净结束；
+  - 同级 `handoff` 在运行中席位到达 → 走 `followup`（`next-turn`），即使原发方先于接收方 Turn 1 完成结算并创建 `transfer` 边，接收方 Turn 1 也会依据 `unclaimedDeliveries` / `deferredDelegations` 绝不提前关闭尚未认领的 `handoff` 边，待 Turn 2 真正认领并完成后再精确闭边并唤醒共同上级（无丢边、无双闭）；
+  - 合法纵向 `steer`（直属上级 `question`/`assign` 或人类直聊插话）落在无工具非空终稿后 → 仅向**有上级（非 `L0` / 非单人队）**席位在消费该 `steer` 的 `pre-step` 注入一次双语交付边界提醒。
+- **时效性（标尺 ②）**：
+  - 下属上行 `question` 与上级下行 `assign`/`question` 仍走 `steer`，`wait_agent` 实时早醒零回退（完整守护决策 2）；
+  - 空闲席位收到同级 `question`/`handoff` 经 `followup` 立即唤醒，零额外延迟；
+  - `schedulingRules` 明示“优先读取最近调度回执中的 `directReportsLoad`，首次正常派发无需专门调用 `list_agents`”，降低初派额外工具轮次。
+- **稳健性（标尺 ③）与极端工况**：
+
+| 极端工况 | 不变式与宿主防呆保障 |
+|---|---|
+| **1. 单人团队与总队长 `L0`** | 无活跃上级（`leader === true` 或 `parentSeatId === null`）时 **0 注入** `team-delivery-boundary`，零干扰。 |
+| **2. 连续多条同级来信到达运行中席位** | 按 FIFO 顺序依次排入 `next-turn` 队列，Turn 1 完整结算后由驱动依次开启 Turn 2、Turn 3 逐条独立消费，零漏读、零错闭父边。 |
+| **3. 断连/崩溃后 `followup` 幂等重试** | `accepted()` 同时扫描 `agent/inbox/spliced`（含 `next-turn` 与 `next-step`）与 `user/message`；`compatibleMode` 兼容旧版未确认同级 `steer` 重试，零重复投递、零 `OPERATION_ID_CONFLICT`。 |
+| **4. 纯 `notice` `inject` / 仅 `tool-call` 无文本 / 仅 `reasoning`** | `isDirectNoticeSource` 或 `deliveryMode === 'inject'` 绝不触发交付提醒；含 `tool-call` 或无公开正文（空文本/纯 reasoning）的 `assistant/message` 不记录 `lastUndeliveredSeq`，0 误报。 |
+| **5. 已显式发过 direct `report` 给上级** | 若在 `lastUndeliveredSeq` 之后已向直属上级确认发出显式 direct `report`，后续 `steer` 不误触发交付提醒。 |
+| **6. 同一 `(turn, lastUndeliveredSeq)` 多步工具循环与连续多次纵向 `steer`** | 仅在消费纵向 `steer` 的当步提醒一次并凭已提交 `team-delivery-boundary` 事件记账；后续多步工具循环不重复刷屏；若模型后续写出新的无工具终稿（更新 `lastUndeliveredSeq`）再遇新纵向 `steer`，才重新提醒一次。 |
+| **7. 中途上下文压缩驱逐** | ① 在提醒前发生压缩驱逐原未交付正文：`lastUndeliveredSeq` 保持存活，后续纵向 `steer` 仍准确提醒（不漏触）；② 在提醒后发生压缩驱逐通知：无新无工具终稿与新 `steer` 时不误重注（不误触）；③ 跨回合压缩：`turn/end` 已清零回合状态，新回合首步不误触。 |
+| **8. `team-delivery-boundary` 可见性与缓存边界** | 登记为 `visibleInChat: false` 的 silent ambient notice，不污染聊天记录、不计入 `lastWorkSeq` 或 `origin` 判定、不进静态前缀与 `neighborhoodHash`（KV 缓存零破坏）。 |
+
+---
+
 ## 4. 演进回归验证清单（未来改动的硬验收门禁）
 
-后续落地上述机制改动（`v6` / `v7` / `v7.2`）时，每项必须通过对应的自动化单测与隔离实测验收，不再靠主观体感判断：
+后续落地上述机制改动（`v6` / `v7` / `v7.2` / `v7.3`）时，每项必须通过对应的自动化单测与隔离实测验收，不再靠主观体感判断：
 
 | 验证维度 | 核心验收门禁（对应三标尺） |
 |---|---|
+| **回合隔离与交付边界诚实（`v7.3`）** | ① 同级 `question` 到达运行中刚吐出长终稿席位走 `followup`，Turn 1 完整交付长终稿给上级，Turn 2 独立处理同级提问并 `silent` 结束；② 同级 `handoff` 到达运行中席位走 `followup`，原发方先结/后结两种时序均 0 丢边、0 双闭，重试严格幂等；③ 连续多条同级来信排队逐轮消费、空闲席位收同级来信立即唤醒；④ 上级 `question`/`assign` 或人类 `steer` 落在无工具终稿后精确触发 1 次双语交付提醒，后续多步工具不刷屏、`L0`/单人队 0 注入、纯 `notice` `inject` 与仅 `tool-call` 不误触、已发 direct `report` 不误触、压缩前后不误触/不漏触；⑤ 下属上行 `question` 仍走 `steer` 实时唤醒 `wait_agent`（决策 2 零回退）。 |
 | **调度事实与 SOP** | 覆盖单人、叶席、缩编、二至四层、审批停机及未读汇合。复刻 K/A 负载与 E1/G 冲突，核验重试、重启、压缩、结单及撤席换代后无残留，动态事实不刷新前缀与拓扑。 |
 | **`notice` 空闲拒发** | ① `running` 席位收到 `notice` 保持 100% 送达不唤醒；② `idle` 席位返回 `accepted: false, reason: 'recipient_idle'`，会话结束时 `canceled` 死信数 = **0**；③ 上行 `notice` 仍 100% 拒绝。 |
 | **上行协同保真** | 保持四原语不变；`Commit0 D` 同类强耦合场景跨分支阻塞仍可实时经 `question` 唤醒路由，不退化为二轮串行返工。 |
@@ -286,4 +347,5 @@ $$\text{Seat State} = \underbrace{\text{Control Plane（宿主托管 · 压缩�
 - `v6` 定向三臂对照实测（`SWE12 C`、`Commit0 C`、`Commit0 B`、`Commit0 D`）：`v6-targeted-verify/{report.md,report-commit0-B.md,report-commit0-D.md}`
 - `v6` 3/4 层总队长自留根因专项取证：`forensic-analysis/v6-d-leader-execution-root.md`
 - `v4` 逐行取证与协议可扩展性审计：`forensic-analysis/{commit0-forensic.md,swe12-forensic.md,protocol-scalability-audit.md}`
+- `v7.2` 跨套件快验过程审计（7 场原始事件与 7 场对照、18 例同轮遮蔽与 14 次 `list_agents` 取证）：`forensic-analysis/v72-fast-verify-process-audit.md`
 - 历史铁律基线：[`FEDERATION-IRON-LAWS.md`](./FEDERATION-IRON-LAWS.md)
