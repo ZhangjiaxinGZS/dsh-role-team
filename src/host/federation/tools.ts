@@ -62,7 +62,11 @@ export function neighborhoodWithDuties(seats: readonly FederatedSeat[], self: Fe
   const byId = new Map(active.map(s => [s.seatId, s]))
   const { parent, siblings, children } = projectNeighborhood(active, self.seatId)
   const withDuty = (address: (typeof children)[number]) => ({ ...address, duty: dutyOf?.(byId.get(address.seatId)!) ?? '' })
-  return { parent: parent && withDuty(parent), siblings: siblings.map(withDuty), children: children.map(withDuty) }
+  const supervisorIds = new Set(active.map(s => s.parentSeatId))
+  return {
+    parent: parent && withDuty(parent), siblings: siblings.map(withDuty),
+    children: children.map(child => ({ ...withDuty(child), canDelegate: supervisorIds.has(child.seatId) })),
+  }
 }
 
 const id = z.string().trim().min(1)
@@ -511,7 +515,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     async (_, { seats, self }) => {
       const n = neighborhoodWithDuties(seats, self, services.dutyOf)
       const byId = new Map(seats.map(s => [s.seatId, s]))
-      const withStatus = (node: (typeof n.children)[number]) => ({
+      const withStatus = <T extends (typeof n.siblings)[number]>(node: T) => ({
         ...node, status: scope.agents.get(byId.get(node.seatId)!.currentSessionId as SessionId)?.status === 'running' ? 'running' : 'inactive',
       })
       return {

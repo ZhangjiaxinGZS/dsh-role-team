@@ -87,17 +87,22 @@ export function planTopologySuffix(previous: TopologyCursor | null, snapshot: Sn
   const authority = leader ? (en ? 'Team lead.' : '当前为总队长。') : (en ? 'Report to the listed parent.' : '向列出的直属上级汇报。')
   const rights = childIds.length ? (en ? 'Reassign within your subtree, maintain your own brief, interrupt direct reports only.'
     : '可在本子树改派任务、维护自己的简报、打断直属下属。') : (en ? 'No team delegation, brief-writing or interrupt authority.' : '无团队派单、写简报或打断团队成员的权限。')
+  const delegation = childIds.length ? (en
+    ? 'In children, assign work directly to independent workers (canDelegate: false, no delegation rights), while supervisors (canDelegate: true) lead a subtree.'
+    : 'children 中，独立执行席（canDelegate: false）无派单权，须直接派活，主管（canDelegate: true）带领子树。') : null
   const names = new Map<string, number>()
   for (const { displayName } of [ownAddress, ...n.children, ...n.siblings, ...(n.parent ? [n.parent] : [])])
     names.set(displayName, (names.get(displayName) ?? 0) + 1)
   const project = ({ seatId, displayName: name, duty }: typeof ownAddress) =>
     (names.get(name) ?? 0) > 1 ? { name, duty, seatId } : { name, duty }
-  const addresses = { children: n.children.map(project), parent: n.parent && project(n.parent),
-    siblings: n.siblings.map(project), self: project(ownAddress) }
+  const addresses = {
+    children: n.children.map(child => ({ ...project(child), canDelegate: child.canDelegate })),
+    parent: n.parent && project(n.parent), siblings: n.siblings.map(project), self: project(ownAddress),
+  }
   const sharedNames = [...names.values()].some(count => count > 1)
     ? (en ? 'Use the listed seatId for shared names.' : '同名时用所列 seatId 寻址。') : null
   const text = [revoke && (en ? 'Previous authority over the former scope is revoked.' : '先前管理范围的旧职权已撤销。'),
-    promotion, authority, rights, sharedNames, JSON.stringify(addresses)].filter(Boolean).join('\n')
+    promotion, authority, rights, delegation, sharedNames, JSON.stringify(addresses)].filter(Boolean).join('\n')
   return { cursor, notice: createUserMessage({ source: { kind: 'team-topology', form: 'notice',
     summary: boundContextSummary(en ? 'Current team neighborhood' : '当前团队邻域'), cursor }, content: [{ type: 'text', text }] }) }
 }

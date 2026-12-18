@@ -975,6 +975,86 @@ it.each(['zh', 'en'] as const)('limits charter and group brief writes to substan
   for (const part of optional) expect(descriptions.get('update_scoped_brief')).toContain(part)
 })
 
+function setReportingLines(lines: Record<string, string[]>) {
+  const seat = (seatId: string, parentSeatId: string | null) => ({ runId, seatId, displayName: seatId, parentSeatId,
+    roleId: null, currentGeneration: 1, currentSessionId: sid(seatId) })
+  const seats = [seat('R', null), ...Object.entries(lines).flatMap(([parent, ids]) => ids.map(id => seat(id, parent)))]
+  return change({ kind: 'draft', draft: { leaderSeatId: 'R', seats } })
+}
+
+const implementation = ['E', 'F', 'E1', 'F1', 'F2']
+const testing = ['A', 'G', 'A1', 'G1', 'G2']
+it.each<{ arm: string; lines: Record<string, string[]>; viewers: string[]; supervisors: string[] }>([
+  { arm: 'B', lines: { R: ['I', 'T', ...implementation, ...testing] }, viewers: ['R'], supervisors: [] },
+  { arm: 'C', lines: { R: ['I', 'T'], I: implementation, T: testing }, viewers: ['R', 'I', 'T'], supervisors: ['I', 'T'] },
+  { arm: 'D', lines: { R: ['I', 'T'], I: ['E', 'F'], E: ['E1'], F: ['F1', 'F2'], T: ['A', 'G'], A: ['A1'], G: ['G1', 'G2'] },
+    viewers: ['R', 'T', 'G'], supervisors: ['I', 'T', 'A', 'G'] },
+])('exposes only direct child authority in both neighborhood views for $arm', async ({ lines, viewers, supervisors }) => {
+  await setReportingLines(lines)
+  const create = await host()
+  for (const viewer of viewers) {
+    const agent = await create(viewer)
+    install(agent, viewer)
+    const block = planTopologySuffix(null, snapshot(), viewer, 'en').notice?.content[0]
+    if (block?.type !== 'text') throw new Error('Missing topology')
+    expect(block.text).toContain('assign work directly to independent workers')
+    const children = lines[viewer].toSorted().map(name => ({
+      name, duty: '', canDelegate: supervisors.includes(name),
+    }))
+    expect(JSON.parse(block.text.split('\n').at(-1)!).children).toEqual(children)
+    const roster = (await call(agent, 'list_agents')).value as { children: { seatId: string }[] }
+    expect(roster.children.toSorted((a, b) => a.seatId.localeCompare(b.seatId))).toEqual(children.map(({ name, ...fields }) => ({
+      seatId: name, displayName: name, ...fields, status: 'inactive', generation: 1, turn: null,
+    })))
+  }
+})
+
+it('refreshes the parent at pre-step only when a direct child gains its first report or loses its last', async () => {
+  await setReportingLines({ R: ['I'] })
+  const create = await host(), lead = await create('R')
+  install(lead, 'R')
+  await installFederatedPrompt(lead, runId, 'R', role, 'zh', topology, briefs)
+  const check = async (canDelegate: boolean, count: number) => {
+    await human(lead)
+    const notices = noticesOf(lead, 'team-topology')
+    expect(notices).toHaveLength(count)
+    const { source, content } = notices.at(-1)!.data
+    if (source.kind !== 'team-topology' || content[0].type !== 'text') throw new Error('Missing topology')
+    expect(content[0].text).toContain('无派单权，须直接派活')
+    expect(content[0].text).not.toContain('Secret')
+    expect(JSON.parse(content[0].text.split('\n').at(-1)!)).toEqual({
+      children: [{ name: 'I', duty: '', canDelegate }], parent: null, siblings: [], self: { name: 'R', duty: '' },
+    })
+    expect((await call(lead, 'list_agents')).value).toEqual({ parent: null, siblings: [], children: [
+      { seatId: 'I', displayName: 'I', duty: '', canDelegate, status: 'inactive', generation: 1, turn: null },
+    ] })
+    return source.cursor.neighborhoodHash
+  }
+  const leaf = await check(false, 1)
+  await setReportingLines({ R: ['I'], I: ['Secret1'] })
+  const manager = await check(true, 2)
+  expect(manager).not.toBe(leaf)
+  await setReportingLines({ R: ['I'], I: ['Secret1', 'Secret2'] })
+  expect(await check(true, 2)).toBe(manager)
+  await setReportingLines({ R: ['I'] })
+  expect(snapshot().seats.filter(s => s.parentSeatId === 'I').map(s => s.status)).toEqual(['archived', 'archived'])
+  expect(await check(false, 3)).toBe(leaf)
+  const view = snapshot()
+  const foreign = { ...view.seats.find(s => s.seatId === 'Secret1')!, status: 'active' as const, runId: 'other' }
+  expect(planTopologySuffix(null, { ...view, seats: [...view.seats, foreign] }, 'R', 'zh').cursor.neighborhoodHash).toBe(leaf)
+})
+
+it('omits the delegation hint and field entirely for solo teams and leaves', async () => {
+  for (const locale of ['zh', 'en'] as const)
+    expect(JSON.stringify(planTopologySuffix(null, snapshot(), 'E', locale).notice)).not.toContain('canDelegate')
+  await setReportingLines({})
+  for (const locale of ['zh', 'en'] as const)
+    expect(JSON.stringify(planTopologySuffix(null, snapshot(), 'R', locale).notice)).not.toContain('canDelegate')
+  const create = await host(), lead = await create('R')
+  install(lead, 'R')
+  expect((await call(lead, 'list_agents')).value).toEqual({ parent: null, siblings: [], children: [] })
+})
+
 it('resolves only local duties for both list_agents and the topology suffix; duty edits leave the assembled prefix untouched', async () => {
   const nodes = snapshot().seats.map(({ runId, seatId, displayName, parentSeatId, roleId, currentGeneration, currentSessionId }) =>
     ({ runId, seatId, displayName, parentSeatId, roleId, currentGeneration, currentSessionId }))
@@ -994,15 +1074,17 @@ it('resolves only local duties for both list_agents and the topology suffix; dut
   const org = () => b.session.ownEvents().filter(e => e.type === 'user/message' && e.data.source.kind === 'team-topology')
   const check = async () => {
     const expected = { parent: { seatId: 'A', duty: duties.A }, siblings: [{ seatId: 'C', duty: duties.C }],
-      children: [{ seatId: 'D', duty: duties.D }] }
+      children: [{ seatId: 'D', duty: duties.D, canDelegate: true }] }
     const result = await call(b, 'list_agents')
     expect(result.value).toMatchObject(expected)
+    const { parent, siblings } = result.value as { parent: object; siblings: object[] }
+    expect(JSON.stringify([parent, siblings])).not.toContain('canDelegate')
     const notice = org().at(-1)!
     if (notice.type !== 'user/message' || notice.data.content[0].type !== 'text') throw new Error('Expected a text notice')
     const neighborhood = JSON.parse(notice.data.content[0].text.split('\n').at(-1)!)
     expect(Object.keys(neighborhood)).toEqual(['children', 'parent', 'siblings', 'self'])
     expect(neighborhood).toEqual({ parent: { name: 'Name-A', duty: duties.A }, siblings: [{ name: 'Peer', duty: duties.C }],
-      children: [{ name: 'Name-D', duty: duties.D }], self: { name: 'Name-B', duty: duties.B } })
+      children: [{ name: 'Name-D', duty: duties.D, canDelegate: true }], self: { name: 'Name-B', duty: duties.B } })
     expect(JSON.stringify([result.value, notice.data.content])).not.toMatch(/Name-E|Hidden specialty/)
     expect(await prefix()).toEqual(before)
   }
@@ -1019,7 +1101,7 @@ it('resolves only local duties for both list_agents and the topology suffix; dut
   expect(new Set(dutyOf.mock.calls.map(([seat]) => seat.seatId))).toEqual(new Set(['A', 'B', 'C', 'D']))
 })
 
-it('projects only names and duties unless a local name is shared, while retaining authoritative IDs for changes', () => {
+it('projects names, duties and child authority with IDs only for shared names, retaining authoritative IDs for changes', () => {
   const [lead, producer, consumer, reviewer, replacement] = [1, 2, 3, 4, 5].map(
     i => `00000000-0000-4000-8000-00000000000${i}`,
   )
@@ -1039,7 +1121,7 @@ it('projects only names and duties unless a local name is shared, while retainin
   const duty = (s: FederatedSeat) => s.seatId === consumer || s.seatId === replacement ? 'Build' : 'Coordinate'
   const unique = planTopologySuffix(null, view, producer, 'en', false, duty)
   const expected = {
-    children: [{ name: 'Consumer', duty: 'Build' }], parent: { name: 'Lead', duty: 'Coordinate' },
+    children: [{ name: 'Consumer', duty: 'Build', canDelegate: false }], parent: { name: 'Lead', duty: 'Coordinate' },
     siblings: [{ name: 'Reviewer', duty: 'Coordinate' }], self: { name: 'Producer', duty: 'Coordinate' },
   }
   expect(project(unique)).toEqual(expected)
@@ -1056,7 +1138,7 @@ it('projects only names and duties unless a local name is shared, while retainin
   const duplicate = planTopologySuffix(unique.cursor, duplicateView, producer, 'en', false, duty)
   expect(JSON.stringify(duplicate.notice?.content)).toContain('Use the listed seatId for shared names.')
   expect(project(duplicate)).toEqual({ ...expected,
-    children: [{ name: 'Developer', duty: 'Build', seatId: consumer }],
+    children: [{ name: 'Developer', duty: 'Build', seatId: consumer, canDelegate: false }],
     siblings: [{ name: 'Developer', duty: 'Coordinate', seatId: reviewer }],
   })
   const selfAndParent = { ...view, seats: view.seats.map(s =>
