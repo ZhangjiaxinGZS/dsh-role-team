@@ -525,3 +525,99 @@ it('wakes the parent if the last sibling closes while a buffered direct report i
   expect(deliveries.at(-1)!.message.source).toMatchObject({ kind: 'team-fan-in-ready' })
   expect((await ledger('delegations')).edges).toHaveLength(0)
 })
+
+it('silences mixed sibling+child turns without parent obligation while preserving all historical wake paths (v7.3.1)', async () => {
+  seats = [seat('parent', null), seat('a', 'parent'), seat('peer', 'parent'), seat('child', 'a')]
+  let schedules: { scheduleId: string; ownerSeatId: string; reportToParent: boolean; status: 'active' }[] = [
+    { scheduleId: 'sched-report', ownerSeatId: 'a', reportToParent: true, status: 'active' },
+    { scheduleId: 'sched-local', ownerSeatId: 'a', reportToParent: false, status: 'active' },
+  ]
+  settlement = new FederationSettlement(transport, { listSchedules: async () => schedules })
+
+  // 1. C-clean Q@816: mixed {sibling question + child settlement} with !owesParent && !hasInboundHandoff -> silent
+  await send('peer', 'a', 'sib-q', 'Please verify.', 'question')
+  const sibSource = deliveries.at(-1)!.message.source
+  await send('a', 'child', 'sub-1', 'Check submodule.', 'assign')
+  await settle('child', 'completed', 'Child result.')
+  const childSettleSource = deliveries.findLast(row => row.sessionId === 'a')!.message.source
+  const mixedSilent = await settlement.settle(binding('a'), { id: SessionId('a'), header: {} as never, isOwnSeq: () => true }, [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    { type: 'user/message', seq: 2, data: { source: sibSource } },
+    { type: 'user/message', seq: 3, data: { source: childSettleSource } },
+    { type: 'assistant/message', seq: 4, data: { turn: 1, message: { content: [{ type: 'text', text: 'Mixed non-parent synthesis.' }] } } },
+  ] as SessionEvent[], { type: 'turn/end', seq: 5, data: { turn: 1, reason: { kind: 'completed' } } } as SessionEvent<'turn/end'>)
+  expect(mixedSilent).toMatchObject({ action: 'silent' })
+  expect(parentModes()).toEqual([])
+
+  // 2. Historical guard: fromSiblingOnly WITH open parent edge MUST still settle silent and NOT close parent edge
+  await send('parent', 'a', 'open-edge', 'Parent work.', 'assign')
+  await send('peer', 'a', 'sib-q-2', 'Quick check.', 'question')
+  const sibSource2 = deliveries.at(-1)!.message.source
+  const sibWithOpenEdge = await settlement.settle(binding('a'), { id: SessionId('a'), header: {} as never, isOwnSeq: () => true }, [
+    { type: 'turn/start', seq: 11, data: { turn: 2 } },
+    { type: 'user/message', seq: 12, data: { source: sibSource2 } },
+    { type: 'assistant/message', seq: 13, data: { turn: 2, message: { content: [{ type: 'text', text: 'Peer answer.' }] } } },
+  ] as SessionEvent[], { type: 'turn/end', seq: 14, data: { turn: 2, reason: { kind: 'completed' } } } as SessionEvent<'turn/end'>)
+  expect(sibWithOpenEdge).toMatchObject({ action: 'silent' })
+  expect((await ledger('delegations')).edges.map((e: { id: string }) => e.id)).toContain('open-edge')
+
+  // 3. Mixed {sibling question + child settlement} WITH open parent edge (owesParent=true) -> wakes parent and closes edge
+  await send('a', 'child', 'sub-2', 'Sub work.', 'assign')
+  await settle('child', 'completed', 'Sub done.', 2)
+  const childSettleSource2 = deliveries.findLast(row => row.sessionId === 'a')!.message.source
+  const mixedOwesParent = await settlement.settle(binding('a'), { id: SessionId('a'), header: {} as never, isOwnSeq: () => true }, [
+    { type: 'turn/start', seq: 21, data: { turn: 3 } },
+    { type: 'user/message', seq: 22, data: { source: sibSource2 } },
+    { type: 'user/message', seq: 23, data: { source: childSettleSource2 } },
+    { type: 'assistant/message', seq: 24, data: { turn: 3, message: { content: [{ type: 'text', text: 'Consolidated parent report.' }] } } },
+  ] as SessionEvent[], { type: 'turn/end', seq: 25, data: { turn: 3, reason: { kind: 'completed' } } } as SessionEvent<'turn/end'>)
+  expect(mixedOwesParent).toMatchObject({ action: 'wake', causality: 'report', closedDelegations: ['open-edge'] })
+
+  // 4. Historical guard: mixed {sibling inboundHandoff + child settlement} without owesParent -> wakes parent
+  await send('parent', 'peer', 'peer-edge', 'Original task.', 'assign')
+  await send('peer', 'a', 'handoff-1', 'Take over.', 'handoff')
+  const handoffSource = deliveries.findLast(row => row.sessionId === 'a')!.message.source
+  await send('a', 'child', 'sub-3', 'Help handoff.', 'assign')
+  await settle('child', 'completed', 'Sub handoff done.', 3)
+  const childSettleSource3 = deliveries.findLast(row => row.sessionId === 'a')!.message.source
+  const mixedHandoff = await settlement.settle(binding('a'), { id: SessionId('a'), header: {} as never, isOwnSeq: () => true }, [
+    { type: 'turn/start', seq: 31, data: { turn: 4 } },
+    { type: 'user/message', seq: 32, data: { source: handoffSource } },
+    { type: 'user/message', seq: 33, data: { source: childSettleSource3 } },
+    { type: 'assistant/message', seq: 34, data: { turn: 4, message: { content: [{ type: 'text', text: 'Handoff completed.' }] } } },
+  ] as SessionEvent[], { type: 'turn/end', seq: 35, data: { turn: 4, reason: { kind: 'completed' } } } as SessionEvent<'turn/end'>)
+  expect(mixedHandoff).toMatchObject({ action: 'wake', causality: 'report' })
+
+  // 5. Historical guard: scheduleIds (reportToParent true vs false), human && !relay, and non-notice subagent-settled (!relay)
+  const schedMsg = (id: string) => ({
+    source: { kind: 'schedule' },
+    content: [{ type: 'text', text: `[SCHEDULE REMINDER]\ntitle: Check\nschedule_id_json: ${JSON.stringify(id)}` }],
+  })
+  const schedWake = await settlement.settle(binding('a'), { id: SessionId('a'), header: {} as never, isOwnSeq: () => true }, [
+    { type: 'turn/start', seq: 41, data: { turn: 5 } },
+    { type: 'user/message', seq: 42, data: schedMsg('sched-report') },
+    { type: 'assistant/message', seq: 43, data: { turn: 5, message: { content: [{ type: 'text', text: 'Scheduled report.' }] } } },
+  ] as SessionEvent[], { type: 'turn/end', seq: 44, data: { turn: 5, reason: { kind: 'completed' } } } as SessionEvent<'turn/end'>)
+  expect(schedWake).toMatchObject({ action: 'wake', causality: 'notice', closedDelegations: [] })
+
+  const schedSilent = await settlement.settle(binding('a'), { id: SessionId('a'), header: {} as never, isOwnSeq: () => true }, [
+    { type: 'turn/start', seq: 51, data: { turn: 6 } },
+    { type: 'user/message', seq: 52, data: schedMsg('sched-local') },
+    { type: 'assistant/message', seq: 53, data: { turn: 6, message: { content: [{ type: 'text', text: 'Local only.' }] } } },
+  ] as SessionEvent[], { type: 'turn/end', seq: 54, data: { turn: 6, reason: { kind: 'completed' } } } as SessionEvent<'turn/end'>)
+  expect(schedSilent).toMatchObject({ action: 'silent' })
+
+  const humanWake = await settlement.settle(binding('a'), { id: SessionId('a'), header: {} as never, isOwnSeq: () => true }, [
+    { type: 'turn/start', seq: 61, data: { turn: 7 } },
+    { type: 'user/message', seq: 62, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Direct user ask.' }] } },
+    { type: 'assistant/message', seq: 63, data: { turn: 7, message: { content: [{ type: 'text', text: 'Handled user ask.' }] } } },
+  ] as SessionEvent[], { type: 'turn/end', seq: 64, data: { turn: 7, reason: { kind: 'completed' } } } as SessionEvent<'turn/end'>)
+  expect(humanWake).toMatchObject({ action: 'wake', causality: 'notice' })
+
+  const subagentWorkWake = await settlement.settle(binding('a'), { id: SessionId('a'), header: {} as never, isOwnSeq: () => true }, [
+    { type: 'turn/start', seq: 71, data: { turn: 8 } },
+    { type: 'user/message', seq: 72, data: { source: { kind: 'subagent-settled', form: 'relay' }, content: [{ type: 'text', text: 'Subagent finished.' }] } },
+    { type: 'assistant/message', seq: 73, data: { turn: 8, message: { content: [{ type: 'text', text: 'Subagent synthesis.' }] } } },
+  ] as SessionEvent[], { type: 'turn/end', seq: 74, data: { turn: 8, reason: { kind: 'completed' } } } as SessionEvent<'turn/end'>)
+  expect(subagentWorkWake).toMatchObject({ action: 'wake', causality: 'report' })
+})

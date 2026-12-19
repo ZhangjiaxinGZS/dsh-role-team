@@ -3228,7 +3228,8 @@ it.each(['en', 'zh'] as const)('injects delivery-boundary honesty note once on v
     expect(hostReports(chief).map(r => hostText(r.content).split('\n').slice(1).join('\n')))
       .toEqual(['Combined final report including 16k correction and full analysis.'])
 
-    // Pure notice inject after tool-free draft MUST NOT trigger delivery-boundary note
+    // Generalized v7.3.1 Axiom ②: notice inject extending a parent-assigned turn after a tool-free draft
+    // MUST trigger delivery-boundary note once (while preserving non-waking inject semantics).
     const noticeStreamed = Promise.withResolvers<void>(), releaseNotice = Promise.withResolvers<void>()
     let noticeStep = 0
     model.script = async request => {
@@ -3245,8 +3246,9 @@ it.each(['en', 'zh'] as const)('injects delivery-boundary honesty note once on v
     releaseNotice.resolve()
     await manager.whenIdle()
     await settlement.flush()
+    await chief.whenIdle()
     expect(manager.session.ownEvents().filter(e =>
-      e.type === 'user/message' && e.data.source.kind === 'team-delivery-boundary')).toHaveLength(1)
+      e.type === 'user/message' && e.data.source.kind === 'team-delivery-boundary')).toHaveLength(2)
 
     // L0 (team lead) receiving human steer after tool-free draft MUST have zero injection
     const leadStreamed = Promise.withResolvers<void>(), releaseLead = Promise.withResolvers<void>()
@@ -3335,7 +3337,7 @@ it('preserves delivery-boundary honesty across mid-turn compaction, suppresses a
   try {
     expect((await hostTool(manager, hostMessage('Worker', 'Run direct report turn.', 'assign'))).isError).toBeFalsy()
     await draft2Streamed.promise
-    // Park a passive notice so Step 2 runs without triggering the boundary note, then Step 2 sends a direct report.
+    // Park a passive notice so Step 2 runs (emitting 1 boundary note for Step 1's draft), then Step 2 sends a direct report.
     expect((await hostTool(manager, hostMessage('Worker', 'Passive FYI to keep turn open.', 'notice'))).isError).toBeFalsy()
     releaseDraft2.resolve()
     await worker.whenIdle()
@@ -3346,10 +3348,10 @@ it('preserves delivery-boundary honesty across mid-turn compaction, suppresses a
   }
   expect(step2).toBe(4)
   expect(hostContext(worker)).toContain('Follow-up after your direct report.')
-  // Neither Step 2 (pure notice) nor Step 4 (parent steer after confirmed direct report) may emit a reminder.
+  // Step 2 (notice after Step 1 draft) emits 1 boundary note; Step 4 (parent steer after Step 2's tool call & confirmed direct report) emits 0.
   const allNotes = worker.session.ownEvents().filter(e =>
     e.type === 'user/message' && e.data.source.kind === 'team-delivery-boundary')
-  expect(allNotes).toHaveLength(1)
+  expect(allNotes).toHaveLength(2)
 
   // Solo team (single seat, no supervisor) MUST have zero delivery-boundary injection on human steer.
   const solo = await service.createFederatedTeam({
@@ -3373,4 +3375,160 @@ it('preserves delivery-boundary honesty across mid-turn compaction, suppresses a
   await soloRun
   expect(soloAgent.session.ownEvents().filter(e =>
     e.type === 'user/message' && e.data.source.kind === 'team-delivery-boundary')).toHaveLength(0)
+})
+
+it('handles sibling notice tail-inject, fromSiblingOnly silent turn, mixed sibling+child silent turn, and open-children suppression end-to-end (v7.3.1)', async () => {
+  const team = await wavePair('operator-a', true)
+  const chief = hostAgent(team, 'chief')
+  const opA = hostAgent(team, 'operator-a')
+  const opB = hostAgent(team, 'operator-b')
+  const delegate = hostAgent(team, 'delegate')
+  const { settlement } = federationRuntime()
+  const boundaryCount = (agent: HostAgent) => agent.session.ownEvents()
+    .filter(e => e.type === 'user/message' && e.data.source.kind === 'team-delivery-boundary').length
+
+  // 1. B arm K@347 / E@581 reproduction: sibling notice tail-inject during parent-assigned closing draft
+  //    triggers boundary note ONCE (consecutive notice does not repeat), and notice to idle peer still rejects.
+  const idleNotice = await hostTool(opB, hostMessage('Operator A', 'Idle FYI.', 'notice'))
+  expect(JSON.parse(hostText(idleNotice.content))).toMatchObject({ accepted: false, status: 'not_sent', reason: 'recipient_idle' })
+
+  const step1Drafted = Promise.withResolvers<void>(), releaseStep1 = Promise.withResolvers<void>()
+  let opASteps = 0
+  model.script = async request => {
+    if (request.sessionId !== opA.id) return { text: 'Chief received complete report.' }
+    const s = ++opASteps
+    if (s === 1) return { text: '4203-char complete parser report: ' + 'K'.repeat(3000), beforeFinish: async () => {
+      step1Drafted.resolve()
+      await releaseStep1.promise
+    } }
+    return { text: 'Complete final report preserved after sibling notice.' }
+  }
+  try {
+    expect((await hostTool(chief, hostMessage('Operator A', 'Complete parser work.', 'assign'))).isError).toBeFalsy()
+    await step1Drafted.promise
+    // Two consecutive sibling notices before Step 1 completes -> still only 1 boundary note
+    expect((await hostTool(opB, hostMessage('Operator A', 'Peer notice 1.', 'notice'))).isError).toBeFalsy()
+    expect((await hostTool(opB, hostMessage('Operator A', 'Peer notice 2.', 'notice'))).isError).toBeFalsy()
+    releaseStep1.resolve()
+    await opA.whenIdle()
+    await settlement.flush()
+    await chief.whenIdle()
+  } finally {
+    releaseStep1.resolve()
+  }
+  expect(opASteps).toBe(2)
+  expect(boundaryCount(opA)).toBe(1)
+  expect(hostReports(chief).map(r => hostText(r.content).split('\n').slice(1).join('\n')))
+    .toEqual(['Complete final report preserved after sibling notice.'])
+
+  // 2. D arm P Turn 2 reproduction: fromSiblingOnly turn + sibling notice tail-inject -> 0 boundary note & silent settlement
+  const p2Drafted = Promise.withResolvers<void>(), releaseP2 = Promise.withResolvers<void>()
+  let p2Steps = 0
+  model.script = async request => {
+    if (request.sessionId !== opA.id) return { text: 'Unexpected.' }
+    if (++p2Steps === 1) return { text: 'Final report P inside sibling turn.', beforeFinish: async () => {
+      p2Drafted.resolve()
+      await releaseP2.promise
+    } }
+    return { text: 'Short ack to sibling notice.' }
+  }
+  try {
+    expect((await hostTool(opB, hostMessage('Operator A', 'Peer question only.', 'question'))).isError).toBeFalsy()
+    await p2Drafted.promise
+    expect((await hostTool(opB, hostMessage('Operator A', 'Peer tail notice.', 'notice'))).isError).toBeFalsy()
+    releaseP2.resolve()
+    await opA.whenIdle()
+    await settlement.flush()
+    await chief.whenIdle()
+  } finally {
+    releaseP2.resolve()
+  }
+  expect(p2Steps).toBe(2)
+  expect(boundaryCount(opA)).toBe(1) // unchanged — 0 new boundary notes on fromSiblingOnly turn
+  expect(hostReports(chief)).toHaveLength(1) // Chief NOT woken
+
+  // 3. C-clean Q@816 reproduction: mixed {sibling question + child settlement} with !owesParent -> silent settlement & 0 boundary note
+  const q2Drafted = Promise.withResolvers<void>(), releaseQ2 = Promise.withResolvers<void>()
+  let q2Steps = 0
+  model.script = async request => {
+    if (request.sessionId === delegate.id) return { text: 'Delegate check passed.' }
+    if (request.sessionId !== opA.id) return { text: 'Unexpected.' }
+    const s = ++q2Steps
+    if (s === 1) return { calls: [hostMessage('Delegate', 'Run check.', 'assign'), hostWait] }
+    if (s === 2) return { text: 'Mixed sibling+child synthesis.', beforeFinish: async () => {
+      q2Drafted.resolve()
+      await releaseQ2.promise
+    } }
+    return { text: 'Ack peer notice.' }
+  }
+  try {
+    expect((await hostTool(opB, hostMessage('Operator A', 'Cross-check with your delegate.', 'question'))).isError).toBeFalsy()
+    await q2Drafted.promise
+    expect((await hostTool(opB, hostMessage('Operator A', 'Late peer notice.', 'notice'))).isError).toBeFalsy()
+    releaseQ2.resolve()
+    await Promise.all([opA.whenIdle(), delegate.whenIdle()])
+    await settlement.flush()
+    await chief.whenIdle()
+  } finally {
+    releaseQ2.resolve()
+  }
+  expect(q2Steps).toBe(3)
+  expect(boundaryCount(opA)).toBe(1) // still 1 — 0 boundary note on mixed non-parent turn
+  expect(hostReports(chief)).toHaveLength(1) // Chief still NOT woken (settled silent!)
+
+  // 4. Buffered child settlement inject while another child is still open (hasOpenChildren=true) -> 0 boundary note
+  const fanTeam = await service.createFederatedTeam({
+    operationId: 'buffered-child-boundary', workspaceCwd: cwd, title: 'Fan Team', locale: 'en', leaderSeatId: 'lead',
+    seats: [
+      { seatId: 'lead', displayName: 'Lead', roleId, parentSeatId: null },
+      { seatId: 'sup', displayName: 'Sup', roleId: null, parentSeatId: 'lead' },
+      { seatId: 'c1', displayName: 'Child One', roleId: null, parentSeatId: 'sup' },
+      { seatId: 'c2', displayName: 'Child Two', roleId: null, parentSeatId: 'sup' },
+    ],
+  })
+  const lead = hostAgent(fanTeam, 'lead'), sup = hostAgent(fanTeam, 'sup')
+  const c1 = hostAgent(fanTeam, 'c1'), c2 = hostAgent(fanTeam, 'c2')
+  const supDrafting = Promise.withResolvers<void>(), releaseSupDraft = Promise.withResolvers<void>()
+  const holdC2 = Promise.withResolvers<void>()
+  let supStep = 0
+  model.script = async request => {
+    if (request.sessionId === c1.id) return { text: 'Child One done.' }
+    if (request.sessionId === c2.id) {
+      await holdC2.promise
+      return { text: 'Child Two done.' }
+    }
+    if (request.sessionId === lead.id) return { text: 'Lead done.' }
+    const s = ++supStep
+    if (s === 1) return { calls: [
+      hostMessage('Child One', 'Work 1.', 'assign'),
+      hostMessage('Child Two', 'Work 2.', 'assign'),
+    ] }
+    if (s === 2) return { text: 'Pausing while children run.', beforeFinish: async () => {
+      supDrafting.resolve()
+      await releaseSupDraft.promise
+    } }
+    return { text: 'Continuing wait / final synthesis.' }
+  }
+  try {
+    expect((await hostTool(lead, hostMessage('Sup', 'Coordinate both children.', 'assign'))).isError).toBeFalsy()
+    await supDrafting.promise
+    // Wait for Child One to settle into Sup's next-step as buffered inject while Child Two is still open
+    await c1.whenIdle()
+    await settlement.flush()
+    releaseSupDraft.resolve()
+    await sup.whenIdle()
+    expect(boundaryCount(sup)).toBe(0) // suppressed because Child Two is still open (hasOpenChildren=true)
+    holdC2.resolve()
+    await c2.whenIdle()
+    await settlement.flush()
+    await sup.whenIdle()
+    await settlement.flush()
+    await lead.whenIdle()
+  } finally {
+    releaseSupDraft.resolve()
+    holdC2.resolve()
+    await Promise.allSettled([sup.whenIdle(), c1.whenIdle(), c2.whenIdle(), lead.whenIdle()])
+    await settlement.flush()
+  }
+  expect(boundaryCount(sup)).toBe(0)
 })

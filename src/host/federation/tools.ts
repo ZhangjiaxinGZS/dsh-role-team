@@ -512,7 +512,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     return turn.openTurnStartSeq === null ? null : { live, turn: turn.lastTurn }
   }
 
-  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice only for non-actionable updates to running peers or direct reports. Peer questions are for short consultations. Transfer work via handoff or have the common supervisor assign it. Optional scopes on assign/handoff share paths or resource IDs with the recipient and check for overlap. For your parent, ask a question or finish your turn for automatic delivery. Omitted intent defaults to assign for direct reports and question for other neighbors.',
+  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice only for non-actionable updates to running peers or direct reports. Never send notice to your parent. Peer questions are for short consultations. Transfer work via handoff or have the common supervisor assign it. Optional scopes on assign/handoff share paths or resource IDs with the recipient and check for overlap. Omit scopes for question, notice, report, or read-only work. For your parent, ask a question or finish your turn for automatic delivery. Omitted intent defaults to assign for direct reports and question for other neighbors.',
     async (args, { seats, self }, exec) => {
       const { parent, siblings, children } = projectNeighborhood(seats, seatId)
       const toSeatId = resolveAddress(args.agent, parent ? [parent, ...siblings, ...children] : children)
@@ -552,8 +552,8 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
         ...(down && loadTail(await readLoad(self))) }
     })
   tool('list_agents', language === 'zh'
-    ? '查看当前邻域地址和用于打断的运行标记。直属下属的完成回报由宿主自动送达，无需轮询 list_agents。可用 wait_agent 等待（若可用），或结束本轮等待回报。'
-    : 'Read current local addresses and interrupt stamps for active work. Completion reports from direct reports arrive automatically. Do not poll list_agents. Use wait_agent if available, or end the turn and wait for delivery.',
+    ? '查看当前邻域地址和用于打断的运行标记。直属下属的完成回报由宿主自动送达，无需轮询 list_agents 盯下属或同级。可用 wait_agent 等待（若可用），或结束本轮等待回报。'
+    : 'Read current local addresses and interrupt stamps for active work. Completion reports from direct reports arrive automatically. Do not poll list_agents to monitor reports or peers. Use wait_agent if available, or end the turn and wait for delivery.',
     async (_, { seats, self }) => {
       const n = neighborhoodWithDuties(seats, self, services.dutyOf)
       const load = n.children.length ? await readLoad(self) : undefined

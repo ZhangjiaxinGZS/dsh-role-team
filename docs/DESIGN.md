@@ -181,22 +181,23 @@ createdAt: "2026-11-22T01:42:00+08:00"
   - 左侧列表选择角色，中栏「新对话」从同一角色的已发布设定与经验开始，该角色的旧培养会话由宿主停止并归档，插件移除旧会话绑定。新对话只带入已保存的设定与经验。
   - 默认分屏，可切换全屏聊天或全屏设定。最近十个角色设定版本支持预览与恢复，独立保留长期经验。角色档案提供「角色设定」和「长期经验」，支持 Markdown 源码、并发冲突处理、编辑与删除经验。
 
-### 2.7 联邦多根架构的回合与因果隔离及交付边界诚实（`v7.3`）
+### 2.7 联邦多根架构的回合与因果隔离及交付边界诚实（`v7.3` / `v7.3.1`）
 
-在联邦多根运行时（`src/host/federation/`）中，成员的单个执行回合（`turn/start → turn/end`）与向上级承担交付责任的因果线程在自动结算层绑定为原子单位（详见 [`FEDERATION-IRON-LAWS.md`](./FEDERATION-IRON-LAWS.md) 与 [`FEDERATION-COLLABORATION-THEORY.md`](./FEDERATION-COLLABORATION-THEORY.md) 公式 6 与决策 8）。为彻底消除“同级来信劫持父委派收尾回合”与“纵向插话静默吞稿”两类底层问题，宿主落地以下两条公理及配套约束：
+在联邦多根运行时（`src/host/federation/`）中，成员的单个执行回合（`turn/start → turn/end`）与向上级承担交付责任的因果线程在自动结算层绑定为原子单位（详见 [`FEDERATION-IRON-LAWS.md`](./FEDERATION-IRON-LAWS.md) 与 [`FEDERATION-COLLABORATION-THEORY.md`](./FEDERATION-COLLABORATION-THEORY.md) 公式 6 与决策 8）。为彻底消除“同级来信劫持父委派收尾回合”、“任意 `next-step` 延长静默吞稿”与“混合非父级来信无义务误唤醒”问题，宿主落地以下两条公理及配套约束：
 
 1. **公理 ① · 按因果权威归位投递队列（`tools.ts` / `transport.ts` / `settlement.ts`）**：
    - **同级来信（`sibling`，含 `question` 与 `handoff`）**：无论目标运行中还是空闲，一律路由至 `followup`（`next-turn` 队列）。目标运行中时在回合边界排队，等当前父委派回合完整 `turn/end` 并把完整终稿干净结算给直属上级后，立即开启新回合独立消费同级来信（连续多条按 FIFO 逐轮消费，`question` 以 `fromSiblingOnly → silent` 闭环）。
    - **运行中同级 `handoff` 边交接防早闭**：结算层通过 `unclaimedDeliveries`（实时读取目标收件箱未认领直发 `deliveryId`，重启/回放按日志重建）与 `deferredDelegations` 保证接收方 Turn 1 绝不提前关闭尚未在 `next-turn` 中认领的转移边，原发方后结算时也不把接收方未消费该交接的 Turn 1 误判为 `alreadyReported`，待接收方 Turn 2 真正认领完成后精确闭边并汇合唤醒共同上级。`accepted()` 覆盖 `next-turn` 与 `next-step` 的 `agent/inbox/spliced` 及 `user/message`，保障断连重试严格幂等（并兼容旧版未确认同级 `steer` 重试）。
+   - **混合 `{sibling + child}` 非父级来信守卫（`v7.3.1`）**：在完整保留 `scheduleIds`、`human && !relay`、`!human && !relay`（如非 notice `subagent-settled`）、`fromSiblingOnly && !hasInboundHandoff`、`owesParent` 与 `hasOpenChildren` 全部既有历史语义的前提下，`settlement.ts` 补齐 `fromNonParentRelaysOnly = !human && relay && relaySenders.every(s => !s.parent && (s.child || s.sibling))`：当 `fromNonParentRelaysOnly && !owesParent && !hasInboundHandoff` 时返回 `silent`，避免无父级义务的混合同级+下级回合误唤醒上级。
    - **纵向控制闭环（`parent` 上行请示/末份结算、`child` 下行派单/急令改向）**：目标 `running` 时保持 `steer`（`next-step`），确保下属跨分支阻塞实时唤醒 `wait_agent`、上级急令与改向实时送达；空闲目标经 `followup` 立即唤醒。
    - **`notice` 与非末份结算缓冲**：保持 `inject`（`running` 静默附着下一 `step`，`idle` 拒发 `notice` 返回 `recipient_idle`）。
-2. **公理 ② · 纵向合法 `steer` 交付边界显式诚实（`prompt-sync.ts` / `runtime.ts` / `message-taxonomy.ts`）**：
+2. **公理 ② · 泛化交付边界显式诚实与对偶门控（`prompt-sync.ts` / `runtime.ts` / `message-taxonomy.ts`，`v7.3.1`）**：
    - 严格禁止在 `settlement.ts` 中事后拼接同轮多段历史正文（防止已撤销、改向或纠错前的作废草稿泄露给上级，违背铁律 3）。
-   - 当合法纵向 `steer`（直属上级 `question`/`assign` 或人类直聊插话）落在**有活跃上级（非 `L0`、非单人队）**成员本轮已吐出非空无工具 `assistant/message` 之后、`turn/end` 之前、且其后尚未向直属上级确认发出显式 direct `report` 时，宿主在消费该 `steer` 的 `pre-step` 注入一行双语运行时事实提醒（`team-delivery-boundary`，登记为 `visibleInChat: false` 的 silent ambient notice）：
-     - 同一 `(turn, lastUndeliveredSeq)` 至多提醒一次，后续多步工具循环不重复刷屏；仅当同轮写出新的无工具正文再遇纵向 `steer` 时按新序号提醒一次；
+   - 当任意非环境 `next-step` 转录消息（`isTranscriptMessageSource`，涵盖纵向 `steer`、人类直聊插话、同级/上级 `notice` `inject`、缓冲子结算 `inject` 等，不改变 `notice` 非唤醒语义）落在**有活跃上级（非 `L0`、非单人队）、当前无开放子委派（`!hasOpenChildren`）且本轮因果上确将向上结算（`turnWillSettleUpward`，与 `settlement.ts` 严格对偶）**成员本轮已吐出非空无工具 `assistant/message` 之后、`turn/end` 之前、且其后尚未向直属上级确认发出显式 direct `report` 时，宿主在消费该消息的 `pre-step` 注入一行双语运行时事实提醒（`team-delivery-boundary`，登记为 `visibleInChat: false` 的 silent ambient notice）：
+     - 同一 `(turn, lastUndeliveredSeq)` 至多提醒一次，后续多步工具循环不重复刷屏；观察到含 `tool-call` 的 `assistant/message` 即清空 `lastUndeliveredSeq`（杜绝将工具前导说明误判为终稿）；仅当同轮写出新的无工具正文再遇延长消息时按新序号提醒一次；
      - 不进入静态系统前缀与 `neighborhoodHash`，零 KV 缓存破坏；单人队与总队长 `L0` 零注入；
-     - 纯 `notice` `inject`、下属上行来信、仅含 `tool-call` 或纯 `reasoning` / 空正文均不误触；中途发生上下文压缩驱逐时，提醒前驱逐不漏触、提醒后驱逐不误触、跨回合压缩不串轮。
-3. **调度负载规则精炼（`src/shared/policy.ts`）**：在管理席调度策略中明确优先读取最近调度回执中的 `directReportsLoad`，首次正常派发无需专门调用 `list_agents`。
+     - `fromSiblingOnly` 纯同级回合、混合 `{sibling + child}` 无父级义务回合、无工作输入的纯 parked `notice` 回合、有开放子委派的缓冲子结算暂停态、仅含 `tool-call` 或纯 `reasoning`/空正文均 **0 误触**；中途发生上下文压缩驱逐时，提醒前驱逐不漏触、提醒后驱逐不误触、跨回合压缩不串轮。
+3. **调度负载与工具描述精炼（`src/shared/policy.ts` / `src/host/federation/tools.ts`）**：在管理席调度策略中明确优先读取最近调度回执中的 `directReportsLoad`，首次正常派发无需专门调用 `list_agents`；在 `send_message` 描述中显式补齐禁止上行 `notice` 与非派单/只读省略 `scopes` 提示，在 `list_agents` 描述中拓宽不轮询下属或同级提示（零运行时行为变更）。
 
 ### 2.8 联邦多根架构的 1 跳部门封装律与拓扑投射边界（`canDelegate` 硬天花板）
 

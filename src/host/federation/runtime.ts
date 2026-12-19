@@ -1202,6 +1202,11 @@ export class FederationRuntime implements FederatedRuntimeView {
             },
             hasDirectParentReportAfter: async (turn, afterSeq) => (await this.transport.directReceipts(caller, turn))
               .some(r => r.relation === 'parent' && r.intent === 'report' && r.senderSeq > afterSeq),
+            deliveryBoundaryState: async parentSeat => ({
+              ...await this.settlement.deliveryBoundaryStateOf(caller, rootBinding(parentSeat)),
+              isReportableSchedule: async scheduleIds => (await this.coordinator.schedules.list(runId)).some(row =>
+                row.reportToParent && row.ownerSeatId === caller.seatId && scheduleIds.includes(row.scheduleId)),
+            }),
           },
         )
         // Subscribe before returning the agent without blocking cold delivery on replay of this run.

@@ -234,7 +234,7 @@ function lastWorkSeq(events: readonly SessionEvent[], classifiers: ToolClassifie
   })?.seq
 }
 
-function scheduleReminderIds({ source, content }: SessionEvent<'user/message'>['data']): string[] {
+export function scheduleReminderIds({ source, content }: Pick<SessionEvent<'user/message'>['data'], 'source' | 'content'>): string[] {
   if (String(source.kind) !== 'schedule') return []
   // Native delivery has only a source kind. The SDK puts IDs in fixed framing lines.
   const block = content.find(item => item.type === 'text')
@@ -395,9 +395,11 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
   })
   const fromChildOnly = !human && relay && relaySenders.every(sender => sender.child && !sender.parent)
   const fromSiblingOnly = !human && relay && relaySenders.every(sender => sender.sibling && !sender.parent && !sender.child)
+  const fromNonParentRelaysOnly = !human && relay && relaySenders.every(sender => !sender.parent && (sender.child || sender.sibling))
+  const hasInboundHandoff = relaySenders.some(sender => sender.inboundHandoff)
   if (human && !relay) return wake('notice', !hasOpenChildren)
-  if (fromSiblingOnly && !relaySenders.some(sender => sender.inboundHandoff)) return silent
-  if ((fromChildOnly && !owesParent) || hasOpenChildren) return silent
+  if (fromSiblingOnly && !hasInboundHandoff) return silent
+  if (((fromChildOnly || (fromNonParentRelaysOnly && !hasInboundHandoff)) && !owesParent) || hasOpenChildren) return silent
 
   if (!human && sent.length && sent.every(r => r.relation === 'sibling')) {
     const handoff = candidates.find(r => (r.intent === 'handoff' || r.intent === undefined) &&
@@ -526,6 +528,20 @@ export class FederationSettlement {
   async delegationStateOf(parent: RootBinding) {
     const { open, claims } = await this.delegations(parent.runId)
     return { active: this.projectDirectDelegations(parent.runId, parent, open), ownScopes: claims.get(parent.sessionId)?.scopes ?? [] }
+  }
+
+  async deliveryBoundaryStateOf(seat: RootBinding, parent: RootBinding) {
+    const { open } = await this.delegations(seat.runId)
+    const hasOpenChildren = this.transport.hasPendingChildren(seat.sessionId) ||
+      open.some(edge => sameRoot(edge.from, seat))
+    const hasOpenParentEdge = open.some(edge => matchesDelegation(edge, parent, seat))
+    const openParentEdgeIds = new Set(open
+      .filter(edge => matchesDelegation(edge, parent, seat))
+      .map(edge => edge.id))
+    const parentToSiblingSessionIds = new Set(open
+      .filter(edge => sameRoot(edge.from, parent) && !sameRoot(edge.to, seat))
+      .map(edge => edge.to.sessionId))
+    return { hasOpenChildren, hasOpenParentEdge, openParentEdgeIds, parentToSiblingSessionIds }
   }
 
   async activeDelegationsOf(runId: string, parent: RootBinding): Promise<ActiveDelegation[]> {

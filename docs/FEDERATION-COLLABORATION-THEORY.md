@@ -90,16 +90,17 @@ $$\text{Queue}(e_{\text{in}}) = \begin{cases} \text{steer（next-step，同回�
    - **同级（`sibling`，含 `question` 与 `handoff`）**不拥有打断当前父委派执行回合的因果权威：对运行中席位必须走 `followup`（`next-turn`），让当前父委派回合完整 `turn/end` 并把完整终稿干净结算给上级，随后立刻启新回合独立处理同级来信（`question` 以 `fromSiblingOnly → silent` 闭环，`handoff` 仅在接收方实际消费该交接的新回合中承接并关闭转移边）；对空闲席位同样走 `followup` 立即唤醒；
    - **纵向控制闭环（`parent` 上行请示/末份结算、`child` 下行派单/急令改向）**保留 `steer`（`next-step`），确保下属跨分支阻塞实时唤醒 `wait_agent`（守住决策 2），上级急令与改向实时送达运行中下属；
    - **`notice` 与非末份结算缓冲**保持 `inject`（`running` 静默附着，`idle` 拒发 `notice`，守住决策 1）。
-2. **公理 ②（交付边界显式诚实律）**：
-   - 当**合法纵向 `steer`**（直属上级 `question`/`assign` 或人类直聊插话）落在有上级成员（非 `L0`、非单人队）已吐出非空无工具 `assistant/message` 之后、`turn/end` 之前且其后尚未发出已确认的显式 direct `report` 给上级时，前段正文并未送达上级；
+2. **公理 ②（交付边界显式诚实律，`v7.3` → `v7.3.1` 泛化与对偶守卫）**：
+   - 当**任意非环境 `next-step` 消息（`isTranscriptMessageSource`）**——不仅包括直属上级 `question`/`assign` 或人类直聊插话（`steer`），还包括同级/上级 `notice`（`inject`）、缓冲子结算（`inject`）等一切真正阻断 `turn/end` 并延长当前回合的转录消息——落在有活跃上级成员（非 `L0`、非单人队）已吐出非空无工具 `assistant/message` 之后、`turn/end` 之前、且其后尚未发出已确认的显式 direct `report` 给上级时，前段正文并未送达上级；
    - **严禁事后拼接历史正文**：在 `settlement.ts` 中拼接同轮多段历史输出会把已撤销、改向或纠错前的作废草稿一并泄露给上级，直接违背铁律 3（“一件事只进一次上级上下文”）；
-   - 正确解是由宿主在消费该纵向 `steer` 的下一次 `pre-step` 注入一行运行时事实提醒（不进静态前缀与 `neighborhoodHash`，零 KV 缓存破坏；同一 `(turn, lastUndeliveredSeq)` 至多提醒一次防工具循环刷屏），诚实告知前文因回合未结束并未送达、仅以本轮结束终稿对外交付，由模型自主保留仍需上报的完整结论并丢弃已作废草稿。
+   - **严格对偶门控（`!hasOpenChildren && turnWillSettleUpward`）**：仅当当前席位无开放子委派且本轮按 `settlement.ts` 因果规则确将向上结算（`human`、可上报 `scheduleIds`、非纯 notice 系统工作、含父级非 notice 来信、有效 `inboundHandoff`，或非纯 `fromSiblingOnly` 且 `owesParent`）时，宿主才在消费该 `next-step` 消息的 `pre-step` 注入一行运行时事实提醒（`visibleInChat: false`，不进静态前缀与 `neighborhoodHash`，零 KV 缓存破坏；同一 `(turn, lastUndeliveredSeq)` 至多提醒一次，观察到含 `tool-call` 的 `assistant/message` 即清空 `lastUndeliveredSeq` 防把工具前导说明误当终稿）。纯同级 `fromSiblingOnly` 回合（如 `v7.3 D` 臂 `P Turn 2`）、混合 `{sibling + child}` 且无父级义务回合（如 `C-clean Q@816`）、有开放子委派的缓冲暂停态以及 `L0`/单人队均保持 **0 注入**。
+   - **混合非父级来信对偶闭环（`v7.3.1`）**：`settlement.ts` 在完整保留 `scheduleIds`、`human && !relay`、`!human && !relay`（如非 notice `subagent-settled`）、`fromSiblingOnly && !hasInboundHandoff`、`owesParent` 与 `hasOpenChildren` 等全部历史语义的前提下，新增 `fromNonParentRelaysOnly = !human && relay && relaySenders.every(s => !s.parent && (s.child || s.sibling))`，当 `fromNonParentRelaysOnly && !owesParent && !hasInboundHandoff` 时返回 `silent`，使 `settlement.ts` 与公理 ② 的 `turnWillSettleUpward` 严格数学同构。
 
 ---
 
 ## 3. 用数据说话：九项核心机制的数据裁决
 
-以下 9 项决策依据 `v4` 至 `v7.3` 各阶段的运行记录与架构边界审定，按完整性、时效性和稳健性逐项核验。
+以下 9 项决策依据 `v4` 至 `v7.3.1` 各阶段的运行记录与架构边界审定，按完整性、时效性和稳健性逐项核验。
 
 ---
 
@@ -278,11 +279,11 @@ $$\text{Queue}(e_{\text{in}}) = \begin{cases} \text{steer（next-step，同回�
 
 ---
 
-### 决策 8（`v7.3`）：同级回合隔离（`followup`）、纵向 `steer` 交付边界显式诚实与负载规则精炼
+### 决策 8（`v7.3` / `v7.3.1`）：同级回合隔离（`followup`）、泛化交付边界显式诚实与对偶结算守卫
 
-#### 跨套件实证证据（`forensic-analysis/v72-fast-verify-process-audit.md` 跨套件 18 例实证）
+#### 跨套件实证证据（`v72-fast-verify-process-audit.md` 18 例 + `v73-jinja-v3-dcb-process-audit.md` 39 席 / 2,818 流实证）
 
-跨 `AutomationBench`（`HR` / `PTO` / `ACK`）与 `Commit0`（`C` / `D` / `D-clean` / 原 `D`）共 **18 例**冻结会话样本（涵盖 `v7` / `v7.1` / `v7.2`，证明为底层架构共性而非单版回归）均精确复现同一退化模式：成员在生成 1,000–5,500 字无工具终稿期间（结束前 `1.58–17.42 s`）收到入箱 `steer`，下一步作为同轮新输入消费后仅输出短答，导致 `settlement.ts` 按末段结算把前段长报告静默遮蔽：
+跨 `AutomationBench`（`HR` / `PTO` / `ACK`）与 `Commit0`（`C` / `D` / `D-clean` / 原 `D`）共 **18 例**冻结会话样本（涵盖 `v7` / `v7.1` / `v7.2`，证明为底层架构共性而非单版回归）均精确复现同一退化模式：成员在生成 1,000–5,500 字无工具终稿期间（结束前 `1.58–17.42 s`）收到入箱 `steer`，下一步作为同轮新输入消费后仅输出短答，导致 `settlement.ts` 按末段结算把前段长报告静默遮蔽；随后在 `v7.3` `commit0-jinja-v3`（D / C-clean / B，39 席 / 2,818 流）全量逐流法医审计中，公理 ① 实现 **0 违规**，同时精准暴露出公理 ② 仅覆盖纵向 `steer` 时的最后两处微边界（`B K@347→351→352` 与 `B E@581→585→586` 两例同级 `notice` 尾插吞稿、`D P Turn 2` 纯同级尾插反例，以及 `C-clean Q@816` 混合 `{sibling + child}` 无父级义务穿透）：
 
 | 类别与代表样本（来源：`v72-fast-verify-process-audit.md` 第 1 节复核表） | 原答 → 末答（字符） | 根因机制 | 实测返工代价 |
 |---|---:|---|---|
@@ -315,11 +316,12 @@ $$\text{Queue}(e_{\text{in}}) = \begin{cases} \text{steer（next-step，同回�
 | **1. 单人团队与总队长 `L0`** | 无活跃上级（`leader === true` 或 `parentSeatId === null`）时 **0 注入** `team-delivery-boundary`，零干扰。 |
 | **2. 连续多条同级来信到达运行中席位** | 按 FIFO 顺序依次排入 `next-turn` 队列，Turn 1 完整结算后由驱动依次开启 Turn 2、Turn 3 逐条独立消费，零漏读、零错闭父边。 |
 | **3. 断连/崩溃后 `followup` 幂等重试** | `accepted()` 同时扫描 `agent/inbox/spliced`（含 `next-turn` 与 `next-step`）与 `user/message`；`compatibleMode` 兼容旧版未确认同级 `steer` 重试，零重复投递、零 `OPERATION_ID_CONFLICT`。 |
-| **4. 纯 `notice` `inject` / 仅 `tool-call` 无文本 / 仅 `reasoning`** | `isDirectNoticeSource` 或 `deliveryMode === 'inject'` 绝不触发交付提醒；含 `tool-call` 或无公开正文（空文本/纯 reasoning）的 `assistant/message` 不记录 `lastUndeliveredSeq`，0 误报。 |
-| **5. 已显式发过 direct `report` 给上级** | 若在 `lastUndeliveredSeq` 之后已向直属上级确认发出显式 direct `report`，后续 `steer` 不误触发交付提醒。 |
-| **6. 同一 `(turn, lastUndeliveredSeq)` 多步工具循环与连续多次纵向 `steer`** | 仅在消费纵向 `steer` 的当步提醒一次并凭已提交 `team-delivery-boundary` 事件记账；后续多步工具循环不重复刷屏；若模型后续写出新的无工具终稿（更新 `lastUndeliveredSeq`）再遇新纵向 `steer`，才重新提醒一次。 |
-| **7. 中途上下文压缩驱逐** | ① 在提醒前发生压缩驱逐原未交付正文：`lastUndeliveredSeq` 保持存活，后续纵向 `steer` 仍准确提醒（不漏触）；② 在提醒后发生压缩驱逐通知：无新无工具终稿与新 `steer` 时不误重注（不误触）；③ 跨回合压缩：`turn/end` 已清零回合状态，新回合首步不误触。 |
-| **8. `team-delivery-boundary` 可见性与缓存边界** | 登记为 `visibleInChat: false` 的 silent ambient notice，不污染聊天记录、不计入 `lastWorkSeq` 或 `origin` 判定、不进静态前缀与 `neighborhoodHash`（KV 缓存零破坏）。 |
+| **4. 仅 `tool-call` 无文本 / 过渡说明+`tool-call` / 仅 `reasoning` / 纯 `notice` 静默回合** | 含 `tool-call` 或无公开正文（空文本/纯 reasoning）的 `assistant/message` 不记录 `lastUndeliveredSeq`，且观察到含 `tool-call` 的 `assistant/message` 时主动清空先前 `lastUndeliveredSeq`；无工作输入的纯 parked `notice` 回合满足 `!turnWillSettleUpward` → 0 误触。 |
+| **5. `v7.3.1` 泛化 `next-step` 与对偶门控（`notice` 尾插 / `fromSiblingOnly` / 混合 `{sibling+child}` / 缓冲子结算）** | ① 在有父级委派/人类直聊/有效 `inboundHandoff` 且 `!hasOpenChildren` 的可向上结算回合中，同级/上级 `notice`（`inject`）或末份子结算延长回合时精确触发 1 次 `team-delivery-boundary`（彻底根治 `B K@347`、`E@581` 尾插吞稿，且不改变 `notice` 非唤醒契约）；② `fromSiblingOnly` 纯同级回合（如 `D P Turn 2`）、混合 `{sibling + child}` 且 `!owesParent && !hasInboundHandoff` 回合（如 `C-clean Q@816`，同步由 `settlement.ts` `fromNonParentRelaysOnly` 判 `silent`）、仍有未结子委派（`hasOpenChildren`）的缓冲子结算暂停态均 **0 误报**；③ `scheduleIds`（`reportToParent: true`）、`human` 直聊、`subagent-settled` 非 notice 等全部历史路径 100% 保持原语义。 |
+| **6. 已显式发过 direct `report` 给上级** | 若在 `lastUndeliveredSeq` 之后已向直属上级确认发出显式 direct `report`，后续延长消息不误触发交付提醒。 |
+| **7. 同一 `(turn, lastUndeliveredSeq)` 多步工具循环与连续多次 `next-step` 延长** | 仅在消费延长消息的当步提醒一次并凭已提交 `team-delivery-boundary` 事件记账；后续多步工具循环不重复刷屏；若模型后续写出新的无工具终稿（更新 `lastUndeliveredSeq`）再遇新延长消息，才重新提醒一次。 |
+| **8. 中途上下文压缩驱逐** | ① 在提醒前发生压缩驱逐原未交付正文：`lastUndeliveredSeq` 与 `turnInputs` 保持存活，后续延长消息仍准确提醒（不漏触）；② 在提醒后发生压缩驱逐通知：无新无工具终稿与新延长消息时不误重注（不误触）；③ 跨回合压缩：`turn/end` 已清零回合状态，新回合首步不误触。 |
+| **9. `team-delivery-boundary` 可见性与缓存边界** | 登记为 `visibleInChat: false` 的 silent ambient notice，不污染聊天记录、不计入 `lastWorkSeq` 或 `origin` 判定、不进静态前缀与 `neighborhoodHash`（KV 缓存零破坏）。 |
 
 ---
 
@@ -343,12 +345,12 @@ $$\text{Queue}(e_{\text{in}}) = \begin{cases} \text{steer（next-step，同回�
 
 ## 4. 演进回归验证清单（未来改动的硬验收门禁）
 
-后续落地上述机制改动（`v6` / `v7` / `v7.2` / `v7.3`）时，每项必须通过对应的自动化单测与隔离实测验收，不再靠主观体感判断：
+后续落地上述机制改动（`v6` / `v7` / `v7.2` / `v7.3` / `v7.3.1`）时，每项必须通过对应的自动化单测与隔离实测验收，不再靠主观体感判断：
 
 | 验证维度 | 核心验收门禁（对应三标尺） |
 |---|---|
 | **1 跳部门封装与禁止聚合（永久红线）** | `team-topology`、`list_agents` 与所有调度回执对直属下级仅投射 1-bit `canDelegate: boolean`（及直属级负载/归属冲突投影），绝不出现 `subtreeCapabilities` 或任何后代岗位标题、职能摘要、身份、会话与运行态冒泡；部门对外职责严格由主管自身 `title / summary / duty` 定义。 |
-| **回合隔离与交付边界诚实（`v7.3`）** | ① 同级 `question` 到达运行中刚吐出长终稿席位走 `followup`，Turn 1 完整交付长终稿给上级，Turn 2 独立处理同级提问并 `silent` 结束；② 同级 `handoff` 到达运行中席位走 `followup`，原发方先结/后结两种时序均 0 丢边、0 双闭，重试严格幂等；③ 连续多条同级来信排队逐轮消费、空闲席位收同级来信立即唤醒；④ 上级 `question`/`assign` 或人类 `steer` 落在无工具终稿后精确触发 1 次双语交付提醒，后续多步工具不刷屏、`L0`/单人队 0 注入、纯 `notice` `inject` 与仅 `tool-call` 不误触、已发 direct `report` 不误触、压缩前后不误触/不漏触；⑤ 下属上行 `question` 仍走 `steer` 实时唤醒 `wait_agent`（决策 2 零回退）。 |
+| **回合隔离与交付边界诚实（`v7.3` / `v7.3.1`）** | ① 同级 `question` 到达运行中刚吐出长终稿席位走 `followup`，Turn 1 完整交付长终稿给上级，Turn 2 独立处理同级提问并 `silent` 结束；② 同级 `handoff` 到达运行中席位走 `followup`，原发方先结/后结两种时序均 0 丢边、0 双闭，重试严格幂等；③ 连续多条同级来信排队逐轮消费、空闲席位收同级来信立即唤醒；④ 在可向上结算且 `!hasOpenChildren` 的回合中，纵向 `steer`、人类插话及同级/上级 `notice`（`inject`）落在无工具终稿后精确触发 1 次双语交付提醒，连发不刷屏、工具调用清空 `lastUndeliveredSeq`、`L0`/单人队 0 注入、`fromSiblingOnly` 纯同级回合（`D P Turn 2`）0 注入、混合 `{sibling + child}` 无父级义务回合（`C-clean Q@816`）`settlement` 判 `silent` 且 0 注入、有开放子委派的缓冲子结算 0 注入、已发 direct `report` 0 注入、真实 `BasicCompactionEngine` 压缩前后不误触/不漏触，且 `scheduleIds`/`human`/`subagent-settled`/`inboundHandoff` 历史行为 100% 保持；⑤ 下属上行 `question` 仍走 `steer` 实时唤醒 `wait_agent`（决策 2 零回退）。 |
 | **调度事实与 SOP** | 覆盖单人、叶席、缩编、二至四层、审批停机及未读汇合。复刻 K/A 负载与 E1/G 冲突，核验重试、重启、压缩、结单及撤席换代后无残留，动态事实不刷新前缀与拓扑。 |
 | **`notice` 空闲拒发** | ① `running` 席位收到 `notice` 保持 100% 送达不唤醒；② `idle` 席位返回 `accepted: false, reason: 'recipient_idle'`，会话结束时 `canceled` 死信数 = **0**；③ 上行 `notice` 仍 100% 拒绝。 |
 | **上行协同保真** | 保持四原语不变；`Commit0 D` 同类强耦合场景跨分支阻塞仍可实时经 `question` 唤醒路由，不退化为二轮串行返工。 |

@@ -6,12 +6,15 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '../team-runtime/policy.js'
 import { dispatchDeliveryRule, federatedPolicyRules, supervisorPriority } from '../../shared/policy.js'
-import { isAmbientContextSource, isDirectNoticeSource, isHumanInputSource, isRelayInputSource } from '../../shared/message-taxonomy.js'
+import {
+  isAmbientContextSource, isDirectNoticeSource, isHumanInputSource, isKnownExternalTriggerSource,
+  isRelayInputSource, isTranscriptMessageSource,
+} from '../../shared/message-taxonomy.js'
 import type { LeaderPolicy, Snapshot } from '../../shared/index.js'
 import { FederationError, type FederatedRun, type FederatedSeat } from '../../shared/federation.js'
 import { BriefReminderTracker, planBriefDelivery, planCharterDelivery, type CharterCursor, type BriefCursor } from '../../shared/federation-briefs.js'
 import { ExperienceJournal } from '../team-runtime/memory-layering.js'
-import type { ActiveDelegation } from './settlement.js'
+import { scheduleReminderIds, type ActiveDelegation } from './settlement.js'
 import { installRolePrompt } from '../isolation/index.js'
 import type { ScopedBriefStore } from './briefs.js'
 import type { FederationStore } from './store.js'
@@ -20,12 +23,20 @@ import { neighborhoodWithDuties } from './tools.js'
 type Locale = 'zh' | 'en'
 type SnapshotView = { run: FederatedRun; seats: readonly FederatedSeat[] }
 type BriefReminderScope = Pick<TopologyCursor, 'generation' | 'tenure'>
+export interface DeliveryBoundaryState {
+  hasOpenChildren: boolean
+  hasOpenParentEdge: boolean
+  openParentEdgeIds?: ReadonlySet<string>
+  parentToSiblingSessionIds?: ReadonlySet<string>
+  isReportableSchedule?: (scheduleIds: readonly string[]) => Promise<boolean>
+}
 export interface FederatedPromptOptions {
   dutyOf?: (seat: FederatedSeat) => string
   policyOf?: () => LeaderPolicy | undefined
   delegationState?: () => Promise<{ active: ActiveDelegation[]; ownScopes?: string[]; buffered: boolean }>
   taskSummaryOf?: (seatId: string) => Promise<{ open: number; handoff: number } | null>
   hasDirectParentReportAfter?: (turn: number, afterSeq: number) => Promise<boolean>
+  deliveryBoundaryState?: (parent: FederatedSeat) => Promise<DeliveryBoundaryState>
 }
 export interface StepDeliveryContext {
   turn: number
@@ -122,17 +133,6 @@ function toolReceipt(content: readonly ContentBlock[]) {
   } catch { /* Older tool results may not carry a structured receipt. */ }
 }
 
-function isVerticalSteerSource(source: UserMessage['source'], parentSeatId: string, parentSessionId: string): boolean {
-  if (isAmbientContextSource(source) || isDirectNoticeSource(source)) return false
-  if (isHumanInputSource(source)) return true
-  if (source.kind !== 'agent-message') return false
-  if ('deliveryMode' in source && source.deliveryMode === 'inject') return false
-  if (('intent' in source && source.intent === 'notice') || ('causality' in source && source.causality === 'notice')) return false
-  return ('relation' in source && source.relation === 'child') ||
-    ('senderSeatId' in source && source.senderSeatId === parentSeatId) ||
-    ('senderSessionId' in source && source.senderSessionId === parentSessionId)
-}
-
 function directReportTarget(raw: unknown): string | undefined {
   let args = raw
   if (typeof args === 'string') {
@@ -218,11 +218,19 @@ export class SeatPromptJournal {
   private activeTurn: number | undefined
   private lastUndeliveredSeq: number | undefined
   private remindedDeliveryKey: string | undefined
+  private turnInputs: UserMessage[] = []
+  private hasInboxEvents = false
+  private readonly inboxIds = new Set<string>()
   private readonly directReportCalls = new Map<string, { seq: number; agent: string }>()
   private confirmedDirectReports: { seq: number; agent: string }[] = []
 
   observe(e: SessionEvent) {
     this.experiences.observe(e)
+    if (e.type === 'agent/inbox/spliced') {
+      this.hasInboxEvents = true
+      for (const message of e.data.inserted) this.inboxIds.add(message.id)
+      return
+    }
     if (e.type === 'compaction/summary') {
       this.delegationCheck = e.seq
       for (const seq of e.data.shadowedSeqs) {
@@ -240,6 +248,7 @@ export class SeatPromptJournal {
       this.activeTurn = e.data.turn
       this.lastUndeliveredSeq = undefined
       this.remindedDeliveryKey = undefined
+      this.turnInputs = []
       this.directReportCalls.clear()
       this.confirmedDirectReports = []
     }
@@ -248,6 +257,7 @@ export class SeatPromptJournal {
         this.activeTurn = undefined
         this.lastUndeliveredSeq = undefined
         this.remindedDeliveryKey = undefined
+        this.turnInputs = []
         this.directReportCalls.clear()
         this.confirmedDirectReports = []
       }
@@ -256,7 +266,9 @@ export class SeatPromptJournal {
     if (e.type === 'assistant/message') {
       if (e.data.turn === this.activeTurn) {
         const blocks = e.data.message.content
-        if (!blocks.some(b => b.type === 'tool-call')) {
+        if (blocks.some(b => b.type === 'tool-call')) {
+          this.lastUndeliveredSeq = undefined
+        } else {
           const hasPublicBody = blocks.some(b =>
             (b.type === 'text' && b.text.trim().length > 0) ||
             ((b.type === 'file' || b.type === 'image') && !!(b.attachment.name || b.attachment.attachmentId)))
@@ -268,6 +280,7 @@ export class SeatPromptJournal {
     if (e.type === 'user/message') {
       if (e.sourceEventSeqs?.length) return
       const src = e.data.source
+      if (this.activeTurn !== undefined && !isAmbientContextSource(src)) this.turnInputs.push(e.data)
       if (src.kind === 'team-delegation-state' && src.compactionSeq === this.delegationCheck) this.delegationCheck = undefined
       if (src.kind === 'team-delivery-boundary') {
         if (src.turn === this.activeTurn) this.remindedDeliveryKey = `${src.turn}:${src.undeliveredSeq}`
@@ -396,6 +409,63 @@ export class SeatPromptJournal {
       content: [{ type: 'text', text: [revoke, text].filter(Boolean).join('\n') }] })
   }
 
+  private async turnWillSettleUpward(snapshot: SnapshotView, seatId: string, parent: FederatedSeat,
+    stepMessages: readonly UserMessage[], boundary?: DeliveryBoundaryState): Promise<boolean> {
+    if (boundary?.hasOpenChildren) return false
+    const inputs = [...this.turnInputs, ...stepMessages.filter(m => !isAmbientContextSource(m.source))]
+    const isInboundWork = (message: UserMessage) => {
+      if (isAmbientContextSource(message.source) || isDirectNoticeSource(message.source)) return false
+      if (isKnownExternalTriggerSource(message.source)) return true
+      return this.hasInboxEvents && this.inboxIds.has(message.id)
+    }
+    const human = inputs.some(m => isHumanInputSource(m.source))
+    const relays = inputs.flatMap(m => isRelayInputSource(m.source) && !isDirectNoticeSource(m.source) ? [m.source] : [])
+    const relay = relays.length > 0
+    const scheduleIds = !human && !relay ? inputs.flatMap(m => scheduleReminderIds(m)) : []
+    const hasOpenParentEdge = boundary?.hasOpenParentEdge ?? false
+    if (!human && relay && relays.every(source => 'causality' in source && source.causality === 'notice')) return false
+    if (!human && !relay && !scheduleIds.length && !hasOpenParentEdge &&
+      inputs.some(m => m.source.kind === 'subagent-settled' && m.source.form === 'notice')) {
+      if (!inputs.some(m => m.source.kind !== 'subagent-settled' && isInboundWork(m))) return false
+    }
+    if (scheduleIds.length) {
+      return boundary?.isReportableSchedule ? boundary.isReportableSchedule(scheduleIds) : true
+    }
+    if (!human && !relay && inputs.some(m => isDirectNoticeSource(m.source))) {
+      if (!inputs.some(isInboundWork)) return false
+    }
+    if (human) return true
+    if (!relay) return inputs.some(isInboundWork)
+    const relaySenders = relays.map(source => {
+      const senderSeatId = 'senderSeatId' in source ? source.senderSeatId : undefined
+      const senderSessionId = 'senderSessionId' in source ? source.senderSessionId : undefined
+      const sender = snapshot.seats.find(s => s.runId === snapshot.run.runId &&
+        (s.seatId === senderSeatId || s.currentSessionId === senderSessionId))
+      const isParent = senderSeatId === parent.seatId || senderSessionId === parent.currentSessionId
+      const sibling = 'relation' in source ? source.relation === 'sibling'
+        : sender?.parentSeatId === parent.seatId && sender.seatId !== seatId
+      const child = 'relation' in source ? source.relation === 'parent'
+        : sender?.parentSeatId === seatId
+      const deliveryId = 'deliveryId' in source && typeof source.deliveryId === 'string' ? source.deliveryId : undefined
+      const hasHandoffEdge = boundary?.openParentEdgeIds || boundary?.parentToSiblingSessionIds
+        ? Boolean(sender && sender.currentSessionId === senderSessionId && deliveryId &&
+          (boundary.parentToSiblingSessionIds?.has(sender.currentSessionId) || boundary.openParentEdgeIds?.has(deliveryId)))
+        : Boolean(sibling && 'intent' in source && source.intent === 'handoff')
+      const inboundHandoff = Boolean(sibling && (!('intent' in source) || source.intent === 'handoff') && hasHandoffEdge)
+      return { parent: isParent, child, sibling, inboundHandoff }
+    })
+    const owesParent = hasOpenParentEdge || relays.some(source =>
+      (('senderSeatId' in source && source.senderSeatId === parent.seatId) ||
+        ('senderSessionId' in source && source.senderSessionId === parent.currentSessionId)) &&
+      !('causality' in source && source.causality === 'notice'))
+    const fromSiblingOnly = relaySenders.every(s => s.sibling && !s.parent && !s.child)
+    const fromNonParentRelaysOnly = relaySenders.every(s => !s.parent && (s.child || s.sibling))
+    const hasInboundHandoff = relaySenders.some(s => s.inboundHandoff)
+    if (fromSiblingOnly && !hasInboundHandoff) return false
+    if (fromNonParentRelaysOnly && !owesParent && !hasInboundHandoff) return false
+    return true
+  }
+
   async plan(snapshot: SnapshotView, seatId: string, locale: Locale, briefs: ScopedBriefStore, firstStep: 'user' | 'agent-message' | undefined,
     options: FederatedPromptOptions = {}, stepContext?: StepDeliveryContext) {
     const topology = planTopologySuffix(this.topology, snapshot, seatId, locale, !!this.topology && !this.topologySeqs.size, options.dutyOf)
@@ -503,13 +573,15 @@ export class SeatPromptJournal {
     if (parent && stepContext && stepContext.step > 1 && this.activeTurn === stepContext.turn &&
       this.lastUndeliveredSeq !== undefined &&
       this.remindedDeliveryKey !== `${stepContext.turn}:${this.lastUndeliveredSeq}` &&
-      stepContext.messages.some(m => isVerticalSteerSource(m.source, parent.seatId, parent.currentSessionId))) {
+      stepContext.messages.some(m => isTranscriptMessageSource(m.source))) {
       const undeliveredSeq = this.lastUndeliveredSeq
-      const reported = options.hasDirectParentReportAfter
+      const boundary = await options.deliveryBoundaryState?.(parent)
+      const settlesUpward = await this.turnWillSettleUpward(snapshot, seatId, parent, stepContext.messages, boundary)
+      const reported = !settlesUpward ? true : options.hasDirectParentReportAfter
         ? await options.hasDirectParentReportAfter(stepContext.turn, undeliveredSeq)
         : this.confirmedDirectReports.some(r => r.seq > undeliveredSeq &&
             (r.agent === parent.seatId || r.agent === parent.displayName))
-      if (!reported) {
+      if (settlesUpward && !reported) {
         notices.push(createUserMessage({
           source: { kind: 'team-delivery-boundary', form: 'notice', summary: en ? 'Delivery boundary note' : '交付边界提醒',
             turn: stepContext.turn, undeliveredSeq },

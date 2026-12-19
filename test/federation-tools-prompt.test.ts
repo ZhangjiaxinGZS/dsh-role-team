@@ -901,14 +901,14 @@ it.each(['zh', 'en'] as const)('describes automatic final delivery and waiting i
     action: '向上的消息默认是请示，不关闭委派。',
     wait: '总队长可用 wait_agent 在同一轮收齐结果，也可结束本轮并等待宿主异步汇合。',
     leader: ['并行派发短、中程任务后', '用 wait_agent 在同一轮收齐结果', '只向用户交付一次最终答复', '长程任务可直接结束本轮'],
-    list: '直属下属的完成回报由宿主自动送达，无需轮询 list_agents。',
+    list: '直属下属的完成回报由宿主自动送达，无需轮询 list_agents 盯下属或同级。',
   } : {
     final: 'End the turn with your complete final report. The host delivers it to your direct supervisor automatically, so do not send it again.',
     action: 'Upward messages default to questions and leave the delegation open.',
     wait: 'The team lead may use wait_agent to gather results in the same turn or end the turn for asynchronous Fan-In.',
     leader: ['For short or medium tasks delegated in parallel', 'prefer wait_agent to collect results in the same turn',
       'Give the user one final answer', 'For long work, end the turn directly'],
-    list: 'Completion reports from direct reports arrive automatically. Do not poll list_agents.',
+    list: 'Completion reports from direct reports arrive automatically. Do not poll list_agents to monitor reports or peers.',
   }
   for (const seatId of ['A', 'B', 'E']) {
     const prefix = buildStaticSeatPrefix(role, seatId, locale)
@@ -931,6 +931,9 @@ it.each(['zh', 'en'] as const)('describes automatic final delivery and waiting i
   expect(delegationTemplate[locale]).not.toMatch(/wait_agent|Fan-In|intent:/)
   expect(description).toContain(expected.list)
   expect(description).toContain('wait_agent')
+  const sendDescription = ctx.tools.getAll(a).find(t => t.name === 'send_message')?.description
+  expect(sendDescription).toContain('Never send notice to your parent.')
+  expect(sendDescription).toContain('Omit scopes for question, notice, report, or read-only work.')
 })
 
 it.each(['zh', 'en'] as const)('limits charter and group brief writes to substantive changes in %s', async locale => {
@@ -1401,6 +1404,32 @@ it.each(['en', 'zh'] as const)('injects delivery-boundary note once per undelive
     return { append, planStep }
   }
 
+  const siblingMsg = (intent: 'question' | 'notice' | 'handoff', id = 'sib-' + intent) => createUserMessage({
+    source: {
+      kind: 'agent-message', form: 'relay', senderSessionId: sid('C'), senderSeatId: 'C', senderName: 'Name-C',
+      senderGeneration: 1, deliveryId: id, topologyRevision: 1, turn: 1, deliveryKind: 'direct',
+      federationKey: 'k-' + id, relation: 'sibling', intent, deliveryMode: intent === 'notice' ? 'inject' : 'followup',
+      causality: intent === 'notice' ? 'notice' : 'peer',
+    } as never,
+    content: [{ type: 'text', text: 'Sibling ' + intent }],
+  })
+  const childBufferedSettlement = createUserMessage({
+    source: {
+      kind: 'agent-message', form: 'relay', senderSessionId: sid('D'), senderSeatId: 'D', senderName: 'Name-D',
+      senderGeneration: 1, deliveryId: 'settle-d', topologyRevision: 1, turn: 1, deliveryKind: 'settlement',
+      federationKey: 'k-settle-d', relation: 'parent', intent: 'report', deliveryMode: 'inject', causality: 'report',
+    } as never,
+    content: [{ type: 'text', text: 'Child settlement' }],
+  })
+  const scheduleMsg = (schedId: string) => createUserMessage({
+    source: { kind: 'schedule' } as never,
+    content: [{ type: 'text', text: `[SCHEDULE REMINDER]\ntitle: Audit\nschedule_id_json: ${JSON.stringify(schedId)}` }],
+  })
+  const subagentWork = (form: 'relay' | 'notice') => createUserMessage({
+    source: { kind: 'subagent-settled', form } as never,
+    content: [{ type: 'text', text: 'Subagent settled' }],
+  })
+
   // 1. Only tool-call / reasoning / empty text -> never triggers; tool-free text -> triggers once; multi-step loop -> no repeat;
   //    new tool-free text + second steer -> triggers once for new seq; compaction before steer -> does NOT miss; compaction after -> does NOT false-trigger.
   const j = makeJournal()
@@ -1411,9 +1440,9 @@ it.each(['en', 'zh'] as const)('injects delivery-boundary note once per undelive
   expect(await j.planStep('B', 1, 3, [parentSteer('question')])).toBeUndefined()
 
   const draft1 = j.append('assistant/message', { turn: 1, step: 3, message: { content: [{ type: 'text', text: 'Full 3000-char policy report.' }] } })
-  // Pure notice inject does NOT trigger
+  // Pure parked notice with NO prior work input in turn settles silent -> 0 trigger
   expect(await j.planStep('B', 1, 4, [parentSteer('notice')])).toBeUndefined()
-  // Upward child question does NOT trigger
+  // Upward child question with NO parent obligation (fromNonParentRelaysOnly && !owesParent) -> 0 trigger
   expect(await j.planStep('B', 1, 4, [childUpward])).toBeUndefined()
   // Compaction evicting draft1 BEFORE steer MUST still trigger (no missed reminder)
   j.append('compaction/summary', { shadowedSeqs: [draft1] })
@@ -1445,10 +1474,110 @@ it.each(['en', 'zh'] as const)('injects delivery-boundary note once per undelive
   j.append('tool/result', { message: { toolCallId: 'rep-1', isError: false, content: [{ type: 'text', text: JSON.stringify({ accepted: true, status: 'confirmed' }) }] } })
   expect(await j.planStep('B', 1, 8, [parentSteer('question')])).toBeUndefined()
 
+  // Tool-call assistant/message clears lastUndeliveredSeq so pre-tool draft never falsely triggers later
+  const draft3 = j.append('assistant/message', { turn: 1, step: 8, message: { content: [{ type: 'text', text: 'Draft before tool call.' }] } })
+  expect(draft3).toBeGreaterThan(reportCallSeq)
+  j.append('assistant/message', { turn: 1, step: 9, message: { content: [{ type: 'text', text: 'Running verification.' }, { type: 'tool-call', id: 'tc2', name: 'read', arguments: '{}' }] } })
+  expect(await j.planStep('B', 1, 10, [parentSteer('question')])).toBeUndefined()
+
   // After turn/end + compaction, Turn 2 Step 1 has zero carryover
   j.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   j.append('turn/start', { turn: 2 })
   expect(await j.planStep('B', 2, 1, [parentSteer('assign')])).toBeUndefined()
+
+  // 1b. v7.3.1 Generalized Axiom ② dual gating across all 6 edge cases + historical paths:
+  // (i) B K@347/E@581: parent-assigned turn + sibling notice tail-inject -> fires ONCE, consecutive notice does NOT repeat
+  const noticeTurn = makeJournal()
+  noticeTurn.append('turn/start', { turn: 1 })
+  noticeTurn.append('user/message', parentSteer('assign'))
+  const ntDraft = noticeTurn.append('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: '4203-char final report to R.' }] } })
+  const ntNote = await noticeTurn.planStep('B', 1, 2, [siblingMsg('notice', 'n1')], {
+    deliveryBoundaryState: async () => ({ hasOpenChildren: false, hasOpenParentEdge: true }),
+  })
+  expect(ntNote?.source).toMatchObject({ kind: 'team-delivery-boundary', turn: 1, undeliveredSeq: ntDraft })
+  noticeTurn.append('user/message', ntNote!)
+  expect(await noticeTurn.planStep('B', 1, 3, [siblingMsg('notice', 'n2')], {
+    deliveryBoundaryState: async () => ({ hasOpenChildren: false, hasOpenParentEdge: true }),
+  })).toBeUndefined()
+
+  // (ii) D P Turn 2: fromSiblingOnly turn + sibling notice tail-inject (even WITH open parent edge) -> 0 trigger
+  const sibOnly = makeJournal()
+  sibOnly.append('turn/start', { turn: 2 })
+  sibOnly.append('user/message', siblingMsg('question', 'q1'))
+  sibOnly.append('assistant/message', { turn: 2, step: 1, message: { content: [{ type: 'text', text: 'Final report P.' }] } })
+  expect(await sibOnly.planStep('B', 2, 2, [siblingMsg('notice', 'n3')], {
+    deliveryBoundaryState: async () => ({ hasOpenChildren: false, hasOpenParentEdge: true }),
+  })).toBeUndefined()
+
+  // (iii) C-clean Q@816: mixed {sibling question + child settlement} without owesParent -> 0 trigger
+  const mixedTurn = makeJournal()
+  mixedTurn.append('turn/start', { turn: 2 })
+  mixedTurn.append('user/message', siblingMsg('question', 'q2'))
+  mixedTurn.append('user/message', childBufferedSettlement)
+  mixedTurn.append('assistant/message', { turn: 2, step: 2, message: { content: [{ type: 'text', text: 'Mixed synthesis.' }] } })
+  expect(await mixedTurn.planStep('B', 2, 3, [siblingMsg('notice', 'n4')], {
+    deliveryBoundaryState: async () => ({ hasOpenChildren: false, hasOpenParentEdge: false }),
+  })).toBeUndefined()
+
+  // (iv) Buffered child settlement inject: suppressed when hasOpenChildren=true; fires when hasOpenChildren=false && hasOpenParentEdge=true
+  const bufTurn = makeJournal()
+  bufTurn.append('turn/start', { turn: 1 })
+  bufTurn.append('user/message', parentSteer('assign'))
+  bufTurn.append('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Supervisor interim summary.' }] } })
+  expect(await bufTurn.planStep('B', 1, 2, [childBufferedSettlement], {
+    deliveryBoundaryState: async () => ({ hasOpenChildren: true, hasOpenParentEdge: true }),
+  })).toBeUndefined()
+  expect(await bufTurn.planStep('B', 1, 2, [childBufferedSettlement], {
+    deliveryBoundaryState: async () => ({ hasOpenChildren: false, hasOpenParentEdge: true }),
+  })).toMatchObject({ source: { kind: 'team-delivery-boundary', turn: 1 } })
+
+  // (v) Historical paths: inboundHandoff, scheduleIds (reportToParent true/false), human direct chat, subagent-settled (relay vs notice)
+  await change({ kind: 'draft', draft: { leaderSeatId: 'A', seats: [['A', null], ['B', 'A'], ['C', 'A'], ['D', 'B'], ['E', 'D']].map(
+    ([seat, parentSeatId]) => ({ runId, seatId: seat!, displayName: 'Name-' + seat, parentSeatId, roleId: null,
+      currentGeneration: 1, currentSessionId: sid(seat!) })) } })
+  const handoffTurn = makeJournal()
+  handoffTurn.append('turn/start', { turn: 1 })
+  handoffTurn.append('user/message', siblingMsg('handoff', 'h1'))
+  handoffTurn.append('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Handoff report.' }] } })
+  expect(await handoffTurn.planStep('B', 1, 2, [siblingMsg('notice', 'n5')], {
+    deliveryBoundaryState: async () => ({
+      hasOpenChildren: false, hasOpenParentEdge: false,
+      parentToSiblingSessionIds: new Set(), openParentEdgeIds: new Set(),
+    }),
+  })).toBeUndefined()
+  expect(await handoffTurn.planStep('B', 1, 2, [siblingMsg('notice', 'n5')], {
+    deliveryBoundaryState: async () => ({
+      hasOpenChildren: false, hasOpenParentEdge: false,
+      parentToSiblingSessionIds: new Set([sid('C')]), openParentEdgeIds: new Set(),
+    }),
+  })).toMatchObject({ source: { kind: 'team-delivery-boundary', turn: 1 } })
+
+  const schedTurn = makeJournal()
+  schedTurn.append('turn/start', { turn: 1 })
+  schedTurn.append('user/message', scheduleMsg('sched-1'))
+  schedTurn.append('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Scheduled summary.' }] } })
+  expect(await schedTurn.planStep('B', 1, 2, [siblingMsg('notice', 'n6')], {
+    deliveryBoundaryState: async () => ({ hasOpenChildren: false, hasOpenParentEdge: false, isReportableSchedule: async () => false }),
+  })).toBeUndefined()
+  expect(await schedTurn.planStep('B', 1, 2, [siblingMsg('notice', 'n6')], {
+    deliveryBoundaryState: async () => ({ hasOpenChildren: false, hasOpenParentEdge: false, isReportableSchedule: async () => true }),
+  })).toMatchObject({ source: { kind: 'team-delivery-boundary', turn: 1 } })
+
+  const subWorkTurn = makeJournal()
+  subWorkTurn.append('turn/start', { turn: 1 })
+  subWorkTurn.append('user/message', subagentWork('relay'))
+  subWorkTurn.append('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Subagent work report.' }] } })
+  expect(await subWorkTurn.planStep('B', 1, 2, [siblingMsg('notice', 'n7')], {
+    deliveryBoundaryState: async () => ({ hasOpenChildren: false, hasOpenParentEdge: false }),
+  })).toMatchObject({ source: { kind: 'team-delivery-boundary', turn: 1 } })
+
+  const subNoticeTurn = makeJournal()
+  subNoticeTurn.append('turn/start', { turn: 1 })
+  subNoticeTurn.append('user/message', subagentWork('notice'))
+  subNoticeTurn.append('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Subagent notice text.' }] } })
+  expect(await subNoticeTurn.planStep('B', 1, 2, [siblingMsg('notice', 'n8')], {
+    deliveryBoundaryState: async () => ({ hasOpenChildren: false, hasOpenParentEdge: false }),
+  })).toBeUndefined()
 
   // 2. Team lead L0 (seat A) and single-member team ALWAYS have zero injection even on human steer
   const leadJournal = makeJournal()
