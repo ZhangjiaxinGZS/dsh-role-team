@@ -1,8 +1,8 @@
-# Benchmarks & Evaluation (`v0.3.2` – `v0.5.1`)
+# Benchmarks & Evaluation (`v0.3.2` – `v0.7.0-rc.1`)
 
 [English summary below](#english-summary) · [评测协议](./EVALUATION.md) · [复现指南](../benchmarks/README.md)
 
-本页汇总 v0.3.2 至 v0.5.1 的隔离宿主实测。除第 5–7 节注明的 Terra/medium 对照外，求解模型为 `openai-codex:gpt-6.2-astra / high`。费用按模型用量估算。平价按每百万输入 $5、输出 $25，缓存折价将缓存读按 $0.50 计。每节给出对应版本、判分单位及样本范围。
+本页汇总 `v0.3.2` 至 `v0.7.0-rc.1` 的隔离宿主实测。第 1–8 节除注明 `Terra/medium` 对照外，求解模型为 `openai-codex:gpt-6.2-astra / high`（费用按平价输入 $5/M、输出 $25/M，缓存读 $0.50/M 估算）；第 9 节记录 `v0.7.0-rc.1` 联邦多根架构在 `openai-codex:gpt-6.1-terra / medium` 与 `deepseek-flash / high` 下的跨模型多层评测与双判账本。每节给出对应版本、判分单位、护栏与局限性说明。
 
 ## 外部公开基准 · AppWorld（v0.3.2）
 
@@ -176,7 +176,73 @@ Terra 的单席组虽少用 19 个请求，墙钟却比整队重来长 **140.06 
 
 ---
 
-## 9. 历史归档（`v0.2.0` 早期试点）
+## 9. `v0.7.0-rc.1` 联邦多层跨模型评测（Commit0 Jinja / Cookiecutter / SWE12 / AutomationBench 1.5）
+
+本节汇总 `federated-roots-v1`（发布锁版 `v0.7.0-rc.1`，对应内部协议定型轮 `v7.3` / `v7.3.1`）在真实 DSH 宿主上围绕四类公开与多仓基准完成的外部双判评测。所有团队均采用 13 席编组对照不同组织拓扑（`B` 2 层扁平、`C` 3 层联邦、`D` 4 层联邦），并与单人基线（`S1` 带全部 13 张角色经验卡、`S0` 裸单人 0 卡）配对比较。
+
+### 9.1 Commit0 Jinja（25 模块 / 851 项测试 · 200M Token / 4,000 请求 / 50 分钟护栏）
+
+#### A. Codex (`openai-codex:gpt-6.1-terra / medium`, `v7.3.1`, 五臂对照)
+
+| 臂 | 组织结构 | 官方双判通过 | 满分簇 | 自然收束 | 墙钟耗时 | 总流数 | 原始总 Token | 加权 Token（`in + 0.1×cache + 5×out`） | 根节点峰值 / 全席最大上下文 | 同级消息数 | 跨席写冲突 (`multiWriter`) |
+|---|---|---:|---:|---|---:|---:|---:|---:|---|---:|---:|
+| **C** | **3 层 13 席** | **851 / 851** | **22 / 22** | `true` (`idle`) | **19.9m** (1,194.1s) | 911 | `31.57M` | `4.50M` | **`23.0k`** / `111.7k` | 17 | **0** |
+| **B** | **2 层扁平 13 席** | **851 / 851** | **22 / 22** | `true` (`idle`) | 31.0m (1,857.6s) | 890 | `36.23M` | `4.91M` | `26.8k` / `105.7k` | **115** *(6.8× C)* | **0** |
+| **D** | **4 层 13 席** | 805 / 851 | 16 / 22 | `false` (`wall-limit`) | 50.1m (3,004.2s) | 946 | **`31.16M`** | **`4.37M`** | `30.6k` / `98.3k` | 9 | **0** |
+| **S1** | 单人 + 13 经验卡 | 493 / 851 | 6 / 22 | `false` (`wall-limit`) | 50.1m (3,004.0s) | 380 | `41.25M` | `4.65M` | `209.0k` *(9.1× C)* | — | — |
+| **S0** | 裸单人（0 卡） | **0 / 851** *(timeout; 非挂起 21 簇 35)* | 3 / 22 *(只读)* | `false` (`pytest timeout`) | 19.3m (1,156.7s) | 104 | `3.43M` | `0.47M` | `57.6k` | — | — |
+
+- **关键发现与客观局限**：
+  - 3 层联邦臂 **C** 在 **19.9 分钟**内自然收束 **851/851**（快于 2 层扁平臂 B 的 `31.0m` **35.7%**，缓存命中率 `97.43%`），且 B 臂因 12 叶席平级直连触发 115 条同级消息风暴。
+  - 4 层臂 **D** 取得全五臂最低加权 Token 成本（`4.37M`），L0 零代码写入且 3 个 L3 专岗（`A / F / H`）全部独立落地编码（0 跨席写冲突），但在 50 分钟硬墙钟上限处停在 `805/851`——除 4 层通信转发跳数本身外，实测还叠加了约 36 分钟评测脚手架 `check_suite` 串行超时等待干扰。
+  - 单人臂 **S1** 上下文从 `1.6k` 单调膨胀至 `209.0k`，380 流消耗的原始 Token（`41.25M`）反超 13 席并发的 C/D 臂；裸单人 **S0** 写出导致 `tests/test_lexnparse.py` 死循环的词法器缺陷，触发官方 180s `pytest timeout`。
+
+#### B. DeepSeek (`deepseek-flash / high`, `v7.3`, 四臂对照 · 1M 上下文窗口)
+
+| 臂 | 组织结构 | 官方双判通过 | 自然收束 | 墙钟耗时 | 总流数 | 原始总 Token | 加权 Token | 根节点峰值 / 全席最大上下文 |
+|---|---|---:|---|---:|---:|---:|---:|---|
+| **C-clean** | **3 层 13 席** | **851 / 851** | `true` (`idle`) | **31.1m** | 883 | `167.60M` | `29.58M` | `133.9k` / `585.6k` |
+| **D** | **4 层 13 席** | **851 / 851** | `true` (`idle`) | 32.4m | 822 | **`161.89M`** | **`27.00M`** | **`38.4k`** / `489.5k` |
+| **B** | **2 层扁平 13 席** | 848 / 851 | `false` (`budgetStop` 200M) | 19.2m | 1,113 | `202.54M` | `31.27M` | `182.8k` *(66 同级消息)* |
+| **S1** | 单人 + 13 经验卡 | **851 / 851** | `true` (`idle`) | 34.1m | 156 | `77.29M` | `10.43M` | `696.4k` *(18.1× D 根峰)* |
+
+- **跨模型客观对比**：DeepSeek 拥有 1M 上下文窗口且推理吞吐高，因此单人 **S1** 虽膨胀至 `696.4k` 仍成功跑到 `851/851` 且 Token 绝对值更低，但耗时（`34.1m`）慢于 3 层 **C-clean**（`31.1m`）与 4 层 **D**（`32.4m`）；同时 **D** 臂将总队长上下文峰值压低至 `38.4k`（仅 S1 的 5.5%），显著优于 2 层扁平 **B**（撞 200M 预算上限停在 `848/851`，其中 `V+T` 两席同级风暴消耗了全队 35.5% Token）。
+
+### 9.2 Commit0 Cookiecutter（367 项测试 · `gpt-6.1-terra / medium`, `v7.3.1`）
+
+| 臂 | 组织结构 | 官方双判通过 | 差异 / 篡改 | 墙钟耗时 | 总流数 | 原始 / 加权 Token | 缓存读率 | 根节点峰值 | 代码写入 / 跨席冲突 |
+|---|---|---:|---|---:|---:|---|---:|---:|---|
+| **c0-C** | **3 层 13 席** | **367 / 367** | `0 / false` | `591.7s` | 361 | `6.72M` / `1.14M` | `95.0%` | `17.7k` | 62 / **0** |
+| **c0-D** | **4 层 13 席** | **367 / 367** | `0 / false` | **`550.2s`** | 398 | `7.81M` / `1.33M` | `95.0%` | `17.8k` | 65 / **0** *(2 次 `externalScopeConflict` + `pending_release` 协同)* |
+
+### 9.3 AutomationBench 1.5（4 项公开企业 SOP 任务 · 3 层 C · `gpt-6.1-terra / medium`, `v7.3.1`）
+
+| 任务 | 双判得分 | 严格通过 | 墙钟耗时 | 流数 | 原始 / 加权 Token | SOP 审批链完整（0 审批前写入 / 0 跨岗写入） |
+|---|---:|---|---:|---:|---|---|
+| **pto** | **7 / 7 (1.000)** | `true` | `157.2s` | 49 | `0.49M` / `179.7k` | ✓ |
+| **ack** | **20 / 20 (1.000)** | `true` | `287.5s` | 101 | `1.10M` / `276.3k` | ✓ |
+| **finance** | **24 / 29 (0.828)** | `false` | `336.8s` | 105 | `1.41M` / `345.9k` | ✓ |
+| **hr** | **7 / 25 (0.280)** | `false` | `184.3s` | 86 | `0.91M` / `233.3k` | ✓ *(模型漏查 16 个 Sheets ID 且未改表即发邮件；0 协议故障)* |
+
+- 四项企业 SOP 审批门控 **4/4** 完整守住，总耗时较 `v7.2` 下降 **21.9%**（`1,236.0s → 965.8s`）。
+
+### 9.4 SWE12 多仓（Django / Day.js / clap，12 Issue · `gpt-6.1-terra / medium`）
+
+- **`v5` 多臂对照基准**：`S0` **10/12**（`1,544.7s`，`7.14M` 原始 / `892.6k` 加权，峰值 `98.2k`）、`S1` **10/12**（`1,632.6s`，`9.44M` / `1,207.4k`，峰值 `167.5k`）、2 层 **B** **8/12**（`428.6s`，`2.29M` / `573.9k`，根峰 `19.6k`）、3 层 **C** 截断 `8/12`。
+- **`v7.1` 3 层 C 回归**：**7/12**（`F2P 10/21`，`P2P 3,589/3,589`），0 生产环境探测、0 跨 Issue 越界读取、1 次定向只读请示（0 跨席写入）。对于彼此独立、耦合度低的单 Issue 修复任务，单人高专注深度调试在通过率上仍有优势，团队优势主要体现在耗时压缩（B 臂 3.6× 快于 S0）。
+
+### 9.5 协议实弹遥测总账（`v7.3.1` 跨 11 场真机汇总：Stage 1 6 场 + Jinja v3 Codex 5 场）
+
+| 协议不变量 | `v7.2` 基线 | `v7.3.1` 实弹结果 | 说明 |
+|---|---:|---:|---|
+| 终稿被静默吞稿（`swallowed_cases`） | `18` 例 | **`0` 例** | `team-delivery-boundary` 精准触发 **10/10**（含 C 臂 `T@451` 实弹拦截同级 `notice` 尾插并重写 526 字统一终稿），对 L0 / 静默回合 **0 误触** |
+| 同级运行中走 `followup` 因果隔离 | — | **`197 / 197` (100%)** | Stage 1 `56/56` + Jinja v3 `141/141`，0 次劫持正在收尾的父级委派回合 |
+| 非父级回合 `silent` 结算守卫 | — | **`189 / 189` (100%)** | Stage 1 `54`（含 4 例 `{sibling+child}` 混合守卫）+ Jinja v3 `135`，0 次幽灵唤醒父级 |
+| `notice` 死信 / 冗余 `list_agents` 轮询 / 跨席写冲突 | — | **`0` / `0` / `0`** | `60` 次确认 + `1` 次 idle 拒绝、`0` 死信；`canDelegate` **84/84** 全绿；`directReportsLoad` **498** 条有效回执（叶席 0 行、额外拓扑刷新 0 次） |
+
+---
+
+## 10. 历史归档（`v0.2.0` 早期试点）
 
 以下两份早期试点报告保留在仓库中作为历史透明度记录，其协议（S1–S6 固定短语判分）与 `v0.2.0` 早期实现均已被后续评测协议与 `v0.4.x` 架构取代，不代表当前版本表现：
 
@@ -203,3 +269,10 @@ Unless stated otherwise, runs used `openai-codex:gpt-6.2-astra / high`. Flat est
 - **Memory review replication (H6-A v2, Terra/medium, v0.5.1, 12 runs).** Human review passed **6/6** with **0/12** stale fields. Automatic retention passed **0/6** with **12/12** stale fields. The unscoped card appeared first in three cases and last in three. All six pairs favored review (two-sided exact McNemar p = 0.03125). Across Astra/high and Terra/medium the counts were **12/12 vs 0/12** on the same six tickets. The two libraries encode preset review outcomes. Production rates of scope loss and human oversight remain unmeasured.
 - **Temporary roles and transfer (v0.5.0).** In S1 both routine tasks passed (2/2) with zero calls to add a member. In both S2 runs all seven lifecycle checks passed (7/8 under the full protocol). The lead added a temporary seat on request without changing the global role library. After renaming, `list_agents` showed the new name and the session continued. The archived seat was promoted in place. The two-paragraph `role-team-review` draft led to a review of the team overview and seat transcript. `update_role` saved the duties and `remember_experience` saved an `on_demand` card with a `when` trigger. Neither snapshot contained a registered cross-project marker. Both specialists classified 5/5 items correctly as JSON in ordinary replies. Neither called the required `submit_delivery` tool, so the original protocol held back S3 in both runs.
 - **S3 paired blind test (k=3, 18 runs).** The frozen v2 snapshot (`f91a0f48`) faced Cobalt-K36, Juniper-T48 and Aspen-F92 three times each, with identical prompts and grading per pair. Blank seats passed **0/9**, promoted roles **9/9** (Δ_learn **+100 pp**). Projects passing all three rounds (pass³) were **0/3 vs 3/3**. Successful on-demand reads occurred in **0/9 vs 9/9** runs. All **18/18** delivered text JSON, with **0/18** first-request whole-card exposures and **0/18** registered cross-project marker hits. Totals were 85 requests, 568.871 s and $1.165270 flat / $0.689494 discounted. These are repeated measurements on three projects. Transfer covers the whole snapshot, including the role instructions that also contain the main decision rule. The card’s independent contribution remains unmeasured.
+- **Federated multi-layer cross-model evaluation (`v0.7.0-rc.1` / internal `v7.3`–`v7.3.1`).** Evaluated across Commit0 Jinja (25 modules, 851 tests, 200M token / 4,000 req / 50m wall cap), Commit0 Cookiecutter (367 tests), SWE12 (12 issues across Django / Day.js / clap), and AutomationBench 1.5 (4 public SOP tasks) with external dual-judge scoring:
+  - *Commit0 Jinja (Codex `gpt-6.1-terra / medium`, 5 arms)*: 3-layer **C** passed **851/851** in **19.9m** (`31.57M` raw / `4.50M` weighted, root peak `23.0k`, `0` multi-writer); 2-layer flat **B** passed **851/851** in **31.0m** (`36.23M` / `4.91M`, 115 peer messages = 6.8× C); 4-layer **D** achieved the lowest token cost (`31.16M` / `4.37M`, all 3 L3 specialists wrote code, `0` multi-writer) but hit the 50m wall cap at **805/851** (compounded by ~36m of harness serial `check_suite` timeout wait alongside 4-layer relay hops); solo+13 cards **S1** hit 50m at **493/851** (`41.25M` raw, peak `209.0k`); bare solo **S0** timed out at **0/851** official (`pytest` 180s timeout from a lexer infinite loop; 35/851 across 21 non-hanging clusters).
+  - *Commit0 Jinja (DeepSeek `deepseek-flash / high`, 4 arms, 1M context window)*: 3-layer **C-clean** (**851/851**, `31.1m`, `29.58M` weighted) and 4-layer **D** (**851/851**, `32.4m`, `27.00M` weighted, root peak `38.4k`) both completed naturally; 2-layer flat **B** hit the 200M budget cap at **848/851** (66 peer messages); solo+13 cards **S1** also reached **851/851** (`34.1m`, `10.43M` weighted, peak `696.4k`) thanks to DeepSeek's 1M context window—still slower than C/D at 18.1× D's root peak.
+  - *Commit0 Cookiecutter (Codex `gpt-6.1-terra / medium`)*: Both 3-layer **C** (`591.7s`, `1.14M` weighted) and 4-layer **D** (`550.2s`, `1.33M` weighted) passed **367/367** dual-judge (`0` diff, `0` multi-writer; D cleanly coordinated 2 live `externalScopeConflict` + `pending_release` events).
+  - *AutomationBench 1.5 (3-layer C, Codex `gpt-6.1-terra / medium`)*: `pto` **7/7**, `ack` **20/20**, `finance` **24/29**, `hr` **7/25** (single-run model miss on 16 Google Sheets ID lookups; 0 protocol failures); **4/4** SOP approval chains held and wall time dropped **21.9%** (`1,236.0s → 965.8s`).
+  - *SWE12 (Codex `gpt-6.1-terra / medium`)*: `v5` baseline `S0` `10/12` (`1,544.7s`), `S1` `10/12` (`1,632.6s`), 2-layer `B` `8/12` (`428.6s`); `v7.1` 3-layer `C` regression `7/12` (`P2P 3,589/3,589`, 0 cross-issue reads/writes). Independent single-issue bugs still favor focused single-agent depth on pass rate, while teams trade pass-rate variance for wall-clock compression.
+  - *Live protocol telemetry (11 runs on `v7.3.1`)*: Swallowed closing drafts **`18 → 0`** (`team-delivery-boundary` fired 10/10 accurately, 0 false positives), peer causal isolation **`197/197` (100%)**, silent settlement guard **`189/189` (100%)**, **`0`** dead letters, **`0`** redundant `list_agents` polls, **`0`** cross-seat file overwrites, `canDelegate` **`84/84`**, and **`498`** valid `directReportsLoad` receipts.
