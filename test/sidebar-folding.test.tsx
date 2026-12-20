@@ -86,6 +86,24 @@ describe('sidebar team folding projections', () => {
     expect(projectSessionList(list, index)).toBe(projected)
   })
 
+  it('keeps a freshly reset blank leader row visible while any active member has non-blank history', () => {
+    const index = buildTeamFoldingSnapshot([teamRun({ rootSessionId: 'rt-root-leader-gen2', memberSessionIds: ['rt-root-leader-gen2', 'rt-root-coder'] })])
+    const list: SessionListState = {
+      phase: 'ready',
+      ids: [sid('rt-root-leader-gen2'), sid('rt-root-coder')],
+      byId: {
+        [sid('rt-root-leader-gen2')]: summary('rt-root-leader-gen2', { blank: true, updatedAt: 1000 }),
+        [sid('rt-root-coder')]: summary('rt-root-coder', { blank: false, updatedAt: 4000 }),
+      },
+      projectionsBySession: {},
+    }
+
+    const projected = projectSessionList(list, index)
+    expect(projected.ids).toEqual([sid('rt-root-leader-gen2')])
+    expect(projected.byId[sid('rt-root-leader-gen2')].blank).toBe(false)
+    expect(projected.byId[sid('rt-root-leader-gen2')].updatedAt).toBe(4000)
+  })
+
   it('rolls up member running, approval priority, and unread state onto the single team leader row', () => {
     const index = buildTeamFoldingSnapshot([teamRun()])
     const statuses: SessionStatusSnapshot = new Map<SessionId, SessionStatus>([

@@ -120,14 +120,17 @@ export function projectSessionList(
     if (!leader) continue
     let maxUpdatedAt = leader.updatedAt
     let anyRunning = leader.running
+    let keepVisible = false
     for (const memberId of activeMembers) {
       const member = list.byId[memberId]
       if (!member) continue
       if (member.updatedAt > maxUpdatedAt) maxUpdatedAt = member.updatedAt
       if (member.running) anyRunning = true
+      if (!member.blank) keepVisible = true
     }
-    if (maxUpdatedAt !== leader.updatedAt || anyRunning !== leader.running) {
-      ensureById()[leaderId] = { ...leader, updatedAt: maxUpdatedAt, running: anyRunning }
+    const nextBlank = leader.blank && keepVisible ? false : leader.blank
+    if (maxUpdatedAt !== leader.updatedAt || anyRunning !== leader.running || nextBlank !== leader.blank) {
+      ensureById()[leaderId] = { ...leader, updatedAt: maxUpdatedAt, running: anyRunning, blank: nextBlank }
     }
   }
 
@@ -283,6 +286,7 @@ export const TEAM_MUTATION_METHODS = new Set([
   'commitTeamReorg',
   'undoTeamReorg',
   'resetSeat',
+  'resetFederatedSeat',
   'addMember',
   'removeMember',
   'archiveTeam',
