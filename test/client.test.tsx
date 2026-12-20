@@ -742,7 +742,7 @@ function trainingStatus(ui: Ui) {
   })
 }
 
-it('shows native activity for library roles and acknowledges only the open training', async () => {
+it('shows native activity for library roles and clears unread across the open role trainings', async () => {
   const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true)
   const rows = [
     { roleId: 'writer', sessionId: 'writing', trainingId: '1' },
@@ -773,9 +773,7 @@ it('shows native activity for library roles and acknowledges only the open train
   update('latest', { completionUnread: true })
   fireEvent.click(button)
   await screen.findByText('stream:latest')
-  expect(dot.getByRole('img', { name: en.ui.seatUnread })).toBeTruthy()
-  update('older', {})
-  expect(dot.queryByRole('img')).toBeNull()
+  await waitFor(() => expect(dot.queryByRole('img')).toBeNull())
   expect(call.mock.calls.filter(([method]) => method === 'listTrainings')).toHaveLength(1)
   focus.mockRestore()
 })
@@ -2595,7 +2593,17 @@ it('prioritizes approvals across teams and acknowledges only the member being vi
   const h = harness(vi.fn(async (method: string, input: {runId: string}) =>
     method === 'getTeam' ? teams.find(team => team.run.runId === input.runId) : method === 'listTeams' ? teams.map(team => team.run) : []))
   const snapshots = new Map(), listeners = new Set<() => void>()
-  h.ui.sessionStatus = { getSnapshot: () => snapshots, subscribe: f => { listeners.add(f); return () => { listeners.delete(f) } } }
+  const mark = vi.fn(async (sessionId: string, unread: boolean) => {
+    const prev = snapshots.get(sessionId) ?? {}
+    snapshots.set(sessionId, { ...prev, completionUnread: unread })
+    listeners.forEach(f => f())
+  })
+  h.ui.sessionStatus = {
+    getSnapshot: () => snapshots,
+    subscribe: f => { listeners.add(f); return () => { listeners.delete(f) } },
+    mark,
+    readingReady: { getSnapshot: () => true, subscribe: () => () => {} },
+  }
   const { observeCompletions } = await import('../src/client/workbench/activity.js')
   const stop = observeCompletions(h.ui.sessionStatus)
   const update = (id: string, state: object) => act(() => {
@@ -2605,6 +2613,7 @@ it('prioritizes approvals across teams and acknowledges only the member being vi
   await screen.findByRole('navigation', { name: en.ui.members })
   const row = () => within(screen.getByRole('complementary')).getByTitle('beta crew').closest('.rt-list-row')!
   const dot = () => row().querySelector('[data-status]')?.getAttribute('data-status')
+  expect(row().querySelector('.rt-activity-slot')).toBeTruthy()
   update('beta-worker', { completionUnread: true })
   expect(dot()).toBeUndefined()
   update('beta', { completionUnread: true })
@@ -2616,10 +2625,12 @@ it('prioritizes approvals across teams and acknowledges only the member being vi
   update('beta-worker', { completionUnread: true })
   fireEvent.click(screen.getByTitle('beta crew'))
   await waitFor(() => expect(dot()).toBeUndefined())
+  expect(mark).toHaveBeenCalledWith('beta-session', false)
   const worker = document.querySelector<HTMLButtonElement>('.rt-chip[data-seat="beta-worker"]')!
   expect(worker.querySelector('.rt-seat-name[data-unread]')).toBeTruthy()
   fireEvent.click(worker)
   await waitFor(() => expect(worker.querySelector('[data-unread]')).toBeNull())
+  expect(mark).toHaveBeenCalledWith('beta-worker-session', false)
   stop()
 })
 

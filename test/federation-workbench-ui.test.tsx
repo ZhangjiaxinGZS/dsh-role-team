@@ -600,8 +600,10 @@ it('dims archived teams and supports batch deleting selected archived teams', as
     return el!
   })
   expect(archivedSection.querySelectorAll('.rt-archived-item')).toHaveLength(2)
-  fireEvent.click(within(archivedSection).getByText(en.ui.archive))
-  fireEvent.click(within(archivedSection).getByRole('button', { name: en.ui.batchDelete }))
+  expect(archivedSection.querySelector('.rt-archive-batch-bar')).toBeNull()
+  const archivedMore = screen.getByRole('button', { name: en.ui.moreActions + ' · ' + en.ui.archive })
+  fireEvent.click(archivedMore)
+  fireEvent.click(await screen.findByRole('menuitem', { name: en.ui.batchDelete }))
   expect(archivedSection.open).toBe(true)
   fireEvent.click(within(archivedSection).getByRole('button', { name: en.ui.selectAll }))
   fireEvent.click(within(archivedSection).getByRole('button', { name: en.ui.deleteSelected.replace('{n}', '2') }))

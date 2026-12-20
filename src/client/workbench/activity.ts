@@ -4,16 +4,51 @@ import { useUi, type Ui } from '../ui.js'
 
 type StatusStore = NonNullable<Ui['sessionStatus']>
 const read = new WeakMap<StatusStore, Set<SessionId>>()
+const inFlight = new WeakMap<StatusStore, Set<SessionId>>()
+const viewing = new WeakMap<StatusStore, Map<SessionId, number>>()
 const views = new Set<() => void>()
 
-// rc.5 acknowledges only the host main view. Embedded team panes keep a read
-// receipt for this completion until the host starts a new turn or clears it.
+function storeSet(map: WeakMap<StatusStore, Set<SessionId>>, store: StatusStore) {
+  let set = map.get(store)
+  if (!set) {
+    set = new Set<SessionId>()
+    map.set(store, set)
+  }
+  return set
+}
+
+function viewingMap(store: StatusStore) {
+  let map = viewing.get(store)
+  if (!map) {
+    map = new Map<SessionId, number>()
+    viewing.set(store, map)
+  }
+  return map
+}
+
+// Embedded team and training panes do not own the host mainView, so the host's
+// main-view acknowledger never clears their completionUnread flag on its own.
+// Keep an optimistic local receipt AND persist mark(id, false) to the host so
+// switching pages or reloading never resurrects stale unread dots.
 export function observeCompletions(store: StatusStore) {
-  const acknowledged = read.get(store) ?? new Set<SessionId>()
-  read.set(store, acknowledged)
+  const acknowledged = storeSet(read, store)
+  const pending = storeSet(inFlight, store)
+  const activeViews = viewingMap(store)
   return store.subscribe(() => {
-    for (const id of acknowledged) {
-      if (!store.getSnapshot().get(id)?.completionUnread) acknowledged.delete(id)
+    const snap = store.getSnapshot()
+    for (const id of [...acknowledged]) {
+      const state = snap.get(id)
+      // A new turn starting always supersedes an earlier read receipt.
+      if (state?.running) {
+        acknowledged.delete(id)
+        continue
+      }
+      // Once the host confirms completionUnread is cleared (and no mark RPC is
+      // still in flight or view active), drop the local receipt so the next
+      // genuine completion can alert again.
+      if (!state?.completionUnread && !pending.has(id) && !(activeViews.get(id) ?? 0)) {
+        acknowledged.delete(id)
+      }
     }
   })
 }
@@ -61,23 +96,67 @@ export function useActivity(ids: readonly string[], leader: string, aggregate: b
   })
 }
 
-export function useReadReceipt(id: string | undefined) {
+export function useReadReceipt(input: string | readonly (string | undefined)[] | undefined) {
   const { sessionStatus: store } = useUi()
+  const keyList = Array.isArray(input)
+    ? [...new Set(input.filter((v): v is string => typeof v === 'string' && v.length > 0))]
+    : input ? [input] : []
+  const signature = keyList.join('\0')
   useEffect(() => {
-    if (!store || !id) return
-    const key = id as SessionId
+    if (!store || !signature) return
+    const keys = signature.split('\0') as SessionId[]
+    const activeViews = viewingMap(store)
+    for (const key of keys) activeViews.set(key, (activeViews.get(key) ?? 0) + 1)
+    let disposed = false
+    const persistRead = (key: SessionId) => {
+      if (typeof store.mark !== 'function') return
+      if (store.readingReady && !store.readingReady.getSnapshot()) return
+      const pending = storeSet(inFlight, store)
+      if (pending.has(key)) return
+      pending.add(key)
+      void Promise.resolve(store.mark(key, false))
+        .catch(() => {})
+        .finally(() => {
+          pending.delete(key)
+          if (!disposed && store.getSnapshot().get(key)?.completionUnread) {
+            // If a newer turn completed while the previous mark was in flight, re-check.
+            mark()
+          }
+        })
+    }
     const mark = () => {
-      if (document.hidden || !document.hasFocus() || !store.getSnapshot().get(key)?.completionUnread) return
-      const seen = read.get(store) ?? new Set<SessionId>()
-      if (seen.has(key)) return
-      seen.add(key)
-      read.set(store, seen)
-      for (const notify of views) notify()
+      if (disposed || document.hidden || !document.hasFocus()) return
+      const snap = store.getSnapshot()
+      const seen = storeSet(read, store)
+      let changed = false
+      for (const key of keys) {
+        if (!snap.get(key)?.completionUnread) continue
+        if (!seen.has(key)) {
+          seen.add(key)
+          changed = true
+        }
+        persistRead(key)
+      }
+      if (changed) {
+        for (const notify of views) notify()
+      }
     }
     mark()
     const stop = store.subscribe(mark)
+    const stopReady = store.readingReady?.subscribe(mark)
     document.addEventListener('visibilitychange', mark)
     window.addEventListener('focus', mark)
-    return () => { stop(); document.removeEventListener('visibilitychange', mark); window.removeEventListener('focus', mark) }
-  }, [id, store])
+    return () => {
+      disposed = true
+      stop()
+      stopReady?.()
+      document.removeEventListener('visibilitychange', mark)
+      window.removeEventListener('focus', mark)
+      for (const key of keys) {
+        const next = (activeViews.get(key) ?? 1) - 1
+        if (next <= 0) activeViews.delete(key)
+        else activeViews.set(key, next)
+      }
+    }
+  }, [signature, store])
 }

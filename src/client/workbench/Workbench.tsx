@@ -69,6 +69,7 @@ export function Workbench({
     [setup, setSetup] = useState(false)
   const [collapsed, setCollapsed] = useState(false),
     [confirm, setConfirm] = useState<{ run: Run; method: 'archiveTeam' | 'deleteTeam' }>(),
+    [archiveMenuOpen, setArchiveMenuOpen] = useState(false),
     [batchArchiveMode, setBatchArchiveMode] = useState(false),
     [batchSelected, setBatchSelected] = useState<string[]>([]),
     [batchConfirm, setBatchConfirm] = useState(false),
@@ -186,32 +187,18 @@ export function Workbench({
           {mobile && !active.length && <p>{t(runs.data ? 'emptyTeams' : 'loading')}</p>}
           {active.map(teamRow)}
           {archivedRuns.length > 0 && (
-            <details
-              ref={archive}
-              className="rt-archived-section"
-              open={batchArchiveMode || list.some(r => r.runId === selected && r.status === 'archived') || undefined}
-            >
-              <summary>
-                <IconChevronRightOutlineRegular size={14} />
-                {t('archive')}
-              </summary>
-              <div className="rt-archive-batch-bar">
-                {!batchArchiveMode ? (
-                  <>
-                    <small className="rt-archived-summary-count">{archivedRuns.length}</small>
-                    <button
-                      type="button"
-                      className="rt-archive-batch-trigger"
-                      onClick={() => {
-                        setBatchSelected([])
-                        setBatchArchiveMode(true)
-                      }}
-                    >
-                      {t('batchDelete')}
-                    </button>
-                  </>
-                ) : (
-                  <>
+            <div className="rt-archived-wrap">
+              <details
+                ref={archive}
+                className="rt-archived-section"
+                open={batchArchiveMode || list.some(r => r.runId === selected && r.status === 'archived') || undefined}
+              >
+                <summary>
+                  <IconChevronRightOutlineRegular size={14} />
+                  {t('archive')}
+                </summary>
+                {batchArchiveMode && (
+                  <div className="rt-archive-batch-bar">
                     <button
                       type="button"
                       onClick={() =>
@@ -245,31 +232,68 @@ export function Workbench({
                     >
                       {t('cancel')}
                     </button>
-                  </>
+                  </div>
                 )}
-              </div>
-              {archivedRuns.map((r) => {
-                if (!batchArchiveMode) {
+                {archivedRuns.map((r) => {
+                  if (!batchArchiveMode) {
+                    return (
+                      <div key={r.runId} className="rt-archived-item">
+                        {teamRow(r)}
+                      </div>
+                    )
+                  }
+                  const checked = validBatchSelected.includes(r.runId)
+                  const toggleCheck = () =>
+                    setBatchSelected((prev) =>
+                      prev.includes(r.runId) ? prev.filter((x) => x !== r.runId) : [...prev, r.runId],
+                    )
                   return (
-                    <div key={r.runId} className="rt-archived-item">
-                      {teamRow(r)}
-                    </div>
+                    <label key={r.runId} className="rt-list-row rt-archived-item rt-archived-check-row">
+                      <input type="checkbox" checked={checked} onChange={toggleCheck} />
+                      <span className="rt-archived-check-title" title={r.title}>{r.title}</span>
+                      {r.memberCount !== undefined && <small className="rt-member-count">{r.memberCount}</small>}
+                    </label>
                   )
-                }
-                const checked = validBatchSelected.includes(r.runId)
-                const toggleCheck = () =>
-                  setBatchSelected((prev) =>
-                    prev.includes(r.runId) ? prev.filter((x) => x !== r.runId) : [...prev, r.runId],
-                  )
-                return (
-                  <label key={r.runId} className="rt-list-row rt-archived-item rt-archived-check-row">
-                    <input type="checkbox" checked={checked} onChange={toggleCheck} />
-                    <span className="rt-archived-check-title" title={r.title}>{r.title}</span>
-                    {r.memberCount !== undefined && <small className="rt-member-count">{r.memberCount}</small>}
-                  </label>
-                )
-              })}
-            </details>
+                })}
+              </details>
+              {!batchArchiveMode && (
+                <div className="rt-archived-menu">
+                  <Menu
+                    open={archiveMenuOpen}
+                    align="end"
+                    portal
+                    autoFocus
+                    onClose={() => setArchiveMenuOpen(false)}
+                    anchor={
+                      <button
+                        type="button"
+                        className="rt-icon rt-archived-more"
+                        aria-label={t('moreActions') + ' · ' + t('archive')}
+                        title={t('moreActions')}
+                        aria-haspopup="menu"
+                        aria-expanded={archiveMenuOpen}
+                        onClick={() => setArchiveMenuOpen((open) => !open)}
+                      >
+                        <IconEllipsisOutlineRegular size={14} />
+                      </button>
+                    }
+                  >
+                    <MenuItemButton
+                      icon={<IconTrashOutlineRegular size={15} />}
+                      danger
+                      onSelect={() => {
+                        setArchiveMenuOpen(false)
+                        if (archive.current) archive.current.open = true
+                        setBatchSelected([])
+                        setBatchArchiveMode(true)
+                      }}
+                    >
+                      {t('batchDelete')}
+                    </MenuItemButton>
+                  </Menu>
+                </div>
+              )}
+            </div>
           )}
         </aside>
       )}
