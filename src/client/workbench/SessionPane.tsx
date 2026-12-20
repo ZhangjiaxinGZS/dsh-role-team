@@ -109,6 +109,31 @@ export function useRetainedSession(target: SessionTarget, draftOwner?: string) {
   }, [id, parent, mode, retain, sessionList, attempt, cache, draftOwner])
   return { reference, error, retry: () => retry((v) => v + 1) }
 }
+function parseFileUrlHref(href: string): { path: string; line?: number } | undefined {
+  if (!/^file:\/\//i.test(href)) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(href)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'file:') return undefined
+  let path: string
+  try {
+    path = decodeURIComponent(parsed.pathname)
+  } catch {
+    return undefined
+  }
+  if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1)
+  if (!path) return undefined
+  const match = /^#L(\d+)(?:-L(\d+))?$/.exec(parsed.hash)
+  if (!match) return { path }
+  const line = Number(match[1])
+  const end = match[2] === undefined ? line : Number(match[2])
+  if (!Number.isSafeInteger(line) || !Number.isSafeInteger(end) || line < 1 || end < line) return { path }
+  return { path, line }
+}
+
 const BoundPane = memo(function BoundPane({
   target,
   draftOwner,
@@ -139,9 +164,24 @@ const BoundPane = memo(function BoundPane({
   const preparePreview = (event: React.SyntheticEvent<HTMLElement>) => {
     const element = event.target
     if (!(element instanceof Element) || !event.currentTarget.contains(element)) return
-    // Host Markdown and tool rows expose contextual URL/file targets as focusable
-    // links or file buttons. Leave composer, trajectory and ordinary controls alone.
-    if (element.closest('a[href], [data-ref-chip="file"], [data-chat-flow] button[tabindex="0"], [data-presented-file] button[title]')) {
+    const anchor = element.closest('a[href]')
+    if (anchor && event.type === 'click') {
+      const mouse = event as React.MouseEvent<HTMLElement>
+      if (mouse.button === 0 && !mouse.metaKey && !mouse.ctrlKey && !mouse.shiftKey && !mouse.altKey) {
+        const localFile = parseFileUrlHref(anchor.getAttribute('href') ?? '')
+        if (localFile && preview?.openFile) {
+          event.preventDefault()
+          event.stopPropagation()
+          preview.openFile(target, localFile.path, localFile.line)
+          return
+        }
+      }
+    }
+    // Host Markdown and tool rows expose contextual URL/file targets as links or
+    // file buttons (MarkdownFileLink renders button.fileMention.fileLink without tabindex).
+    if (element.closest(
+      'a[href], [data-ref-chip="file"], [data-chat-flow] button[tabindex="0"], [data-chat-flow] button[class*="fileLink"], [data-chat-flow] button[class*="fileMention"], [data-presented-file] button[title]',
+    )) {
       preview?.activate(target)
     }
   }

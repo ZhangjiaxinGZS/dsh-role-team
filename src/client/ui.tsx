@@ -38,6 +38,7 @@ export type SessionTarget = Parameters<ISessions['retain']>[0]
 export type PreviewState = 'unavailable' | 'closed' | 'open'
 export interface WorkspacePreview {
   activate(target: SessionTarget): void
+  openFile?(target: SessionTarget, path: string, line?: number): void
   leave(id: string): void
   setDefault(target: SessionTarget): () => void
   subscribe(listener: () => void): () => void

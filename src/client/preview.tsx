@@ -162,7 +162,11 @@ export function registerPreviewWorkspace(ctx: Context, Main: ComponentType<Works
   }
   ctx.effect(() => release)
   const sidebar = () => ctx.get('sidebarRight') as
-    | { isExpanded(): boolean; toggleExpanded(): void }
+    | {
+        isExpanded(): boolean
+        toggleExpanded(): void
+        openResource?(address: string, options?: { params?: { line?: number } }): void
+      }
     | undefined
   type Shortcut = { id: string; keys?: readonly string[]; aria?: string }
   const catalog = (ctx.get('shortcuts') as {
@@ -194,8 +198,20 @@ export function registerPreviewWorkspace(ctx: Context, Main: ComponentType<Works
     })
     notify()
   }
+  function openFile(target: SessionTarget, path: string, line?: number) {
+    activate(target)
+    const rail = sidebar()
+    if (!rail?.openResource) return
+    const id = typeof target === 'string' ? target : target.childSessionId
+    const encodeSegment = (segment: string) => encodeURIComponent(segment).replace(/%3A/gi, ':')
+    const normalized = path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+    const address = `dsh-resource://file/session/${encodeSegment(id)}/${normalized.split('/').map(encodeSegment).join('/')}`
+    if (line === undefined) rail.openResource(address)
+    else rail.openResource(address, { params: { line } })
+  }
   return {
     activate,
+    openFile,
     setDefault(target) {
       defaultTarget = target
       notify()

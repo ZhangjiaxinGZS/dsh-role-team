@@ -1337,16 +1337,20 @@ it('restores the last role, role view, page and team after leaving the panel', a
 it('routes preview gestures to the originating session before native actions run', async () => {
   const { ui } = harness(vi.fn())
   const activate = vi.fn()
+  const openFile = vi.fn()
   const leave = vi.fn()
   const observed: string[] = []
   const child = sessionTarget('member-session', 'lead-session')
-  ui.preview = { activate, leave, setDefault: () => () => {}, subscribe: () => () => {},
+  ui.preview = { activate, openFile, leave, setDefault: () => () => {}, subscribe: () => () => {},
     state: () => 'closed', shortcut: () => undefined, toggle: vi.fn() }
   ui.chat = () => (
     <div data-chat-flow="">
       <button>Ordinary control</button>
       <a href="https://example.org" onContextMenu={() => observed.push(targetId(activate.mock.lastCall![0]))}>URL</a>
       <button tabIndex={0} onClick={() => observed.push(targetId(activate.mock.lastCall![0]))}>File</button>
+      <button type="button" className="_xyz_fileMention _xyz_fileLink" title="docs/spec.md"
+        onClick={() => observed.push('md:' + targetId(activate.mock.lastCall![0]))}>MarkdownFile</button>
+      <a href="file:///Users/zjx/project/seo-digicam-spec.md#L12-L20">LocalFileUrl</a>
     </div>
   )
   const view = render(<Client.Provider value={ui}><SessionPane target={child} /></Client.Provider>)
@@ -1354,9 +1358,12 @@ it('routes preview gestures to the originating session before native actions run
   expect(activate).not.toHaveBeenCalled()
   fireEvent.contextMenu(screen.getByText('URL'))
   fireEvent.click(screen.getByText('File'))
+  fireEvent.click(screen.getByText('MarkdownFile'))
   fireEvent.keyDown(screen.getByText('URL'), { key: 'F10', shiftKey: true })
-  expect(activate.mock.calls).toEqual([[child], [child], [child]])
-  expect(observed).toEqual(['member-session', 'member-session'])
+  expect(activate.mock.calls).toEqual([[child], [child], [child], [child]])
+  expect(observed).toEqual(['member-session', 'member-session', 'md:member-session'])
+  fireEvent.click(screen.getByText('LocalFileUrl'))
+  expect(openFile).toHaveBeenCalledWith(child, '/Users/zjx/project/seo-digicam-spec.md', 12)
   view.unmount()
   expect(leave).toHaveBeenCalledWith('member-session')
 })
