@@ -1,16 +1,16 @@
 <div align="center">
   <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/icon.svg" alt="dsh-role-team" width="48" height="48" />
   <h1>dsh-role-team</h1>
-  <p><strong>Turn single-window AI chat into a trainable team of specialists organized the way real projects work.</strong></p>
+  <p><strong>Federated multi-root agent organizations and human-gated Markdown memory, embedded natively in DeepSeek Harness.</strong></p>
   <p>
     <strong>English</strong> ·
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/blob/main/README.zh-CN.md">简体中文</a> ·
-    <a href="#what-you-get">Capabilities</a> ·
-    <a href="#how-it-works">How It Works</a> ·
-    <a href="#does-it-actually-pay-off">Benchmarks</a> ·
-    <a href="#how-it-compares">Comparison</a> ·
-    <a href="#install-in-1-minute">Install</a> ·
-    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">Discussions</a> ·
+    <a href="#design-philosophy">Philosophy</a> ·
+    <a href="#architecture--7-core-runtime-mechanisms">Architecture</a> ·
+    <a href="#benchmarks--honest-scope">Benchmarks</a> ·
+    <a href="#architectural-comparison">Comparison</a> ·
+    <a href="#quick-start--upgrade">Quick Start</a> ·
+    <a href="#deep-dives-formal-theory--docs">Docs</a> ·
     <span>v0.7.0-rc.1</span>
   </p>
   <p>
@@ -24,133 +24,122 @@
 
 <br />
 
-When you use AI on real multi-step projects, the friction rarely comes from raw model intelligence—it comes from three recurring headaches:
-
-- **Your standards don't stick**: lessons learned in one project vanish the moment you open the next.
-- **One thread can't hold every role**: product, architecture, coding, and review rules collide until context bloats and slows down.
-- **Scaling out loses control**: juggling separate tabs hides progress, and a single mid-project scope change derails everyone while burning tokens.
-
-**`dsh-role-team`** is a native team workbench plugin for **DeepSeek Harness**. You coach reusable specialist roles 1-on-1 through ordinary conversation, then arrange them into a flat squad or multi-layer organization inside one live multi-column view—**no hand-written config files, no vector databases, and all experience stored locally as plain Markdown.**
+**`dsh-role-team`** is a local-first multi-agent runtime and role-governance plugin for **DeepSeek Harness (`0.3.x`)**. It runs every specialist in an isolated native root session, enforces strict 1-hop organizational boundaries in a host-managed control plane, and compiles human-reviewed domain lessons into Git-friendly Markdown—zero parallel runtimes, zero vector databases, zero silent memory drift.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/workbench.png" alt="dsh-role-team multi-column team workbench showing layered specialists working in parallel" width="100%" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/workbench.png" alt="dsh-role-team multi-column federated workbench" width="100%" />
 </p>
 
 ---
 
-## What You Get
+## Design Philosophy
 
-Everything `dsh-role-team` brings to DeepSeek Harness, in 10 seconds:
+1. **Compounding institutional memory & cognitive independence—not single-prompt alchemy**
+   Stuffing every skill and trajectory into one window triggers quadratic `½T²` reread cost, tool/rule attention dilution (cf. RAG-MCP `13.6%`), and self-confirmation bias. Isolating specialists lets verified standards compound across projects while physically separating implementers from reviewers.
+2. **Local plain-text Markdown + human Diff gate—deliberately zero vector DB**
+   Every role lives under `~/.dsh-role-team/roles/` as three plain files: `role.md` (pinned static identity prefix), `memories/*.md` (scenario-triggered cards loaded on demand), and `snapshots/` (10-version rollback). Execution turns **never** silently mutate long-term memory—humans decide *what* survives; the model drafts clean line-by-line diffs.
+3. **Federated multi-root runtime (`federated-roots-v1`)**
+   Organizational topology is strictly decoupled from session lifecycle. Each seat executes in a peer-equal native DSH root session with full MCP/tool access: inspect all columns live, `@mention` any seat, mix reasoning and fast coding models per role, drag-reparent or hand off leadership mid-flight, interrupt or rotate a single seat without tearing down the team, and promote ad-hoc temporary seats in place.
 
-1. **Coach specialists in chat—you control what sticks** — Teach standards through plain 1-on-1 conversation instead of editing prompt files. Every update displays a line-by-line diff for your approval, with 1-click rollback across the last 10 versions and zero silent background writes.
-2. **Build anything from a 2-person squad to a multi-layer org** — Arrange flat groups for small jobs or 3- and 4-layer department trees visually for complex work, with live reparenting, leader handoff, and undo. Departments stay cleanly encapsulated: each seat talks only to its direct manager, direct reports, and same-team peers—preventing cross-department misrouting.
-3. **Independent sessions per seat, right model per role** — Every member runs in its own full native session with isolated context. Pair architects and reviewers with strong reasoning models and implementers with fast coding models. `@mention` any member directly or interrupt a single off-track seat without stopping anyone else.
-4. **Layered Team Charter & Scoped Briefs** — Put team-wide goals and boundaries in the **Team Charter** and department-specific directives in each manager's **Scoped Brief**. Mid-project edits sync incrementally to active seats without breaking prompt caching.
-5. **On-demand temporary seats, promoted only if useful** — Need an extra hand mid-flight? Ask the Lead to add a blank **Temp** seat that never clutters your role library. If it proves valuable, click **Save as a library role** to promote it in place with a pre-filled debrief draft.
-6. **Task boards, team schedules & seamless coexistence** — Built-in shared task boards, team-scoped schedules, desktop/web multi-column layouts, and mobile support. Existing `0.6.x` teams keep opening normally alongside new multi-layer teams, with 1-click **Copy team lineup** to carry your roster forward cleanly.
+```text
+~/.dsh-role-team/roles/<role-id>/
+├── role.md            # Pinned static prefix: role contract, boundaries, default model & effort
+├── memories/*.md      # Scenario-triggered cards: lightweight catalog only, loaded on demand via skill
+└── snapshots/         # Automatic read-only snapshots: human-approved diffs with 10-version rollback
+```
+
+---
+
+## Architecture & 7 Core Runtime Mechanisms
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/org-tree.png" alt="dsh-role-team visual multi-layer organization tree editor" width="100%" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/architecture.png" alt="dsh-role-team federated multi-root runtime architecture" width="100%" />
+</p>
+
+1. **1-Hop Department Encapsulation** — `P(v) = {duty, canDelegate}`
+   Descendant titles and skills never bubble upward. Superiors route solely on a direct manager's outward contract plus a 1-bit delegation fact—preventing cross-department misrouting at 3–4 layers and cutting root leader peak context **9×–18×**.
+2. **Optimistic Shared-Workspace Concurrency (Tri-State Scope Ledger)** — `{Unknown ≠ Unowned, Claimed, Released}`
+   Write-scope claims ride inline on delegation and brief paths with deadlock-free soft overlap alerts. Four failure modes (disconnect, error, seat rotation, dismissal) auto-release scopes and escalate immediately. No Git worktree lock-in—works identically for codebases and non-code approval SOPs.
+3. **Decoupled Fan-In & Scale-Aware Straggler Guard** — `W(k, d₁) = clamp(min(180s/k, 2×d₁), 30s, 180s)`
+   Standard barrier edges settle in a single merged wakeup; explicit independent edges (`independent: true`) bypass the barrier directly (**75%** faster fast-batch delivery). Unexpected stragglers trigger one scale-adaptive early wake with backoff. Dispatch receipts include direct-report workload inline for **0 roster polling**.
+4. **Turn & Causal Isolation + Delivery Honesty** — `sibling → followup · vertical → steer`
+   Peer questions and handoffs targeting a busy seat queue to the next turn (`followup`); only vertical control flow interrupts mid-turn (`steer`). When undelivered closing text is extended, the host issues an honest delivery-boundary notice instead of concatenating superseded drafts—dropping swallowed closing reports from **18 → 0**.
+5. **Static Prefix Pinning + 1-Hop Two-Level Briefs** — `Vis(Charter) = L1 ∪ L2 · Vis(Brief) = 1-hop`
+   Team Charter is visible strictly to `L1+L2`; Group Briefs propagate strictly 1 hop (`manager + direct reports`). Persist-before-dispatch eliminates read races, and append-only suffix sync holds KV cache hit rates at **93%–94%** across 8 consecutive brief rewrites.
+6. **Control-Plane Compaction Immunity + Dual-Track Card Recovery** — `SeatState = ControlPlane ⊕ WorkingMemory`
+   Org topology, open edges, and write scopes persist outside model context and rebuild losslessly after compaction. Evicted experience cards recover via two tracks: in-turn small cards re-inject inline; cross-turn or oversized cards emit explicit re-read cues, preventing compaction loops.
+7. **Same-Generation Prefix Immutability + Zero-Click Live Role Evolution** — `P₀(g) ≡ const + Δ(tail)`
+   The initial static prefix `P₀` remains byte-identical (`0`-byte mutation) for the entire session generation, anchored by a static delegation clause resolving default `system > user` precedence. Saving updated role or memory Markdown on disk auto-injects exact tail diffs on the next turn—red-lining stale same-name cards, inlining `≤3K` updates, forcing full re-reads on `14KB` cards, and replaying cleanly from `P₀` after `/compact`.
+
+---
+
+## Live Workbench & Role Library
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/org-tree.png" alt="Visual multi-layer organization tree editor with live reparenting" width="100%" />
+</p>
+
+- **Visual Org-Tree & Multi-Column Control**: Switch seamlessly from flat squads to 3- or 4-layer department trees with drag-and-drop reparenting, leader handoff, undo, shared task boards, team schedules, desktop/web multi-column views, and mobile layout (`dshGo v1`).
+- **Conversational Role Coaching & Promotion**: Teach domain standards in 1-on-1 chat with line-by-line diff review, title-confirmed card deletion, 10-version snapshots, per-role default models, and mid-project **Temp** seats promotable in place. Need ready-to-adapt templates? Start with the [5-Role Starter Pack & Walkthrough](examples/starter-roles/README.md).
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/role-library.png" alt="Plain-text Markdown role library and 1-on-1 coaching diff review" width="100%" />
 </p>
 
 ---
 
-## How It Works
+## Benchmarks & Honest Scope
 
-Three steps that mirror how you actually run a team:
+All numbers below come from isolated-host runs with deterministic external graders and independent re-judging (`0` cherry-picking), backed by **1,223 / 1,223** passing automated unit tests. Full raw ledgers and failure breakdowns live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
-### 1. Coach roles through ordinary chat
-
-Create the roles you rely on (Architect, Backend Engineer, Code Reviewer) and talk to each one 1-on-1 like a new hire:
-
-> *"For every payment endpoint, require a database-level idempotency key. Stick to design and API specs—leave code edits to the Backend Engineer."*
-
-The role organizes your feedback into clear responsibilities and scenario-triggered experience cards, showing a readable diff before saving.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/role-library.png" alt="dsh-role-team role library and 1-on-1 coaching view" width="100%" />
-</p>
-
-### 2. Spin up a team and work side by side
-
-Pick a project folder, arrange your roles as a flat group or layered org tree, and give the Lead a real task. Watch every seat progress live in its own column; update the Team Charter or a Scoped Brief once to steer mid-flight, or interrupt a single seat without restarting the team.
-
-### 3. Debrief once, benefit on every future project
-
-Spotted a missed check after delivery? Jump back into that role's coaching chat and say *"Next time X happens, verify Y first."* The lesson lands in its local Markdown profile and activates automatically whenever that scenario returns.
-
----
-
-## Does It Actually Pay Off?
-
-We tested the plugin end-to-end against real multi-module codebases, enterprise approval workflows, and large rule libraries using external graders.
-
-### Multi-Layer Teams on Large Projects
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/benchmark-multilayer.png" alt="Multi-layer team benchmark chart on Commit0 Jinja comparing pass rate, speed, peer chatter, and leader context load" width="100%" />
-</p>
-
-- **Faster completion on large codebases**: On the 25-module, 851-test Jinja benchmark (Codex, 50-minute cap), a **3-layer 13-seat team passed 851/851 in 19.9 minutes**—over **2.5× faster** than a single agent carrying all 13 experience cards (which stalled at 493/851 at the 50-minute cap). On DeepSeek, both **3-layer and 4-layer teams also hit 851/851**.
-- **Sharply lower coordination noise and leader load**: With the same 13 seats, **3 layers cut peer chatter by 85%** (17 messages vs. 115 in a flat 2-layer team), finished **36% faster**, and kept the root leader's peak context **9× lighter** (23k vs. 209k for solo). On Cookiecutter (367 tests), both 3- and 4-layer teams passed **367/367** with zero file overwrites; across four enterprise approval workflows, all **4/4** approval gates held while total runtime dropped **22%**.
-- **Honest boundaries—when to stay solo**: For quick single-file edits, isolated bug fixes, or static rule lookups, **a single well-coached role is faster and cheaper** (on DeepSeek's 1M context window, solo also reached 851/851 with fewer total tokens, and solo outperformed teams on isolated single-issue fixes). **Reach for a team when work spans multiple modules, specialties, or approval boundaries.**
-
-### Human-Gated Memory & Caching Efficiency
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/benchmark-memory.png" alt="Human-gated memory accuracy, on-demand card savings, and prompt cache hit rate benchmark chart" width="100%" />
-</p>
-
-- **Human review stops memory poisoning**: When automatic memory capture dropped the scope of an old workaround, auto-retention failed every ticket (**0/6**) on both tested models, while human-reviewed memory passed **6/6** on both. Reusing a promoted temporary role on new projects likewise jumped from **0/9** (blank seats) to **9/9**.
-- **On-demand cards and incremental briefs protect your bill**: Against a 400-card rule library (311k tokens), scoped on-demand teams cut cache-discounted cost by **80%–83%** compared with stuffing all rules into one prompt. Across eight mid-task brief revisions, incremental sync kept prompt cache hit rates at **93.3%–94.1%**, and single-seat interruption saved up to nearly half the cost of restarting a team.
-
-> Want the full raw tables, model settings, failure breakdowns, and reproduction scripts? See the [**Full Benchmark Report (`docs/BENCHMARKS.md`)**](docs/BENCHMARKS.md).
-
----
-
-## How It Compares
-
-| What Matters Day to Day | Single-Chat AI<br/>*(Claude Code / Cursor)* | Multi-Agent Frameworks<br/>*(CrewAI / AutoGen / OpenClaw)* | **`dsh-role-team`** |
+| Suite / Mechanism | Configuration | Verified Result | Key Engineering Telemetry |
 |---|---|---|---|
-| **Teaching your standards** | Edit rules files by hand | Write Python / YAML or auto-capture | **Just chat; approve readable diffs** |
-| **Who controls memory** | △ Manual files; easy to forget or bloat | △ Auto-written to vector DB; hard to trust | **✓ You decide what sticks; 10-step rollback** |
-| **Keeping specialties clean** | ✗ All rules jammed in one context | △ Manual state routing or handoffs | **✓ Independent sessions, department isolation** |
-| **Live visibility & steering** | ✗ Single serial thread | ✗ Terminal/script-first | **✓ Multi-column view + single-seat interrupt** |
-| **Models & host tools** | ✗ Single vendor or manual switch | △ Separate runtime; re-wire MCP | **✓ Different model per role + native MCP** |
+| **Commit0 Jinja** *(851 tests)* | 3-layer 13-seat (Codex) | **851/851** in **19.9m** | Peer chatter **-85%** (`17` vs `115`); **-23.5%** raw tokens vs trained solo (`493/851` at 50m cap) |
+| **Commit0 Jinja** *(851 tests)* | 4-layer 13-seat (DeepSeek) | **851/851** in **32.4m** | Root leader peak context **`38.4k`** vs solo `696.4k` (**1/18** load) |
+| **Commit0 Cookiecutter** *(367 tests)* | 4-layer 13-seat (Codex) | **367/367** in **6.61m** | Prefix cache **`93.6%`**, `0` cross-seat conflicts, `0` false straggler wakes |
+| **Decoupled Fan-In & Straggler Guard** | Explicit `independent` / unknown slow | **`134.69s → 33.72s`** (**-75.0%**) | Fast-seat wait `107.2s → 0.03s`; unknown 115s slow task wakes once at **`49.10s`** (`-40ms` error, `0` nagging) |
+| **Zero-Click Role Evolution** | Live Codex upgrade + `/compact` | **`0/4 → 4/4`** compliance | `0` stale rule carryover; **`83.4%–94.4%`** cache hit; `14KB` tail rule hit via 2nd `skill` read; post-`/compact` **`4/4`** |
+| **Memory Governance & Caching** | Diff gate · 400 cards · 8 briefs · SOPs | **`6/6`** vs auto **`0/6`** | 400-card on-demand recall saves **`80%–83%`**; 8 brief rewrites **`93.3%–94.1%`** cache; cross-project reuse **`0/9 → 9/9`**; 4/4 non-code SOPs zero unauthorized writes (**-22%** time) |
 
-### Why We Deliberately Skip "Automatic Long-Term Memory"
-
-Many multi-agent platforms promise silent background memory capture. In practice, that hits a wall quickly: **LLMs struggle to tell a lasting team standard apart from a one-off workaround.** Once an abandoned assumption slips into memory silently, it begins poisoning future projects weeks later with no obvious trail.
-
-`dsh-role-team` draws a clear line: **you decide *what* deserves to stick; the role handles *how* to organize it.** Ordinary runs never quietly mutate long-term memory. Only when you coach or debrief a role does it draft an update for your approval—and anything outdated is one sentence or one click away from removal.
+**Honest Scope — pick the lightest structure that fits:**
+- **Single-file edits, isolated bugs, or static lookups → Stay solo** (faster and cheaper; on 1M-window models without compaction, solo also uses fewer weighted tokens).
+- **Independent parallel batches → 2-layer squad** (up to **3.6× faster** with minimal routing overhead).
+- **Coupled multi-module engineering → 3-layer org** (best throughput-to-coordination ratio; crushes flat peer storms).
+- **Extreme root-leader relief or deep domain partitioning → 4-layer org** (keeps top-level context minimal and scales cleanly across departments).
 
 ---
 
-## Install in 1 Minute
+## Architectural Comparison
 
-`v0.7.0-rc.1` works with **DeepSeek Harness `0.3.x`** (`^0.3.0-0`, verified across `0.3.0-rc.2`–`0.3.0-rc.4`) and Node.js `^24.22.3 || >=26.13.1`. On DSH `0.2.2-rc.5`, stay on the [0.5.4 release](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4). Use separate data directories when testing across major DSH series.
+| Dimension | Single Agent + Skills | Claude Code Agent Teams | Cursor / Gas Town (Worktree) | LangGraph / CrewAI | **`dsh-role-team`** |
+|---|---|---|---|---|---|
+| **Runtime substrate** | Single thread | Coupled parent/teammate | Separate git worktrees | External Python graph | **Native peer-equal DSH root sessions** |
+| **Concurrency guard** | None (serial) | Manual coordination | Hard git branch/worktree split | Custom state locks | **Tri-state ledger + soft overlap alerts** |
+| **Non-code SOPs** | ✓ | △ | ✗ *(bound to Git)* | ✓ *(code-defined)* | **✓ Unified code & non-code workflows** |
+| **Memory governance** | Manual rules files | Manual / session-local | Manual rules files | Silent vector DB auto-write | **Local Markdown + human Diff gate (10 rev)** |
+| **Live role evolution** | Restart or break cache | Restart / manual edit | Restart / manual edit | Redeploy graph | **Zero-click tail delta (0-byte prefix drift)** |
+| **Effective org depth** | 1 | 2 *(flat)* | 2 *(flat worktrees)* | Arbitrary *(hand-coded)* | **1 to 4+ layers (1-hop encapsulated)** |
 
-Install directly with one command (targeting `--profile web` or `--profile desktop` as needed):
+---
+
+## Quick Start & Upgrade
+
+Requires **DeepSeek Harness `0.3.x`** (`^0.3.0-0`, verified across `0.3.0-rc.2`–`0.3.0-rc.4`) and Node.js `^24.22.3 || >=26.13.1`. On DSH `0.2.2-rc.5`, stay on [`v0.5.4`](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4).
 
 ```sh
-# Install into your active default profile
+# Install into your active DSH profile
 dsh plugin add dsh-role-team@0.7.0-rc.1
 
 # Or target Web / Desktop profiles explicitly
 dsh plugin --profile web add dsh-role-team@0.7.0-rc.1
 dsh plugin --profile desktop add dsh-role-team@0.7.0-rc.1
+
+# Mainland China registry mirror
+npm_config_registry=https://registry.npmmirror.com dsh plugin add dsh-role-team@0.7.0-rc.1
 ```
 
-> **Mainland China mirror tip**: If npm downloads are slow, prefix the command with npmmirror:
->
-> ```sh
-> npm_config_registry=https://registry.npmmirror.com dsh plugin add dsh-role-team@0.7.0-rc.1
-> ```
-
 <details>
-<summary>Build and test from a local checkout (developers)</summary>
-
-Run this from a local checkout to pack and launch the plugin inside a temporary, isolated loopback Web profile:
+<summary>Build and run from a local checkout (isolated loopback profile)</summary>
 
 ```sh
 npm ci
@@ -165,53 +154,19 @@ npm run build
 
 </details>
 
-### Upgrading Existing Teams
-
-- **Zero-disruption coexistence**: Teams created on `0.6.x` continue to open and run alongside new multi-layer teams—no forced migration.
-- **One-click lineup migration**: Open any active or archived team's menu and click **Copy team lineup** to clone its formal hierarchy, collaboration style, and per-seat models into a fresh team draft (leaving old briefs, schedules, and temporary seats behind).
-
-**Your first 3 minutes:**
-1. Open **Role teams → Roles & training** and create 2 roles (e.g., *Architect* and *Backend Engineer*) with 2 sentences each.
-2. Spend 30 seconds telling each one its ground rules, then approve the saved diff.
-3. Open **Team workspace**, pick a project folder, add both roles (or sketch a multi-layer tree), and send a real task.
-
-> Want a ready-to-adapt starting point? Browse our [**5-Role Product R&D Starter Pack & 10-Minute Coaching Guide**](https://github.com/ZhangjiaxinGZS/dsh-role-team/tree/main/examples/starter-roles) (Team Lead, PM/UX Architect, MVP Engineer, Red-Team Reviewer, UI Design Engineer; Markdown templates ready to tailor in chat).
-
-### 5 Practical Habits for Great Roles & Layered Teams
-
-1. **Say what the role does *not* own** — Skip 3,000-word prompts. Two sentences on scope plus one clear boundary (*"Review specs only; don't edit code"*) prevents overlap.
-2. **Write manager roles around the whole department's mission** — Just like a real company where both Finance and Engineering employ analysts, a superior routes work based on what a department manager owns—not by digging into subordinate rosters. When building multi-layer teams, describe the full domain a middle manager's group delivers instead of reusing a narrow leaf-specialist card.
-3. **Coach from real mistakes, retire old rules in one line** — Whenever something slips, say *"Next time, check Y before doing X."* When workflows evolve, say *"Drop the old rule on X; follow Y instead,"* or roll back any of the last 10 versions in one click.
-4. **Match models to roles and keep a dedicated skeptic** — Give planners and reviewers strong reasoning models and implementers fast coding models. Tell your reviewer: *"Reject anything missing first-hand evidence"* to prevent polite groupthink.
-5. **Trial uncertain roles as Temp seats first** — Ask the Lead for a blank Temp seat whenever you need extra coverage, and only promote it into your permanent library once it earns a spot.
+- **Lossless `0.6.x` coexistence & 1-click migration**: Existing `0.6.x` teams continue opening alongside federated multi-layer teams with zero forced migration. Open any team menu and click **Copy team lineup** to clone your formal hierarchy and per-role models into a fresh federated draft.
+- **Starter roles**: Ready-to-customize Markdown templates live in [`examples/starter-roles/README.md`](examples/starter-roles/README.md).
 
 ---
 
-## Architecture & Docs
+## Deep Dives, Formal Theory & Docs
 
-`dsh-role-team` embeds natively inside DeepSeek Harness with **no parallel runtime and no vector database**. Every team seat runs in its own independent root session, all roles and lessons live as Git-friendly plain Markdown under `~/.dsh-role-team/roles/`, and hot plugin upgrades reattach live sessions automatically.
+- **Engineering Deep-Dive Series (ZH)**: [Part 1 — Roles, Plain-Text Memory & Layered Organizations](docs/articles/01-roles-memory-and-layers.zh-CN.md) · [Part 2 — Runtime Mechanisms Under the Hood](docs/articles/02-runtime-mechanisms-under-the-hood.zh-CN.md)
+- **Formal Theory & Laws**: [10 Equations of Multi-Layer Federation](docs/FEDERATION-COLLABORATION-THEORY.md) · [Federation Iron Laws](docs/FEDERATION-IRON-LAWS.md)
+- **Architecture & Internals**: [Architecture Design](docs/DESIGN.md) · [Temporary Seats Design](docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md) · [Host Runtime & RPC API](docs/HOST-API.md)
+- **Benchmarks & Reproduction**: [Full Benchmark Ledger](docs/BENCHMARKS.md) · [Evaluation Protocol](docs/EVALUATION.md) · [Reproduction Guide](benchmarks/README.md) · [Changelog](CHANGELOG.md)
+- **Documentation & Community**: [简体中文 README](https://github.com/ZhangjiaxinGZS/dsh-role-team/blob/main/README.zh-CN.md) · [Discussions](https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions) · [Issues](https://github.com/ZhangjiaxinGZS/dsh-role-team/issues)
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/architecture.png" alt="dsh-role-team native DeepSeek Harness multi-root session and local Markdown architecture diagram" width="100%" />
-</p>
+**Release cadence**: Non-blocking fixes batch on `main` for scheduled releases; critical regressions ship immediately. Bug-fix PRs are always welcome—open an Issue or Discussion before large structural changes.
 
-- **简体中文文档**: [README.zh-CN.md](https://github.com/ZhangjiaxinGZS/dsh-role-team/blob/main/README.zh-CN.md)
-- **Starter Role Pack & Tutorial**: [5-Role Product R&D Templates & 10-Minute Coaching Guide](https://github.com/ZhangjiaxinGZS/dsh-role-team/tree/main/examples/starter-roles)
-- **Benchmarks & Reproduction**: [Full Benchmark Report](docs/BENCHMARKS.md) · [Evaluation Protocol](docs/EVALUATION.md) · [Reproduction Guide](benchmarks/README.md)
-- **Design & Internals**: [Architecture Design](docs/DESIGN.md) · [Collaboration Principles & Laws](docs/FEDERATION-IRON-LAWS.md) · [Multi-Layer Collaboration Theory](docs/FEDERATION-COLLABORATION-THEORY.md) · [Temporary Seats Design](docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md) · [Host Runtime & RPC API](docs/HOST-API.md)
-
----
-
-## Feedback & Release Cadence
-
-Questions, workflow ideas, and role templates are welcome in [GitHub Discussions](https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions); reproducible bugs and concrete proposals go to [GitHub Issues](https://github.com/ZhangjiaxinGZS/dsh-role-team/issues).
-
-- **Batched releases**: Non-blocking fixes accumulate on `main` and ship together in scheduled updates; only critical regressions trigger an immediate hotfix.
-- **Discuss before large PRs**: Bug-fix PRs are always welcome. For new features or structural changes, open an Issue or Discussion first to align on scope.
-- **Helpful bug reports**: Include your plugin version, DeepSeek Harness version, OS, profile (`web` / `desktop`), and reproduction steps.
-
-## License
-
-[MIT](LICENSE) © 2026 ZhangjiaxinGZS
-
-*Built on / compatible with DeepSeek Harness; independent community plugin, not officially endorsed by DeepSeek.*
+[MIT License](LICENSE) © 2026 ZhangjiaxinGZS · *Independent community plugin built for DeepSeek Harness; not officially endorsed by DeepSeek.*
