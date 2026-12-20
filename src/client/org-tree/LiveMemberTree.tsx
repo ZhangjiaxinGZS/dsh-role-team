@@ -603,6 +603,10 @@ function MemberTree(props: LiveMemberTreeProps) {
   const inside = useRef(false)
   const clearTimer = () => window.clearTimeout(timer.current)
   const suppressHover = useRef(false)
+  const [hoveredSeat, setHoveredSeat] = useState<{ seatId: string; source: 'strip' | 'tree' }>()
+  function clearHover() {
+    setHoveredSeat(undefined)
+  }
   function hoverBar(delay: number) {
     clearTimer()
     if (!open && !suppressHover.current) timer.current = window.setTimeout(() => expand(true), delay)
@@ -625,12 +629,16 @@ function MemberTree(props: LiveMemberTreeProps) {
   }
   function leave() {
     inside.current = false
+    clearHover()
     clearTimer()
     if (!props.mobile && !lock.current)
       timer.current = window.setTimeout(() => {
         if (!lock.current && !inside.current) expand(false)
       }, 220)
   }
+  useEffect(() => {
+    if (!open) clearHover()
+  }, [open])
   useEffect(() => () => window.clearTimeout(timer.current), [])
   const wasLocked = useRef(false)
   useEffect(() => {
@@ -957,6 +965,7 @@ function MemberTree(props: LiveMemberTreeProps) {
       setError('')
       action.clear()
       setHoverTag(undefined)
+      clearHover()
       setOver(undefined)
       rejected.current = ''
       clearTimer()
@@ -987,6 +996,7 @@ function MemberTree(props: LiveMemberTreeProps) {
         setPicker(undefined)
         setError('')
         setHoverTag(undefined)
+        clearHover()
         rejected.current = ''
         clearTimer()
       },
@@ -1210,6 +1220,19 @@ function MemberTree(props: LiveMemberTreeProps) {
       behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
     })
   }, [props.target, props.mobile, pills.length])
+  useEffect(() => {
+    if (!open || !hoveredSeat || props.mobile) return
+    const behavior = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+    if (hoveredSeat.source === 'strip') {
+      const targetRow = Array.from(list.current?.querySelectorAll<HTMLElement>('[data-seat]') ?? [])
+        .find((el) => el.dataset.seat === hoveredSeat.seatId)
+      targetRow?.scrollIntoView?.({ block: 'nearest', behavior })
+    } else {
+      const targetPill = Array.from(strip.current?.querySelectorAll<HTMLElement>('.rt-live-pill[data-seat]') ?? [])
+        .find((el) => el.dataset.seat === hoveredSeat.seatId)
+      targetPill?.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior })
+    }
+  }, [open, hoveredSeat, props.mobile])
   const cancel = () => {
     if (draft?.review && !draft.submitting && drafts.get(props.runId) === draft)
       publishDraft(props.runId, { ...draft, review: undefined })
@@ -1269,9 +1292,20 @@ function MemberTree(props: LiveMemberTreeProps) {
           </button>
           <div className="rt-live-strip" ref={strip} onMouseEnter={() => hoverBar(350)}>
             {pills.map(({ seat, manager }) => (
-              <button key={seat.seatId} type="button" className="rt-chip rt-live-pill" data-seat={seat.seatId}
-                aria-pressed={props.target === seat.seatId} onClick={() => selectMember(seat.seatId)}
-                onContextMenu={e => props.openContext?.(e, seat)}>
+              <button
+                key={seat.seatId}
+                type="button"
+                className="rt-chip rt-live-pill"
+                data-seat={seat.seatId}
+                data-linked-hover={(hoveredSeat?.source === 'tree' && hoveredSeat.seatId === seat.seatId) || undefined}
+                aria-pressed={props.target === seat.seatId}
+                onMouseEnter={() => setHoveredSeat({ seatId: seat.seatId, source: 'strip' })}
+                onMouseLeave={() => setHoveredSeat((prev) => (prev?.seatId === seat.seatId && prev.source === 'strip' ? undefined : prev))}
+                onFocus={() => setHoveredSeat({ seatId: seat.seatId, source: 'strip' })}
+                onBlur={() => setHoveredSeat((prev) => (prev?.seatId === seat.seatId && prev.source === 'strip' ? undefined : prev))}
+                onClick={() => selectMember(seat.seatId)}
+                onContextMenu={e => props.openContext?.(e, seat)}
+              >
                 {props.renderSeatLabel(seat, !seat.parentSeatId ? 'orgTreeLeaderBadge' : manager ? 'orgTreeManagerBadge' : undefined)}
               </button>
             ))}
@@ -1352,7 +1386,14 @@ function MemberTree(props: LiveMemberTreeProps) {
                     {over?.line?.row === id && (
                       <InsertionLine line={over.line} invalid={!!over.reason} label={t('orgTreeSetLeader')} />
                     )}
-                    <div className="rt-live-row" data-actions-open={picker?.seatId === id || undefined}>
+                    <div
+                      className="rt-live-row"
+                      data-actions-open={picker?.seatId === id || undefined}
+                      data-selected={props.target === id || undefined}
+                      data-linked-hover={(hoveredSeat?.source === 'strip' && hoveredSeat.seatId === id) || undefined}
+                      onMouseEnter={() => setHoveredSeat({ seatId: id, source: 'tree' })}
+                      onMouseLeave={() => setHoveredSeat((prev) => (prev?.seatId === id && prev.source === 'tree' ? undefined : prev))}
+                    >
                       {manager ? (
                         <button
                           type="button"
@@ -1413,6 +1454,8 @@ function MemberTree(props: LiveMemberTreeProps) {
                           className="rt-chip rt-live-name"
                           aria-pressed={props.target === id}
                           {...dragging({ kind: 'seat', id })}
+                          onFocus={() => setHoveredSeat({ seatId: id, source: 'tree' })}
+                          onBlur={() => setHoveredSeat((prev) => (prev?.seatId === id && prev.source === 'tree' ? undefined : prev))}
                           onClick={() => {
                             if (member) selectMember(id)
                           }}

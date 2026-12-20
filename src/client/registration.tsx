@@ -164,7 +164,7 @@ function mount(ctx: Context) {
     statusListeners.add(notify)
     return () => { statusListeners.delete(notify) }
   }
-  ctx.inject(['uiSession.sessionStatus'], scope => scope.effect(() => {
+  ctx.inject(['uiSession', 'uiSession.sessionStatus'], scope => scope.effect(() => {
     status = scope.uiSession.sessionStatus
     const stop = observeCompletions(status)
     for (const notify of statusListeners) notify()

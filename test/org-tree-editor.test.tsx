@@ -651,12 +651,48 @@ describe('live member tree', () => {
     expect(css).toMatch(/\.rt-live-draft > button\[data-primary=true\]:hover:not\(:disabled\)\s*\{\s*background: var\(--dsw-alias-button-primary-hover/)
   })
 
-  it('hides the member strip scrollbar while allowing scrolling and dims the strip when the tree opens', () => {
+  it('hides the member strip scrollbar while allowing scrolling and dims unfocused pills when the tree opens', () => {
     const css = readFileSync('src/client/org-tree/org-tree.css', 'utf8')
     expect(css).toMatch(/\.rt-live-strip\s*\{[^}]*overflow-x:\s*auto;[^}]*scrollbar-width:\s*none;/)
     expect(css).toMatch(/\.rt-live-strip::-webkit-scrollbar\s*\{\s*display:\s*none;/)
-    expect(css).toMatch(/\.rt-live-bar\[data-open=true\] \.rt-live-strip\s*\{\s*opacity:\s*0\.32;/)
-    expect(css).toMatch(/\.rt-live-bar\[data-open=true\] \.rt-live-strip:hover\s*\{\s*opacity:\s*0\.85;/)
+    expect(css).toMatch(/\.rt-live-bar\[data-open=true\] \.rt-live-pill\s*\{\s*opacity:\s*0\.34;/)
+    expect(css).toMatch(/\.rt-live-bar\[data-open=true\] \.rt-live-strip:hover \.rt-live-pill\s*\{\s*opacity:\s*0\.85;/)
+    expect(css).toMatch(/\.rt-live-pill\[data-linked-hover=true\]/)
+    expect(css).toMatch(/\.rt-live-row\[data-linked-hover=true\]/)
+  })
+
+  it('links hover and active selection bidirectionally between the top strip and the member tree', async () => {
+    setup({}, team(), { target: 'chief' })
+    const trigger = button(l.orgTreeExpandMemberTree)
+    fireEvent.click(trigger)
+    await screen.findByRole('list', { name: l.members })
+    const strip = document.querySelector<HTMLElement>('.rt-live-strip')!
+    const chiefPill = strip.querySelector<HTMLButtonElement>('.rt-live-pill[data-seat="chief"]')!
+    const peerPill = strip.querySelector<HTMLButtonElement>('.rt-live-pill[data-seat="peer"]')!
+    const workerPill = strip.querySelector<HTMLButtonElement>('.rt-live-pill[data-seat="worker"]')!
+    const chiefRow = row('chief').querySelector<HTMLElement>('.rt-live-row')!
+    const peerRow = row('peer').querySelector<HTMLElement>('.rt-live-row')!
+    const workerRow = row('worker').querySelector<HTMLElement>('.rt-live-row')!
+
+    expect(chiefPill.getAttribute('aria-pressed')).toBe('true')
+    expect(chiefRow.getAttribute('data-selected')).toBe('true')
+    expect(chiefRow.querySelector('.rt-live-name')?.getAttribute('aria-pressed')).toBe('true')
+
+    fireEvent.mouseEnter(peerPill)
+    expect(peerRow.getAttribute('data-linked-hover')).toBe('true')
+    expect(peerPill.hasAttribute('data-linked-hover')).toBe(false)
+    expect(workerRow.hasAttribute('data-linked-hover')).toBe(false)
+
+    fireEvent.mouseLeave(peerPill)
+    expect(peerRow.hasAttribute('data-linked-hover')).toBe(false)
+
+    fireEvent.mouseEnter(workerRow)
+    expect(workerPill.getAttribute('data-linked-hover')).toBe('true')
+    expect(workerRow.hasAttribute('data-linked-hover')).toBe(false)
+    expect(peerPill.hasAttribute('data-linked-hover')).toBe(false)
+
+    fireEvent.mouseLeave(workerRow)
+    expect(workerPill.hasAttribute('data-linked-hover')).toBe(false)
   })
 
   it('opens on hover, selects a member and closes when the pointer leaves', async () => {

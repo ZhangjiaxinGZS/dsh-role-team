@@ -272,6 +272,14 @@ it('shows the DFS roster, selected seat and live activity before opening the tre
   expect(pills.map(p => p.dataset.seat)).toEqual(['Director', 'Manager', 'Dev'])
   expect(pills[0].getAttribute('aria-pressed')).toBe('true')
   expect(within(trigger).getByText('2 running')).toBeTruthy()
+  expect(pills[1].querySelector('[data-status=seatWorking]')).toBeTruthy()
+  expect(pills[2].querySelector('[data-status=seatWorking]')).toBeTruthy()
+  const tree = await openMemberTree()
+  const managerRow = document.querySelector('.rt-live-panel [data-seat="Manager"] .rt-live-name')!
+  const devRow = document.querySelector('.rt-live-panel [data-seat="Dev"] .rt-live-name')!
+  expect(tree.getByText('Manager', { selector: '.rt-seat-name' })).toBeTruthy()
+  expect(managerRow.querySelector('[data-status=seatWorking]')).toBeTruthy()
+  expect(devRow.querySelector('[data-status=seatWorking]')).toBeTruthy()
   act(() => {
     snapshot = new Map(snapshot)
     snapshot.set(manager, { ...running, pendingInteraction: { sessionId: manager, key: 'a1', kind: 'approval' } })
@@ -279,6 +287,7 @@ it('shows the DFS roster, selected seat and live activity before opening the tre
   })
   expect(within(trigger).getByText('1 pending')).toBeTruthy()
   expect(pills[1].querySelector('[data-status=seatApproval]')).toBeTruthy()
+  expect(managerRow.querySelector('[data-status=seatApproval]')).toBeTruthy()
   fireEvent.click(pills[2])
   expect(pills[2].getAttribute('aria-pressed')).toBe('true')
   expect(screen.getByRole('article', { name: 'Dev' })).toBeTruthy()
@@ -324,6 +333,7 @@ it('retains the conversation facet and follows late session status activation an
     getTeam: async () => ({ ok: true, value: f.team }),
   }
   let activate!: (ctx: Context) => void
+  let statusInjectKeys: string[] | undefined
   let dispose!: () => void
   let store: Ui['sessionStatus']
   const ctx = {
@@ -333,11 +343,16 @@ it('retains the conversation facet and follows late session status activation an
     get: (key: string) => key === 'uiSession.sessionStatus' ? store : undefined,
     inject: (keys: string[], install: (ctx: Context) => void) => {
       if (keys.includes('remote.roleTeam')) install(ctx as unknown as Context)
-      if (keys.includes('uiSession.sessionStatus')) activate = install
+      if (keys.includes('uiSession.sessionStatus')) {
+        statusInjectKeys = keys
+        activate = install
+      }
     },
   }
   try {
     await apply(ctx as unknown as Context)
+    // Cordis rejects `scope.uiSession.sessionStatus` unless both `uiSession` and `uiSession.sessionStatus` are injected.
+    expect(statusInjectKeys).toEqual(expect.arrayContaining(['uiSession', 'uiSession.sessionStatus']))
     const Main = registration.mock.calls[0][1]
     render(<Main SessionProvider={f.ui.SessionProvider} renderSlot={() => null} t={key => en.ui[key as keyof typeof en.ui]} />)
     const nav = await screen.findByRole('navigation', { name: en.ui.members })
