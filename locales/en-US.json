@@ -273,6 +273,7 @@
     "batchDelete": "Batch delete",
     "selectAll": "Select all",
     "deselectAll": "Deselect all",
+    "delete": "Delete",
     "deleteSelected": "Delete ({n})",
     "batchDeleteConfirmTitle": "Delete {n} archived teams",
     "batchDeleteConfirmHint": "Permanently remove the selected {n} archived teams, their seats and history from the workspace? Role settings, experience and native session logs are kept.",

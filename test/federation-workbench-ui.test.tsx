@@ -594,19 +594,25 @@ it('dims archived teams and supports batch deleting selected archived teams', as
     return (origCall as any)(method, ...args)
   }) as unknown as Ui['call']
   f.mount(<Workbench roles={roles} />)
-  const archivedSection = await waitFor(() => {
-    const el = document.querySelector<HTMLDetailsElement>('.rt-archived-section')
+  const archivedWrap = await waitFor(() => {
+    const el = document.querySelector<HTMLDivElement>('.rt-archived-wrap')
     expect(el).toBeTruthy()
     return el!
   })
+  const archivedSection = archivedWrap.querySelector<HTMLDetailsElement>('.rt-archived-section')!
   expect(archivedSection.querySelectorAll('.rt-archived-item')).toHaveLength(2)
-  expect(archivedSection.querySelector('.rt-archive-batch-bar')).toBeNull()
+  expect(archivedWrap.querySelector('.rt-archived-batch-actions')).toBeNull()
   const archivedMore = screen.getByRole('button', { name: en.ui.moreActions + ' · ' + en.ui.archive })
   fireEvent.click(archivedMore)
   fireEvent.click(await screen.findByRole('menuitem', { name: en.ui.batchDelete }))
   expect(archivedSection.open).toBe(true)
-  fireEvent.click(within(archivedSection).getByRole('button', { name: en.ui.selectAll }))
-  fireEvent.click(within(archivedSection).getByRole('button', { name: en.ui.deleteSelected.replace('{n}', '2') }))
+  // Inline header actions sit in .rt-archived-menu on the same row as summary (no separate bar inside details)
+  expect(archivedSection.querySelector('.rt-archived-batch-actions')).toBeNull()
+  const headerActions = archivedWrap.querySelector<HTMLElement>('.rt-archived-menu .rt-archived-batch-actions')!
+  expect(headerActions).toBeTruthy()
+  expect(within(headerActions).getByRole('button', { name: en.ui.delete }).hasAttribute('disabled')).toBe(true)
+  fireEvent.click(within(headerActions).getByRole('button', { name: en.ui.selectAll }))
+  fireEvent.click(within(headerActions).getByRole('button', { name: en.ui.deleteSelected.replace('{n}', '2') }))
   const dialog = await screen.findByRole('dialog')
   expect(within(dialog).getByText('Archived Alpha')).toBeTruthy()
   expect(within(dialog).getByText('Archived Beta')).toBeTruthy()

@@ -187,7 +187,7 @@ export function Workbench({
           {mobile && !active.length && <p>{t(runs.data ? 'emptyTeams' : 'loading')}</p>}
           {active.map(teamRow)}
           {archivedRuns.length > 0 && (
-            <div className="rt-archived-wrap">
+            <div className="rt-archived-wrap" data-batch={batchArchiveMode || undefined}>
               <details
                 ref={archive}
                 className="rt-archived-section"
@@ -197,43 +197,6 @@ export function Workbench({
                   <IconChevronRightOutlineRegular size={14} />
                   {t('archive')}
                 </summary>
-                {batchArchiveMode && (
-                  <div className="rt-archive-batch-bar">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setBatchSelected(
-                          validBatchSelected.length === archivedRuns.length
-                            ? []
-                            : archivedRuns.map((r) => r.runId),
-                        )
-                      }
-                    >
-                      {t(validBatchSelected.length === archivedRuns.length ? 'deselectAll' : 'selectAll')}
-                    </button>
-                    <button
-                      type="button"
-                      className="rt-destructive"
-                      disabled={!validBatchSelected.length || action.busy}
-                      onClick={() => {
-                        action.clear()
-                        setBatchConfirm(true)
-                      }}
-                    >
-                      {t('deleteSelected').replace('{n}', String(validBatchSelected.length))}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={action.busy}
-                      onClick={() => {
-                        setBatchArchiveMode(false)
-                        setBatchSelected([])
-                      }}
-                    >
-                      {t('cancel')}
-                    </button>
-                  </div>
-                )}
                 {archivedRuns.map((r) => {
                   if (!batchArchiveMode) {
                     return (
@@ -256,8 +219,48 @@ export function Workbench({
                   )
                 })}
               </details>
-              {!batchArchiveMode && (
-                <div className="rt-archived-menu">
+              <div className="rt-archived-menu">
+                {batchArchiveMode ? (
+                  <div className="rt-archived-batch-actions" role="group" aria-label={t('batchDelete')}>
+                    <button
+                      type="button"
+                      className="rt-archived-action"
+                      onClick={() =>
+                        setBatchSelected(
+                          validBatchSelected.length === archivedRuns.length
+                            ? []
+                            : archivedRuns.map((r) => r.runId),
+                        )
+                      }
+                    >
+                      {t(validBatchSelected.length === archivedRuns.length ? 'deselectAll' : 'selectAll')}
+                    </button>
+                    <button
+                      type="button"
+                      className="rt-archived-action rt-destructive"
+                      disabled={!validBatchSelected.length || action.busy}
+                      onClick={() => {
+                        action.clear()
+                        setBatchConfirm(true)
+                      }}
+                    >
+                      {validBatchSelected.length > 0
+                        ? t('deleteSelected').replace('{n}', String(validBatchSelected.length))
+                        : t('delete')}
+                    </button>
+                    <button
+                      type="button"
+                      className="rt-archived-action"
+                      disabled={action.busy}
+                      onClick={() => {
+                        setBatchArchiveMode(false)
+                        setBatchSelected([])
+                      }}
+                    >
+                      {t('cancel')}
+                    </button>
+                  </div>
+                ) : (
                   <Menu
                     open={archiveMenuOpen}
                     align="end"
@@ -291,8 +294,8 @@ export function Workbench({
                       {t('batchDelete')}
                     </MenuItemButton>
                   </Menu>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           )}
         </aside>
