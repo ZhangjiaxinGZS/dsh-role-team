@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/icon.svg" alt="dsh-role-team" width="52" height="52" />
+  <img src="icon.svg" alt="dsh-role-team" width="52" height="52" />
   <h1>dsh-role-team</h1>
   <p><strong>把 AI 练成可复用的本地专家团队：纯明文 Markdown 角色记忆 + 原生联邦多根协作引擎，嵌入 DeepSeek Harness。</strong></p>
   <p>
@@ -11,7 +11,8 @@
     <a href="#引擎底层架构与-7-大运行机制">底层机制</a> ·
     <a href="#双判实测与诚实适用边界">实测数据</a> ·
     <a href="#横向架构对比">架构对比</a> ·
-    <a href="#快速开始与升级迁移">快速开始</a>
+    <a href="#快速开始与升级迁移">快速开始</a> ·
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">讨论区</a>
   </p>
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff&amp;label=npm" alt="npm 版本" /></a>
@@ -20,6 +21,7 @@
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub Stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square&amp;label=%E8%AE%B8%E5%8F%AF" alt="MIT 许可证" /></a>
     <a href="https://dshfind.com/zh/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=zh" alt="dshfind 收录" /></a>
+    <a href="https://awesome-dsh-plugin.com"><img src="https://awesome-dsh-plugin.com/badge.svg" alt="Awesome DSH Plugin" /></a>
   </p>
 </div>
 
@@ -28,9 +30,7 @@
 > - **13 个 AI 平铺成 2 层**：同级互发 `115` 条消息吵成一团，跑了 **31.0 分钟**
 > - **13 个 AI 排成 3 层部门**：消息直接砍掉 **85%**（只剩 `17` 条），**19.9 分钟 `851/851` 全通**——总原始 Token 甚至比单人还省 **23.5%**
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/zh/workbench.png" alt="dsh-role-team 多栏联邦团队工作台：同屏并行推进多层组织、实时成员结构与四标签团队面板" width="100%" />
-</p>
+![dsh-role-team 多栏联邦团队工作台：同屏并行推进多层组织、实时成员结构与四标签团队面板](docs/assets/zh/workbench.png)
 
 ```sh
 # 10 秒装进 DeepSeek Harness（0.3.x），零外部依赖、零向量库
@@ -90,15 +90,13 @@ scope: role_long_term
 ```
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/articles/assets/fig10-role-memory-layers.png" alt="角色三层本地 Markdown 记忆与人类 Diff 写入闸门" width="88%" />
+  <img src="docs/articles/assets/fig10-role-memory-layers.png" alt="角色三层本地 Markdown 记忆与人类 Diff 写入闸门" width="88%" />
 </p>
 
 - **按需读卡，不替无关规则付钱**：400 张规则卡实测中，角色平均只加载真正相关的 **12.7%**，Token 费用直省 **80%–83%**。
 - **人定留什么，AI 管写清楚**：团队干活期间零静默写入；复盘时在 1 对 1 对话里用大白话交代要留哪些教训、哪些只限本次任务，角色整理好规则后弹出**行级 Diff** 经你确认才落盘——记忆污染盲测从自动提炼的 **0/6** 直接拉满到 **6/6**。
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/zh/role-library.png" alt="dsh-role-team 本地 Markdown 角色库、1 对 1 对话培养与行级 Diff 审核界面" width="100%" />
-</p>
+![dsh-role-team 本地 Markdown 角色库、1 对 1 对话培养与行级 Diff 审核界面](docs/assets/zh/role-library.png)
 
 ---
 
@@ -107,7 +105,7 @@ scope: role_long_term
 `dsh-role-team` 采用自研 **联邦多根架构（`federated-roots-v1`）**，把**组织拓扑**与**会话生命周期**彻底解耦：底层每个席位都是完全平权的 DeepSeek Harness 原生根会话，原生复用宿主的 MCP 工具与权限审批，**零平行运行时**；谁向谁汇报只是一张挂在上面、随时可热调整的组织树。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/articles/assets/fig11-federated-vs-subagent.png" alt="传统父生子代理树与联邦多根架构对比" width="88%" />
+  <img src="docs/articles/assets/fig11-federated-vs-subagent.png" alt="传统父生子代理树与联邦多根架构对比" width="88%" />
 </p>
 
 这一步解耦直接为工作台解锁了 **6 项高频实操能力**：
@@ -119,9 +117,7 @@ scope: role_long_term
 - **逻辑席位一键换代** — 某席位试错太多变噪，一键归档旧代、干净重启新代，只注长期记忆与交接笔记，未完成委派自动接续。
 - **临时席位按需补位，好用原地转正** — 队长随时增设临时席位不污染角色库；跑完值得复用时一键「**沉淀为长期角色**」（跨项目复用实测通过率 **0/9 → 9/9**）。
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/zh/org-tree.png" alt="dsh-role-team 工作台顶部实时展开的多层组织树与四标签团队面板" width="100%" />
-</p>
+![dsh-role-team 工作台顶部实时展开的多层组织树与四标签团队面板](docs/assets/zh/org-tree.png)
 
 ---
 
@@ -129,9 +125,7 @@ scope: role_long_term
 
 在 `dsh-role-team` 里，13 个 AI 并发干活靠的**不是自由聊天互相喊话**，而是嵌入 DeepSeek Harness 宿主的**持久化控制面状态机**。
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/zh/architecture.png" alt="dsh-role-team 原生嵌入 DeepSeek Harness 的联邦多根架构与本地 Markdown 存储总览" width="100%" />
-</p>
+![dsh-role-team 原生嵌入 DeepSeek Harness 的联邦多根架构与本地 Markdown 存储总览](docs/assets/zh/architecture.png)
 
 宿主只向模型暴露极简的结构化协作原语，把校验、归属、汇合、缓存保活和恢复全部沉进引擎层：
 
@@ -161,7 +155,7 @@ update_scoped_brief({ text, ownScopes: ["src/payments/index.ts"], expectedHash }
 - **实测**：4 层 Jinja 跨部门串台归零并拿到 **851/851**，总队长上下文峰值压至单人的 **1/9–1/18**（`38.4k` vs `696.4k`）。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/articles/assets/fig3-one-hop-wall.png" alt="1 跳部门封装墙：只投射 1-bit 带队事实，严禁后代岗位向上冒泡" width="84%" />
+  <img src="docs/articles/assets/fig3-one-hop-wall.png" alt="1 跳部门封装墙：只投射 1-bit 带队事实，严禁后代岗位向上冒泡" width="84%" />
 </p>
 
 ### 2. 共享工作区乐观并发：三态写域账本 + 异常自动释占
@@ -170,7 +164,7 @@ update_scoped_brief({ text, ownScopes: ["src/payments/index.ts"], expectedHash }
 - **实测**：Cookiecutter 跨席写冲突从 **6 次归 0**；人事/财务/休假/合规 4 项非代码企业审批 SOP **4/4** 零越权且提速 **22%**。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/articles/assets/fig4-unknown-vs-claimed.png" alt="未知不等于无主：跨层盲写与宿主三态归属账本" width="84%" />
+  <img src="docs/articles/assets/fig4-unknown-vs-claimed.png" alt="未知不等于无主：跨层盲写与宿主三态归属账本" width="84%" />
 </p>
 
 ### 3. 解耦汇合、零轮询与尺度自适应长尾早释
@@ -181,7 +175,7 @@ update_scoped_brief({ text, ownScopes: ["src/payments/index.ts"], expectedHash }
 - **实测**：长短混跑 A/B 中快批交付从 **`134.69s` 压到 `33.72s`（提速 75.0%）**；无标注突发 115 秒慢任务在 **`49.10s`** 精准单次早醒（误差 `-40ms`）；4 层 13 席 Cookiecutter 全程 **0 次误早醒**。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/articles/assets/fig5-fanin-barrier.png" alt="解耦汇合：普通屏障、独立边与尺度自适应长尾早释" width="84%" />
+  <img src="docs/articles/assets/fig5-fanin-barrier.png" alt="解耦汇合：普通屏障、独立边与尺度自适应长尾早释" width="84%" />
 </p>
 
 ### 4. 回合与因果隔离 + 交付边界诚实
@@ -200,7 +194,7 @@ update_scoped_brief({ text, ownScopes: ["src/payments/index.ts"], expectedHash }
 - **实测**：未触发压缩时 **0 Token 额外开销**；真撞上压缩既不漏 SOP 细则，也绝不陷入连续压缩死循环。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/articles/assets/fig8-control-plane.png" alt="控制面压缩免疫与经验卡双轨恢复机制" width="84%" />
+  <img src="docs/articles/assets/fig8-control-plane.png" alt="控制面压缩免疫与经验卡双轨恢复机制" width="84%" />
 </p>
 
 ### 7. 同代前缀不可变 + 零点击角色与记忆热演化
@@ -209,7 +203,7 @@ update_scoped_brief({ text, ownScopes: ["src/payments/index.ts"], expectedHash }
 - **实测**：Codex 老会话实弹对照中，新版遵循度从 **0/4 拉满到 4/4**（旧规 **0** 残留）、缓存稳守 **83.4%–94.4%**、`14KB` 大卡末尾新规经二次 `skill` 100% 命中，真实 `/compact` 压缩后仍稳拿 **4/4**。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/articles/assets/fig16-zero-click-evolution.png" alt="同代前缀不可变与零点击角色记忆热演化机制" width="84%" />
+  <img src="docs/articles/assets/fig16-zero-click-evolution.png" alt="同代前缀不可变与零点击角色记忆热演化机制" width="84%" />
 </p>
 
 ---
@@ -219,7 +213,7 @@ update_scoped_brief({ text, ownScopes: ["src/payments/index.ts"], expectedHash }
 全部数据均产自隔离真实 DeepSeek Harness 宿主、外部确定性评测器与独立复核（零挑样本），并配有 **1,223 / 1,223** 项全绿自动化测试。完整原始账本、失败样本与复现脚本见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/articles/assets/fig9-layers-contrast.png" alt="单人 vs 2 层 vs 3 层 vs 4 层在 Jinja 851 与 Cookiecutter 367 上的实测对比" width="88%" />
+  <img src="docs/articles/assets/fig9-layers-contrast.png" alt="单人 vs 2 层 vs 3 层 vs 4 层在 Jinja 851 与 Cookiecutter 367 上的实测对比" width="88%" />
 </p>
 
 ### A. 多层拓扑缩放实测（真实开源代码库从零重写与多仓修 Bug）
@@ -286,6 +280,8 @@ dsh plugin --profile desktop add dsh-role-team@0.7.0-rc.1
 # 中国大陆 npm 镜像加速
 npm_config_registry=https://registry.npmmirror.com dsh plugin add dsh-role-team@0.7.0-rc.1
 ```
+
+> **DSH 桌面端可视化安装**：侧栏打开 **插件 → 添加插件**，输入 `dsh-role-team@0.7.0-rc.1` 即可安装（中国大陆用户可直接在安装源中选择「中国大陆镜像源」`registry.npmmirror.com`；桌面端与 Web 端各自使用独立 profile）。
 
 <details>
 <summary>从本地源码隔离构建并试跑（零触碰你现有的 ~/.dsh）</summary>

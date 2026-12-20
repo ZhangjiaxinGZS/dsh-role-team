@@ -1,17 +1,18 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/icon.svg" alt="dsh-role-team" width="52" height="52" />
+  <img src="icon.svg" alt="dsh-role-team" width="52" height="52" />
   <h1>dsh-role-team</h1>
   <p><strong>Turn AI into a compounding local team of specialists: plain-text Markdown role memory &amp; a federated multi-root runtime, embedded natively in DeepSeek Harness.</strong></p>
   <p>
     <strong>English</strong> ·
-    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/blob/main/README.zh-CN.md">简体中文</a> ·
+    <a href="README.zh-CN.md">简体中文</a> ·
     <a href="#why-dsh-role-team">Why</a> ·
     <a href="#local-first-markdown-roles--human-gated-memory">Roles &amp; Memory</a> ·
     <a href="#federated-multi-root-runtime--live-workbench">Workbench</a> ·
     <a href="#under-the-hood-architecture--7-core-runtime-mechanisms">Architecture</a> ·
     <a href="#benchmarks--honest-scope">Benchmarks</a> ·
     <a href="#architectural-comparison">Comparison</a> ·
-    <a href="#quick-start--upgrade">Quick Start</a>
+    <a href="#quick-start--upgrade">Quick Start</a> ·
+    <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions">Discussions</a>
   </p>
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff" alt="npm version" /></a>
@@ -20,6 +21,7 @@
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="MIT License" /></a>
     <a href="https://dshfind.com/en/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=en" alt="Listed on dshfind" /></a>
+    <a href="https://awesome-dsh-plugin.com"><img src="https://awesome-dsh-plugin.com/badge.svg" alt="Awesome DSH Plugin" /></a>
   </p>
 </div>
 
@@ -28,9 +30,7 @@
 > - **13 flat agents (2 layers)**: spammed `115` peer messages and finished in **31.0 min**
 > - **13 layered agents (3 departments)**: cut peer chatter by **85%** (`17` messages) and passed **`851/851` in 19.9 min** — using **23.5% fewer raw tokens than solo**
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/workbench.png" alt="dsh-role-team multi-column federated workbench with live org tree and team panels" width="100%" />
-</p>
+![dsh-role-team multi-column federated workbench with live org tree and team panels](docs/assets/en/workbench.png)
 
 ```sh
 # Install into DeepSeek Harness (0.3.x) in 10 seconds — zero parallel runtimes, zero vector DBs
@@ -94,9 +94,7 @@ scope: role_long_term
 - **On-demand recall, zero bloat tax**: In a 400-card benchmark, specialists loaded only **12.7%** of cards on average, cutting prompt memory cost by **80%–83%**.
 - **Humans decide *what* survives; the model drafts the Diff**: Execution turns never silently mutate long-term memory. After a task, coach the role 1-on-1 in plain language ("keep the idempotency rule; drop today's migration workaround"), review a crisp **line-by-line Diff**, and approve. On the same memory-poisoning suite, compliance jumped from **0/6 → 6/6**.
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/role-library.png" alt="Plain-text Markdown role library and 1-on-1 coaching diff review" width="100%" />
-</p>
+![Plain-text Markdown role library and 1-on-1 coaching diff review](docs/assets/en/role-library.png)
 
 ---
 
@@ -122,9 +120,7 @@ Every seat executes as a peer-equal native DeepSeek Harness root session—zero 
 - **One-click logical seat rotation** — Archive a noisy seat's history and boot a clean next generation seeded only with its long-term role memory, handoff notes, and active delegations.
 - **Ad-hoc Temp seats promoted in place** — Spin up a temporary specialist mid-project without polluting your role library; click **Promote to Role** if it earns reuse (cross-project compliance **`0/9 → 9/9`**).
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/org-tree.png" alt="Visual multi-layer organization tree editor with live reparenting and team panels" width="100%" />
-</p>
+![Visual multi-layer organization tree editor with live reparenting and team panels](docs/assets/en/org-tree.png)
 
 ---
 
@@ -132,9 +128,7 @@ Every seat executes as a peer-equal native DeepSeek Harness root session—zero 
 
 In `dsh-role-team`, 13 concurrent agents do **not** coordinate through unstructured chat. All delegation, write-scope accounting, fan-in settlement, brief propagation, compaction recovery, and live role upgrades are governed by a **host-persisted control-plane state machine** inside DeepSeek Harness.
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/architecture.png" alt="dsh-role-team federated multi-root runtime architecture embedded natively in DeepSeek Harness" width="100%" />
-</p>
+![dsh-role-team federated multi-root runtime architecture embedded natively in DeepSeek Harness](docs/assets/en/architecture.png)
 
 Models interact with a minimal surface of structured host primitives while the runtime enforces every invariant underneath:
 
@@ -267,6 +261,8 @@ dsh plugin --profile desktop add dsh-role-team@0.7.0-rc.1
 # Mainland China registry mirror
 npm_config_registry=https://registry.npmmirror.com dsh plugin add dsh-role-team@0.7.0-rc.1
 ```
+
+> **DSH Desktop UI install**: Open **Plugins → Add plugin**, enter `dsh-role-team@0.7.0-rc.1`, and confirm (users in Mainland China can switch the registry source to `registry.npmmirror.com`; Desktop and Web maintain separate profiles).
 
 <details>
 <summary>Build and test from a local checkout (isolated loopback profile, zero touch to ~/.dsh)</summary>
