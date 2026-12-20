@@ -1290,13 +1290,6 @@ function MemberTree(props: LiveMemberTreeProps) {
           <header>
             <strong>{t('members')}</strong>
             {props.active && <small className="rt-live-drag-hint">{t('liveTreeDragHint')}</small>}
-            {props.active && !props.mobile && props.onOpenEditor && (
-              <button type="button" disabled={!!draft || action.busy} onClick={() => {
-                clearTimer()
-                expand(false)
-                props.onOpenEditor?.()
-              }}>{t('orgTreeFullPreview')}</button>
-            )}
             {props.active && !props.mobile && undo && (
               <button type="button" disabled={!!draft || unavailable} onClick={() => {
                 if (busy) return showBusyNotice()

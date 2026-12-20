@@ -3270,7 +3270,7 @@ it('copies the chosen profile upgrade command and clears its feedback when the m
   } finally { vi.useRealTimers() }
 })
 
-it('offers team review chips only in coaching inputs and replays them distinctly from session references', async () => {
+it('offers team review chips in coaching and team workbench inputs while excluding ordinary sessions', async () => {
   const { reviewTeamSource, reviewRule, registerReviewMentions } = await import('../src/client/roles/ReviewMentions.js')
   const title = 'Ops [QA] \\ A dsh-session: migration'
   const call = vi.fn().mockResolvedValue([{ runId: 'run-1', title, status: 'archived', includesRole: true, memberCount: 2, memberNames: ['Writer', 'Ops'] }])
@@ -3278,12 +3278,22 @@ it('offers team review chips only in coaching inputs and replays them distinctly
   const source = reviewTeamSource(call as Ui['call'], t)
   const session = { sessionId: 'rt-training-fixture' as SessionReference['sessionId'] }
   const req = { signal: new AbortController().signal, query: 'writer', position: 'inline' as const, drilled: false }
-  for (const id of ['rt-root-x', 'rt-child-x', 'ordinary']) expect(await source.candidates({ sessionId: id as typeof session.sessionId }, req)).toEqual([])
+  expect(await source.candidates({ sessionId: 'ordinary' as typeof session.sessionId }, req)).toEqual([])
   expect(call).not.toHaveBeenCalled()
+  for (const id of ['rt-root-x', 'rt-child-x', 'rt-training-fixture']) {
+    const [candidate] = await source.candidates({ sessionId: id as typeof session.sessionId }, req)
+    expect(candidate).toMatchObject({ section: 'Teams', name: title })
+  }
   const [row] = await source.candidates(session, req)
   expect(row).toMatchObject({ section: 'Teams', description: '2 members · Includes this role · All seats read-only · Archived · Writer, Ops' })
   const picked = await source.onPick({ candidate: row, session, action: 'pick', via: 'menu', position: 'inline', span: { start: 0, end: 1, draftRev: 2 } })
   expect(picked).toMatchObject({ insert: { source: 'role-team-review', label: 'Team · ' + title, ref: row.value } })
+  const pickedTeam = await source.onPick({
+    candidate: row,
+    session: { sessionId: 'rt-root-x' as SessionReference['sessionId'] },
+    action: 'pick', via: 'menu', position: 'inline', span: { start: 0, end: 1, draftRev: 2 },
+  })
+  expect(pickedTeam).toMatchObject({ insert: { source: 'role-team-review', label: 'Team · ' + title, ref: row.value } })
   const raw = await source.codec!.serialize(row.value!, req.signal)
   for (const other of ['@[peer](role-team:run-1/seat)', '@[chat](dsh-session:ABC)', '@[file](file:path)'])
     expect(reviewRule.match(other, 0, { read: () => undefined })).toBeUndefined()
@@ -3295,6 +3305,8 @@ it('offers team review chips only in coaching inputs and replays them distinctly
     slots: { inject: (_: string, fn: () => void) => fn(), register } } as unknown as Context, call as Ui['call'], t)
   const Chip = register.mock.calls[0][1]
   const view = render(<Chip node={match} raw={raw} {...session} />)
+  expect(view.container.querySelector('.rt-team-mention')?.textContent).toBe('Team · ' + title)
+  view.rerender(<Chip node={match} raw={raw} sessionId="rt-root-x" />)
   expect(view.container.querySelector('.rt-team-mention')?.textContent).toBe('Team · ' + title)
   view.rerender(<Chip node={match} raw={raw} sessionId="ordinary" />)
   expect(view.container.textContent).toBe(raw)

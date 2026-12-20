@@ -22,6 +22,7 @@ import { isolate, readToolRegistry, workspacePath } from '../isolation/index.js'
 import { digest } from '../role-store/markdown.js'
 import type { TeamRuntime } from '../team-runtime/index.js'
 import { installMemoryLayering } from '../team-runtime/memory-layering.js'
+import { installSeatTeamReview } from '../training/team-review.js'
 import { FederationCoordinator } from './coordinator.js'
 import { FederationMetadataStore, type FederationMetadata } from './meta.js'
 import { FederationStore } from './store.js'
@@ -1072,6 +1073,13 @@ export class FederationRuntime implements FederatedRuntimeView {
         })
         isolate(agent, this.team.roles.root, active, locale, seen.size ? 'member' : undefined, scope)
         if (seen.size) return
+        await installSeatTeamReview(this.team, agent, {
+          sessionId: id,
+          runId,
+          roleId: seat.roleId,
+          locale,
+          active,
+        }, scope)
         // Catch up a cold member when the host opens its current session naturally.
         if (seat.parentSeatId !== null && seat.currentSessionId === id && active())
           this.writeLiveTitle(agent, this.seatTitle(runId, seat.displayName))

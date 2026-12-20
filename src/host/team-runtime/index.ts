@@ -13,6 +13,7 @@ import { RoleStore } from '../role-store/index.js'
 import { generationKey, type Index } from '../storage/index.js'
 import { isolate, workspacePath, installRolePrompt } from '../isolation/index.js'
 import { TrainingRuntime } from '../training/index.js'
+import { installSeatTeamReview } from '../training/team-review.js'
 import { replaceSeat } from '../seat-reset/index.js'
 import { NativeTeam } from './native.js'
 
@@ -960,6 +961,13 @@ export class TeamRuntime {
         { prepend: true },
       )
       isolate(agent, this.roles.root, active, run.locale, seat.parentSeatId ? 'member' : 'leader', scope)
+      await installSeatTeamReview(this, agent, {
+        sessionId: seat.currentSessionId,
+        runId: seat.runId,
+        roleId: seat.roleId,
+        locale: run.locale ?? 'zh',
+        active,
+      }, scope)
       if (!seat.parentSeatId) {
         installAddMember(this, scope, agent, run)
         installRetryReminder(scope, agent, () => {

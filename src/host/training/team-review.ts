@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { JsonSchemaNode } from '@deepseek-ai/dsh-tools'
+import type { JsonSchemaNode, ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type RemoteAccess from '@deepseek-ai/dsh-api-remote-access'
@@ -10,6 +10,7 @@ import type { FederatedRuntimeView, FederatedTeamSnapshot } from '../federation/
 import { nextReviewMention } from '../../shared/review-mention.js'
 import { isHumanInputSource, isTranscriptMessageSource } from '../../shared/message-taxonomy.js'
 import type { IndexRecord } from '../../shared/index.js'
+import { registerSeatTool } from '../isolation/index.js'
 import type { TeamRuntime } from '../team-runtime/index.js'
 
 type Training = IndexRecord<'training_sessions'>
@@ -86,15 +87,44 @@ function canRead(team: TeamRuntime, review: ReviewTeam | undefined, principal?: 
   return mayReadSessions(team, principal, sessions)
 }
 
+function findSeatRunId(team: TeamRuntime, sessionId: string): string | undefined {
+  const federated = team.federation?.listTeams() ?? []
+  for (const snapshot of federated) {
+    if (
+      snapshot.seats.some(s => s.currentSessionId === sessionId) ||
+      snapshot.generations.some(g => g.sessionId === sessionId)
+    ) {
+      return snapshot.run.runId
+    }
+  }
+  const seat = team.index.seats.list().find(s => s.currentSessionId === sessionId)
+  if (seat) return seat.runId
+  const gen = team.index.generations.list().find(g => g.sessionId === sessionId)
+  if (gen) return team.index.seats.get(gen.seatId)?.runId
+  return team.index.runs.list().find(r => r.rootSessionId === sessionId)?.runId
+}
+
 export async function reviewTeams(team: TeamRuntime, sessionId: string, principal?: Principal) {
   if (principal && !mayReadSessions(team, principal, new Set([sessionId]))) return []
-  const row = team.training.current().find(r => r.sessionId === sessionId)
-  if (!row || !sessionId.startsWith('rt-training-')) return []
+  let roleId: string | undefined
+  let excludeRunId: string | undefined
+  if (sessionId.startsWith('rt-training-')) {
+    const row = team.training.current().find(r => r.sessionId === sessionId)
+    if (!row) return []
+    roleId = row.roleId
+  } else if (/^rt-(root|child)-/.test(sessionId)) {
+    excludeRunId = findSeatRunId(team, sessionId)
+    if (!excludeRunId) return []
+  } else {
+    return []
+  }
   const view = team.federation
   const federated = view?.listTeams().map(s => federatedReview(view, s)) ?? []
   const ids = new Set(federated.map(t => t.run.runId))
   const native = team.index.runs.list().filter(r => !ids.has(r.runId)).map(r => nativeReview(team, r.runId))
-  const runs = [...native, ...federated].filter(t => canRead(team, t, principal))
+  const runs = [...native, ...federated].filter(
+    (t): t is ReviewTeam => canRead(team, t, principal) && (!excludeRunId || t.run.runId !== excludeRunId),
+  )
   if (!runs.length) return []
   // The picker uses activity summaries only and never opens transcripts.
   const { items } = await team.native.ctx.sessionController.list({}, new AbortController().signal)
@@ -106,7 +136,7 @@ export async function reviewTeams(team: TeamRuntime, sessionId: string, principa
       g.createdAt ? Date.parse(g.createdAt) : 0, g.archivedAt ? Date.parse(g.archivedAt) : 0)
     const listed = run.status === 'archived' ? seats : seats.filter(s => s.status !== 'archived')
     return { updated, runId: run.runId, title: run.title, status: run.status === 'archived' ? 'archived' as const : 'active' as const,
-      includesRole: seats.some(s => s.roleId === row.roleId) || generations.some(g => g.roleId === row.roleId),
+      includesRole: !!roleId && (seats.some(s => s.roleId === roleId) || generations.some(g => g.roleId === roleId)),
       memberCount: listed.length, memberNames: listed.map(s => s.displayName) }
   }).sort((a, b) => Number(b.includesRole) - Number(a.includesRole) || b.updated - a.updated || a.runId.localeCompare(b.runId))
     .map(({ updated, ...candidate }) => candidate)
@@ -260,9 +290,23 @@ async function overview(team: TeamRuntime, review: ReviewTeam, roleId: string, t
   return { ...result, ...(tasks.size && { taskBoard: { total: tasks.size, tasks: [...tasks.values()].slice(0, 20) } }) }
 }
 
-export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Training, scope: Context = agent.ctx) {
-  // Seat mentions pin the source session, even if this training is reopened
-  // after a reset. A bare team mention authorizes team-wide review.
+interface ReviewInstallOptions {
+  sessionId: string
+  roleId: string
+  locale?: 'zh' | 'en'
+  excludeRunId?: string
+  isAuthorized: () => boolean
+  conditional?: boolean
+}
+
+async function installReviewTools(
+  team: TeamRuntime,
+  agent: Agent,
+  opts: ReviewInstallOptions,
+  scope: Context = agent.ctx,
+) {
+  // Seat mentions pin the source session, even if this session is reopened
+  // after a reset. A bare team mention authorizes team-wide read-only review.
   const grants = new Map<string, { principal?: Principal; all: boolean; sessions: Map<string, ReviewGeneration>; last?: ReviewGeneration }>()
   function observe(e: SessionEvent) {
     if (e.type !== 'user/message' || e.surfaceOp !== 'append' || e.sourceEventSeqs?.length) return
@@ -272,6 +316,7 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
     for (const block of e.data.content) if (block.type === 'text') {
       let from = 0
       for (let m; (m = nextReviewMention(block.text, from)); from = m.end) {
+        if (opts.excludeRunId && m.runId === opts.excludeRunId) continue
         const review = reviewTeam(team, m.runId)
         if (canRead(team, review, source.principal)) {
           const prior = grants.get(m.runId)
@@ -296,15 +341,17 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
   }
   scope.on('session/event', (session, e) => { if (session === agent.session && session.isOwnSeq(e.seq)) observe(e) })
   if (agent.session.firstLiveSeq > agent.session.inheritedEventCount) {
-    await withEvents(team, row.sessionId, (events, start) => {
+    await withEvents(team, opts.sessionId, (events, start) => {
       for (let i = start; i < events.length; i++) observe(events[i])
     })
   }
-  const english = row.locale === 'en'
+  const english = opts.locale === 'en'
   for (const name of ['inspect_team_overview', 'read_team_transcript'] as const) {
     const overviewTool = name === 'inspect_team_overview'
-    scope.tools.register({ name,
-      description: overviewTool ? 'Inspect all seats, generations, tasks and the brief in a team explicitly mentioned by the user (read only). Federated teams also return the team charter and scoped briefs by supervisor. Supply seatId or sessionId to identify the reviewed seat when a role is shared.'
+    const def: ToolDefinition = {
+      name,
+      description: overviewTool
+        ? 'Inspect all seats, generations, tasks and the brief in a team explicitly mentioned by the user (read only). Federated teams also return the team charter and scoped briefs by supervisor. Supply seatId or sessionId to identify the reviewed seat when a role is shared.'
         : 'Read a page of conversation from one seat in a team explicitly mentioned by the user. Seat mentions authorize only the referenced sessions. Defaults to the referenced seat or the team leader for a whole-team mention. Supply generation for authorized history; fromTurn is 1-based, limit is 1–15. Pass tail: true (without fromTurn) to read the most recent limit turns directly.',
       parameters: { ...z.toJSONSchema(overviewTool ? overviewInput : transcriptInput) },
       output: { schema: overviewTool ? overviewOutput : transcriptOutput, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
@@ -313,18 +360,17 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
         const input = overviewTool ? overviewInput.parse(args) : transcriptInput.parse(args)
         const { runId, seatId } = input
         const grant = grants.get(runId)
-        const authorized = exec.agent === agent && !!grant
-          && team.training.current(row.roleId).some(r => r.trainingId === row.trainingId)
+        const authorized = exec.agent === agent && !!grant && opts.isAuthorized()
         const review = authorized ? reviewTeam(team, runId) : undefined
         if (!grant || !canRead(team, review, grant.principal))
-          throw new Error(english ? 'Team review access denied. Mention this team with @ in this coaching chat.' : '无权读取该团队。请先在当前培养对话中用 @ 引用该团队。')
+          throw new Error(english ? 'Team review access denied. Mention this team with @ in this chat first.' : '无权读取该团队。请先在当前对话中用 @ 引用该团队。')
         const sessionId = 'sessionId' in input ? input.sessionId : undefined
         const specific = sessionId ? grant.sessions.get(sessionId)
           : seatId ? [...grant.sessions.values()].findLast(g => g.seatId === seatId) : grant.last
         const denied = () => new Error(english ? 'Seat review access denied. Mention this seat or the whole team first.'
           : '无权复盘该席位或代次。请先引用相应席位或整个团队。')
         if (!grant.all && (!specific || (seatId && seatId !== specific.seatId))) throw denied()
-        if (overviewTool) return overview(team, review, row.roleId, {
+        if (overviewTool) return overview(team, review, opts.roleId, {
           seatId: seatId ?? specific?.seatId, sessionId: sessionId ?? (grant.all ? undefined : specific?.sessionId),
         }, exec.signal)
         const { fromTurn, limit = 5, tail = false, generation: requestedGeneration } = transcriptInput.parse(args)
@@ -338,7 +384,12 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
         return withEvents(team, history.sessionId, (events, start) =>
           transcript(events, start, fromTurn, limit, seat.seatId, generation, tail), exec.signal)
       },
-    })
+    }
+    if (opts.conditional) {
+      registerSeatTool(scope, agent, def, () => opts.isAuthorized() && grants.size > 0)
+    } else {
+      scope.tools.register(def)
+    }
   }
   return () => {
     const teams = [...grants].flatMap(([id, { principal }]) => {
@@ -348,4 +399,29 @@ export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Tr
     return teams.length ? (english ? 'Teams authorized for read-only review' : '已授权只读复盘的团队') + ': ' + teams.join(', ')
       + (english ? '. Use inspect_team_overview then read_team_transcript to verify reusable lessons.' : '。按需用 inspect_team_overview、read_team_transcript 核对证据，再沉淀可复用经验。') : ''
   }
+}
+
+export async function installTeamReview(team: TeamRuntime, agent: Agent, row: Training, scope: Context = agent.ctx) {
+  return installReviewTools(team, agent, {
+    sessionId: row.sessionId,
+    roleId: row.roleId,
+    locale: row.locale,
+    isAuthorized: () => team.training.current(row.roleId).some(r => r.trainingId === row.trainingId),
+  }, scope)
+}
+
+export async function installSeatTeamReview(
+  team: TeamRuntime,
+  agent: Agent,
+  opts: { sessionId: string; runId: string; roleId?: string | null; locale: 'zh' | 'en'; active: () => boolean },
+  scope: Context = agent.ctx,
+) {
+  return installReviewTools(team, agent, {
+    sessionId: opts.sessionId,
+    roleId: opts.roleId ?? '',
+    locale: opts.locale,
+    excludeRunId: opts.runId,
+    isAuthorized: opts.active,
+    conditional: true,
+  }, scope)
 }

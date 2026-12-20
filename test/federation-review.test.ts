@@ -21,7 +21,7 @@ import { FederationStore, federationDomain } from '../src/host/federation/store.
 import { TeamTaskStore } from '../src/host/federation/tasks.js'
 import { applyTopology } from '../src/host/federation/topology.js'
 import type { FederatedSeatGeneration, FederatedTeamSnapshot } from '../src/host/federation/types.js'
-import { installTeamReview, reviewTeams } from '../src/host/training/team-review.js'
+import { installSeatTeamReview, installTeamReview, reviewTeams } from '../src/host/training/team-review.js'
 import type { TeamRuntime } from '../src/host/team-runtime/index.js'
 import { TrainingRuntime } from '../src/host/training/index.js'
 import { repository, teamDomain } from '../src/host/storage/index.js'
@@ -357,4 +357,62 @@ it('replays a pre-reset mention against its original generation without granting
   review.mention(runId, true, ' (seatId: A)', Date.parse(timestamp) - 1)
   expect(await review.transcript()).toMatchObject({ seatId: 'A', generation: 1 })
   await expect(review.transcript({ generation: 2 })).rejects.toThrow('access denied')
+})
+
+it('allows team workbench seats to @mention and read other teams only after explicit human mention', async () => {
+  const { team } = fixture()
+  const seatSessionId = 'rt-root-' + session('A', 2)
+  // Bind seat A generation 2 to a real rt-root-* session id for reviewTeams resolution.
+  const snap = team.federation!.getTeam(runId)!
+  snap.seats.find(s => s.seatId === 'A')!.currentSessionId = seatSessionId
+  snap.generations.find(g => g.seatId === 'A' && g.generation === 2)!.sessionId = seatSessionId
+
+  // Team seat picker lists other teams (legacy 'native') and excludes self ('federated').
+  const candidates = await reviewTeams(team, seatSessionId)
+  expect(candidates.map(c => c.runId)).toEqual(['native'])
+
+  // Mount conditional seat review tools on a real agent scope.
+  await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
+  const host = await mountAgentLoopTestHarness(ctx)
+  const agent = await host.create(SessionId(seatSessionId), {}, { cwd: root })
+  await installSeatTeamReview(team, agent, {
+    sessionId: seatSessionId,
+    runId,
+    roleId: mine,
+    locale: 'zh',
+    active: () => true,
+  }, agent.ctx)
+
+  // Before human mention: zero review tools exposed to the seat.
+  expect(agent.ctx.tools.get('inspect_team_overview', agent)).toBeUndefined()
+  expect(agent.ctx.tools.get('read_team_transcript', agent)).toBeUndefined()
+
+  // Synthetic non-human mention (no rpcId) must NOT grant access.
+  agent.session.append('user/message', createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: reviewMention('Legacy', 'native') }],
+  }), { surfaceOp: 'append' })
+  expect(agent.ctx.tools.get('inspect_team_overview', agent)).toBeUndefined()
+
+  // Explicit human-admitted mention unlocks read-only tools for the referenced team only.
+  agent.session.append('user/message', createUserMessage({
+    source: { kind: 'user', rpcId: 'rpc-team-transfer' as SessionRequestId },
+    content: [{ type: 'text', text: '把 ' + reviewMention('Legacy', 'native') + ' 的进度转过来' }],
+  }), { surfaceOp: 'append' })
+  const overviewTool = agent.ctx.tools.get('inspect_team_overview', agent)
+  const transcriptTool = agent.ctx.tools.get('read_team_transcript', agent)
+  expect(overviewTool).toBeTruthy()
+  expect(transcriptTool).toBeTruthy()
+
+  const exec = { agent, signal: new AbortController().signal } as any
+  expect(await overviewTool!.execute({ runId: 'native' }, exec)).toMatchObject({
+    runId: 'native',
+    title: 'Legacy',
+    brief: 'Legacy brief',
+  })
+  expect(await transcriptTool!.execute({ runId: 'native', tail: true, limit: 2 }, exec)).toMatchObject({
+    turns: [{ text: 'user: Legacy notes' }],
+  })
+  // Self or unmentioned teams remain denied.
+  await expect(overviewTool!.execute({ runId }, exec)).rejects.toThrow('无权读取该团队')
 })
