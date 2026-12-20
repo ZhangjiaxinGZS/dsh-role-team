@@ -196,6 +196,7 @@ npm run build
 </p>
 
 - **English README**: [README.md](README.md)
+- **深入长文（上下篇）**：[上篇 · 为什么用角色记忆和多层组织，而不是给单 Agent 堆 Skill](docs/articles/01-roles-memory-and-layers.zh-CN.md) · [下篇 · 支撑 13 个 AI 同工作区并行的五套底层机制](docs/articles/02-runtime-mechanisms-under-the-hood.zh-CN.md)
 - **新手教程与角色范例**：[10 分钟对话养成教程 & 5 人研发 Starter 角色包](examples/starter-roles/README.md)
 - **实测数据与复现**：[完整实测报告](docs/BENCHMARKS.md) · [评测协议](docs/EVALUATION.md) · [复现指南](benchmarks/README.md)
 - **深入设计与接口**：[架构设计总纲](docs/DESIGN.md) · [协作原则与铁律](docs/FEDERATION-IRON-LAWS.md) · [多层协作理论](docs/FEDERATION-COLLABORATION-THEORY.md) · [临时角色设计](docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md) · [Host 运行时与 RPC 接口](docs/HOST-API.md)
