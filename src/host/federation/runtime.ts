@@ -13,7 +13,8 @@ import type {
 } from '@deepseek-ai/dsh-schedule/client'
 import { federationMethods } from '../../shared/federation-rpc.js'
 import type { Input } from '../../shared/runtime.js'
-import type { IndexRecord, LeaderPolicy, ModelChoice } from '../../shared/index.js'
+import type { IndexRecord, LeaderPolicy, ModelChoice, Snapshot } from '../../shared/index.js'
+import { snapshotContentFingerprint } from '../../shared/role-delta.js'
 import { isDirectNoticeSource } from '../../shared/message-taxonomy.js'
 import { inferScheduleScope, type ScheduleRow, type Timing } from '../../shared/schedules.js'
 import { FederationError, type FederatedSeat, type TopologyDraft } from '../../shared/federation.js'
@@ -182,6 +183,7 @@ export class FederationRuntime implements FederatedRuntimeView {
   private readonly root: string
   private readonly mounts = new Map<string, Fiber>()
   private readonly modelWrites = new Map<string, Promise<void>>()
+  private readonly roleSyncWrites = new Map<string, Promise<void>>()
   private readonly permissionWrites = new Set<Promise<void>>()
   private readonly leaderArchives = new Map<string, Promise<void>>()
   private readonly initializingPermissions = new Set<string>()
@@ -230,6 +232,7 @@ export class FederationRuntime implements FederatedRuntimeView {
       listSchedules: id => this.coordinator.schedules.list(id),
       isArchived: id => this.team.native.isArchived(id),
       isRunArchived: id => this.metadata.get(id)?.meta.status === 'archived',
+      localeOf: id => this.metadata.get(id)?.meta.locale,
       listBriefs: id => this.coordinator.briefs.list(id),
       onReconcileError: error => this.ctx.logger.warn(String(error)),
       // PTC roots only expose run_code. Never substitute a same-named root tool.
@@ -276,7 +279,7 @@ export class FederationRuntime implements FederatedRuntimeView {
       run,
       seats,
       meta: structuredClone(meta),
-      generations: doc.generations.map(({ handoff: _, roleSnapshotHash: __, memoryIds: ___, ...g }) => ({ ...g })),
+      generations: doc.generations.map(({ baseRoleRev: ____, handoff: _, roleSnapshotHash: __, memoryIds: ___, ...g }) => ({ ...g })),
     }
   }
   listTeams() {
@@ -472,6 +475,7 @@ export class FederationRuntime implements FederatedRuntimeView {
             sessionId: id,
             generation,
             roleId,
+            baseRoleRev: cfg.adoptedRoleRev,
             adoptedRoleRev: cfg.adoptedRoleRev,
             createdAt: now(),
             archivedAt: null,
@@ -1074,9 +1078,18 @@ export class FederationRuntime implements FederatedRuntimeView {
         const gen = this.meta(runId).generations.find((g) => g.sessionId === id)
         if (!gen) throw new Error('Missing federation generation')
         const config = this.meta(runId).configs.find((c) => c.seatId === seat.seatId)!
-        const snapshot = seat.roleId
-          ? await this.team.snapshot(seat.roleId, config.adoptedRoleRev)
-          : { role: { meta: { id: seat.seatId, name: seat.displayName }, body: '' }, memories: [] }
+        const baseRoleRev = gen.baseRoleRev ?? gen.adoptedRoleRev
+        const baseSnapshot = seat.roleId
+          ? await this.team.snapshot(seat.roleId, baseRoleRev)
+          : undefined
+        const staticSnapshot = baseSnapshot ?? {
+          role: { meta: { id: seat.seatId, name: seat.displayName }, body: '' },
+          memories: [],
+        }
+        const baseMemoryHashes = baseSnapshot ? snapshotContentFingerprint(baseSnapshot).memoryHashes : undefined
+        const latestPublished = (): Snapshot | undefined =>
+          seat.roleId ? this.team.roles.published(seat.roleId) ?? baseSnapshot : undefined
+        const latestSnapshot = () => latestPublished() ?? staticSnapshot
         if (active()) {
           const session = agent.session
           const presets = this.ctx.get('permissionPresets')
@@ -1133,7 +1146,17 @@ export class FederationRuntime implements FederatedRuntimeView {
           // Recover a selection that reached the session log before its metadata write.
           if (selection) await this.rememberModel(seat, id, selection)
         }
-        const memory = installMemoryLayering(agent, () => snapshot, locale, scope)
+        const memory = installMemoryLayering(
+          agent,
+          latestSnapshot,
+          locale,
+          scope,
+          baseSnapshot ? {
+            baseSnapshot: () => staticSnapshot,
+            baseMemoryHashes: () => baseMemoryHashes,
+            revisionOf: () => latestPublished()?.publishedRevision,
+          } : undefined,
+        )
         scope.systemPrompt.context({
           name: 'role-team-memory',
           order: 0,
@@ -1162,6 +1185,7 @@ export class FederationRuntime implements FederatedRuntimeView {
             delegations: {
               activeOf: parent => this.settlement.activeDelegationsOf(runId, parent),
               onChanged: listener => this.settlement.onDelegationsChanged(listener),
+              onStragglerCheckpoint: listener => this.settlement.onStragglerCheckpoint(listener),
             },
             quiescence: {
               snapshot: (parent, signal, watch) => this.quiescenceSnapshot(parent, signal, watch),
@@ -1182,7 +1206,7 @@ export class FederationRuntime implements FederatedRuntimeView {
           agent,
           runId,
           seat.seatId,
-          snapshot,
+          staticSnapshot,
           locale,
           this.store,
           this.coordinator.briefs,
@@ -1207,6 +1231,29 @@ export class FederationRuntime implements FederatedRuntimeView {
               isReportableSchedule: async scheduleIds => (await this.coordinator.schedules.list(runId)).some(row =>
                 row.reportToParent && row.ownerSeatId === caller.seatId && scheduleIds.includes(row.scheduleId)),
             }),
+            roleUpgradeState: baseSnapshot && seat.roleId ? async () => {
+              const roleId = seat.roleId!
+              let latest = this.team.roles.published(roleId)
+              if (!latest) {
+                try { latest = await this.team.latest(roleId) } catch { latest = baseSnapshot }
+              }
+              memory.refresh()
+              return {
+                base: baseSnapshot,
+                latest,
+                snapshotAt: async (rev: number) => {
+                  if (rev === baseSnapshot.publishedRevision) return baseSnapshot
+                  if (rev === latest.publishedRevision) return latest
+                  try { return await this.team.snapshot(roleId, rev) } catch { return undefined }
+                },
+              }
+            } : undefined,
+            onRoleUpgradeCommitted: baseSnapshot && seat.roleId ? (revision: number) => {
+              void this.syncAdoptedRole(seat, id, revision).catch(e => this.ctx.logger.warn(String(e)))
+            } : undefined,
+            onRoleUpgradeAligned: baseSnapshot && seat.roleId ? (revision: number) => {
+              void this.syncAdoptedRole(seat, id, revision).catch(e => this.ctx.logger.warn(String(e)))
+            } : undefined,
           },
         )
         // Subscribe before returning the agent without blocking cold delivery on replay of this run.
@@ -1246,8 +1293,9 @@ export class FederationRuntime implements FederatedRuntimeView {
     await Promise.allSettled(this.leaderArchives.values())
     const mounts = await Promise.allSettled([...this.mounts.values()].map((f) => f.dispose()))
     this.mounts.clear()
-    await this.settlement.flush()
+    await this.settlement.dispose()
     await Promise.allSettled(this.modelWrites.values())
+    await Promise.allSettled(this.roleSyncWrites.values())
     await Promise.allSettled(this.permissionWrites)
     this.changes.removeAllListeners()
     const failures = mounts.filter(result => result.status === 'rejected')
@@ -1300,6 +1348,48 @@ export class FederationRuntime implements FederatedRuntimeView {
       return this.legacySeat(s)
     })
   }
+  private syncAdoptedRole(seat: FederatedSeat, sessionId: string, revision: number) {
+    const { runId, seatId, roleId } = seat
+    if (!roleId) return Promise.resolve()
+    const active = () => !this.disposed && this.store.read(runId).seats.some(s =>
+      s.seatId === seatId && s.currentSessionId === sessionId && s.status === 'active')
+    const write = (this.roleSyncWrites.get(seatId) ?? Promise.resolve()).catch(() => {}).then(async () => {
+      const doc = this.metadata.get(runId)
+      if (!doc || doc.deleted || doc.meta.status !== 'active' || !active()) return
+      const cfg = doc.configs.find(c => c.seatId === seatId)
+      const gen = doc.generations.find(g => g.sessionId === sessionId)
+      if (!cfg || !gen) return
+      const published = this.team.roles.published(roleId)
+      const snap = published?.publishedRevision === revision
+        ? published
+        : await this.team.snapshot(roleId, revision)
+      const memoryIds = snap.memories.map(m => m.meta.id)
+      if (cfg.adoptedRoleRev === revision && cfg.pendingRoleRev === null &&
+        gen.adoptedRoleRev === revision && gen.roleSnapshotHash === snap.sourceHash &&
+        gen.memoryIds.length === memoryIds.length && gen.memoryIds.every((id, i) => id === memoryIds[i])) return
+      let changed = false
+      await this.metadata.edit(runId, draft => {
+        if (draft.deleted || draft.meta.status !== 'active' || !active()) return
+        const c = draft.configs.find(row => row.seatId === seatId)
+        const g = draft.generations.find(row => row.sessionId === sessionId)
+        if (!c || !g) return
+        c.adoptedRoleRev = revision
+        c.pendingRoleRev = null
+        g.baseRoleRev ??= g.adoptedRoleRev
+        g.adoptedRoleRev = revision
+        g.roleSnapshotHash = snap.sourceHash
+        g.memoryIds = memoryIds
+        changed = true
+      })
+      if (changed) this.emit('topology', runId)
+    })
+    this.roleSyncWrites.set(seatId, write)
+    const forget = () => {
+      if (this.roleSyncWrites.get(seatId) === write) this.roleSyncWrites.delete(seatId)
+    }
+    void write.then(forget, forget)
+    return write
+  }
   async version(x: Input<'versionDecision'>) {
     const s = this.findSeat(x.seatId) ?? unavailable()
     return this.ordered(s.runId, async () => {
@@ -1314,6 +1404,7 @@ export class FederationRuntime implements FederatedRuntimeView {
           c.adoptedRoleRev = x.revision
           const g = d.generations.find((g) => g.sessionId === s.currentSessionId)
           if (g) {
+            g.baseRoleRev ??= g.adoptedRoleRev
             g.adoptedRoleRev = x.revision
             g.roleSnapshotHash = snapshot.sourceHash
             g.memoryIds = snapshot.memories.map((m) => m.meta.id)
@@ -1333,9 +1424,20 @@ export class FederationRuntime implements FederatedRuntimeView {
         throw new FederationError('TOPOLOGY_REVISION_CONFLICT')
       this.idle(x.runId)
       await this.refreshScheduleBindings(x.runId)
+      let latestPublished: Snapshot | undefined
+      if (old.roleId) {
+        try { latestPublished = await this.team.latest(old.roleId) } catch {
+          latestPublished = this.team.roles.published(old.roleId)
+        }
+      }
       // Persist the note before the coordinator reserves a new session. Replay then restores the same note.
       await this.metadata.edit(x.runId, (d) => {
-        d.configs.find((c) => c.seatId === x.seatId)!.pendingHandoff = {
+        const cfg = d.configs.find((c) => c.seatId === x.seatId)!
+        if (latestPublished) {
+          cfg.adoptedRoleRev = latestPublished.publishedRevision
+          cfg.pendingRoleRev = null
+        }
+        cfg.pendingHandoff = {
           generation: x.expectedGeneration + 1,
           text: x.handoff,
         }

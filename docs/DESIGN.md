@@ -159,7 +159,7 @@ createdAt: "2026-11-22T01:42:00+08:00"
 
 ### 2.5 运行中“清空成员上下文并重注记忆”原子状态机
 
-针对 DSH `0.2.2-rc.5` 原生无“同会话原地清空历史”接口的现实，通过**逻辑席位换代（Seat Generation）**实现：
+针对 DSH `0.2.2-rc.5` 原生无“同会话原地清空历史”接口的现实，通过**逻辑席位换代**（Seat Generation）实现：
 
 1. **前置检查与锁定**：将 `team_seats.status` 置为 `resetting`（校验 `generation` 防并发重复点击），暂停该席位的新消息投递；若目标为带活跃下属的子队长，弹窗提示需连同其子树一并换代。
 2. **停止并归档旧代**：调用 `workspaceRegistry.archiveSession(oldSessionId, { stopActivity: true })` 并等待旧代完全静止（旧对话日志完整保留，可在 UI 历史下拉中只读回看）。
@@ -193,7 +193,7 @@ createdAt: "2026-11-22T01:42:00+08:00"
    - **`notice` 与非末份结算缓冲**：保持 `inject`（`running` 静默附着下一 `step`，`idle` 拒发 `notice` 返回 `recipient_idle`）。
 2. **公理 ② · 泛化交付边界显式诚实与对偶门控（`prompt-sync.ts` / `runtime.ts` / `message-taxonomy.ts`，`v7.3.1`）**：
    - 严格禁止在 `settlement.ts` 中事后拼接同轮多段历史正文（防止已撤销、改向或纠错前的作废草稿泄露给上级，违背铁律 3）。
-   - 当任意非环境 `next-step` 转录消息（`isTranscriptMessageSource`，涵盖纵向 `steer`、人类直聊插话、同级/上级 `notice` `inject`、缓冲子结算 `inject` 等，不改变 `notice` 非唤醒语义）落在**有活跃上级（非 `L0`、非单人队）、当前无开放子委派（`!hasOpenChildren`）且本轮因果上确将向上结算（`turnWillSettleUpward`，与 `settlement.ts` 严格对偶）**成员本轮已吐出非空无工具 `assistant/message` 之后、`turn/end` 之前、且其后尚未向直属上级确认发出显式 direct `report` 时，宿主在消费该消息的 `pre-step` 注入一行双语运行时事实提醒（`team-delivery-boundary`，登记为 `visibleInChat: false` 的 silent ambient notice）：
+   - 当任意非环境 `next-step` 转录消息（`isTranscriptMessageSource`，涵盖纵向 `steer`、人类直聊插话、同级/上级 `notice` `inject`、缓冲子结算 `inject` 等，不改变 `notice` 非唤醒语义）落在**有活跃上级**（非 `L0`、非单人队）、**当前无开放子委派（**`!hasOpenChildren`**）且本轮因果上确将向上结算**（`turnWillSettleUpward`，与 `settlement.ts` 严格对偶）的成员本轮已吐出非空无工具 `assistant/message` 之后、`turn/end` 之前、且其后尚未向直属上级确认发出显式 direct `report` 时，宿主在消费该消息的 `pre-step` 注入一行双语运行时事实提醒（`team-delivery-boundary`，登记为 `visibleInChat: false` 的 silent ambient notice）：
      - 同一 `(turn, lastUndeliveredSeq)` 至多提醒一次，后续多步工具循环不重复刷屏；观察到含 `tool-call` 的 `assistant/message` 即清空 `lastUndeliveredSeq`（杜绝将工具前导说明误判为终稿）；仅当同轮写出新的无工具正文再遇延长消息时按新序号提醒一次；
      - 不进入静态系统前缀与 `neighborhoodHash`，零 KV 缓存破坏；单人队与总队长 `L0` 零注入；
      - `fromSiblingOnly` 纯同级回合、混合 `{sibling + child}` 无父级义务回合、无工作输入的纯 parked `notice` 回合、有开放子委派的缓冲子结算暂停态、仅含 `tool-call` 或纯 `reasoning`/空正文均 **0 误触**；中途发生上下文压缩驱逐时，提醒前驱逐不漏触、提醒后驱逐不误触、跨回合压缩不串轮。
@@ -209,6 +209,37 @@ createdAt: "2026-11-22T01:42:00+08:00"
 2. **对外接口归属原则（Platform vs. User/Org Authoring）**：
    - 在任何分层组织中，主管自身的角色定义（`title / summary / duty`）就是其所属部门对外的职责接口，理应由用户或组织设计者写清（覆盖其整个子树的对外业务域），而不是由平台越权做“后代职能冒泡兜底”。
    - **实证归因（`Commit0 Jinja v2 50M Arm D`）**：当多层实验出现 L1 囤积、L2 窄派、L3 零写闲置时，应优先核查是否因上级或中层角色卡沿用了叶子级窄职责（未覆盖子树职能，或兄弟部门职责边界重叠），这属于角色定义不恰当，**禁止以破坏 1 跳封装的方式在插件侧打补丁**。
+
+### 2.9 联邦多根架构的解耦汇合与尺度自适应长尾早释（`v7.4` / `v7.5`）
+
+为解决长短任务混跑与突发长尾阻塞常规批汇合屏障的问题，联邦运行时在保持“汇合口径唯一”与“中层安全守门”前提下，落地两层解耦机制（详见 [`FEDERATION-IRON-LAWS.md`](./FEDERATION-IRON-LAWS.md) 铁律二与 [`FEDERATION-COLLABORATION-THEORY.md`](./FEDERATION-COLLABORATION-THEORY.md) 公式 8 与决策 10）：
+
+1. **事前已知解耦（显式独立边 `independent: true` + `wait_agent` 三模式）**：
+   - `send_message`（`assign` / `handoff`）新增可选布尔参数 `independent?: boolean`（默认 `false`），同级 `handoff` 自动继承原边标记，并在 `directReportsLoad` 中投影 `independentDelegations`；
+   - 定义普通屏障边 `isBarrierEdge(e) = !e.independent`：当父席名下普通屏障边归零时，即使仍有独立边在途，宿主也立即释放已缓冲的快批汇报（`barrier_settled` / 异步唤醒）；仅关闭独立边的结算直接唤醒父席，绝不卡进普通屏障缓冲；
+   - `wait_agent` 支持 `mode: "barrier" | "any" | "all"`（默认 `"barrier"` 等待普通屏障边清零，若当前仅剩独立边则等待独立边结案绝不空返；`"any"` 任一汇报到达即返回 `partial_settled`；`"all"` 等待含独立边在内的全部开放委派结案且忽略长尾早释）。
+2. **事前未知突发长尾（尺度自适应长尾早释守卫）**：
+   - 当开放普通屏障边下已有 $k \ge 1$ 份快报入缓冲、首份快报自派单至结单的实测耗时为 $d_1$ 时，宿主按尺度自适应公式自动计时：
+     $$W(k, d_1) = \text{clamp}\!\Big(\min\!\big(B / k,\; \alpha \cdot d_1\big),\; W_{\min},\; W_{\max}\Big)$$
+     生产默认参数 $B = 180\text{s},\; \alpha = 2,\; W_{\min} = 30\text{s},\; W_{\max} = 180\text{s}$。即使模型未传 `independent: true` 且仅 1 份快活先完（$k=1$），20s 级短活也能在 ~40–50s 自动早释，而 80s–300s 级大工程自然拉宽至 167–180s 保持零误早醒；
+   - 触发前立即删除当前 `bufferedWave` 计时器（单波次严格至多触发 1 次 `straggler_checkpoint` / `team-fan-in-ready`，无新完工绝不重复骚扰）；
+   - 中层主管的 `hasOpenChildren`、`ReportGuard` 与 `turnWillSettleUpward` 始终按全部开放子边（屏障边 + 独立边）守门，绝不允许中层在仍有子席运行时提前向上级谎报完工。
+
+### 2.10 同代前缀不可变与零点击角色/记忆热演化（`v7.5`）
+
+针对长运行团队会话在角色库更新 `role.md` 或原地修改/新增同名 `memories/*.md` 后既要**零点击即时生效**又要**保住高前缀缓存命中率**的双重目标，宿主在 `SeatPromptJournal` 与 `MemoryLayering` 落地同代不可变前缀 + 尾部差量演化机制（详见 [`FEDERATION-IRON-LAWS.md`](./FEDERATION-IRON-LAWS.md) 铁律五与 [`FEDERATION-COLLABORATION-THEORY.md`](./FEDERATION-COLLABORATION-THEORY.md) 公式 10 与决策 11）：
+
+1. **同代静态前缀不可变 + P0 静态版本让权条款**：
+   - 每个席位在同一逻辑代 $g$ 内，其初始 `system` 角色前缀 $P_0(g)$ 逐字节恒定不变（`uniqueSystemHash0Count = 1`，绝不原地改写系统提示词击穿 KV 缓存）；
+   - 初始 `system` $P_0(g)$ 固定附带 1 句静态版本让权声明（仅 ~21 tokens 一次性成本），明确授权后续宿主 `<role-upgrade-delta>` 覆盖与 $P_0(g)$ 冲突的旧条文，从指令层级根治 OpenAI Instruction Hierarchy（`system > user`）下旧强约束与新禁令并存的双头折中。
+2. **零点击尾部精确差量（`team-role-upgrade`）与零噪音过滤**：
+   - 每次 `pre-step` 自动比对本席已送达快照 $S_{\text{delivered}}$ 与角色库当前已发布快照 $S_{\text{latest}}$ 的内容哈希，无需用户点击按钮或调用 `versionDecision`；
+   - 仅当内容真正变化时，才以不可见后缀消息（`source.kind = "team-role-upgrade"`，`visibleInChat: false`）注入 `<role-upgrade-delta revision="rN">` 差量；角色未变动的同队其他席位 0 注入、0 缓存抖动。
+3. **同名旧卡显式作废与超大卡预算分流**：
+   - 计算本代已读经验卡集合与本次变更/删除集合的交集 $I = R_{\text{read}} \cap (U \cup D)$，对命中 $I$ 的同名旧卡注入 `RED LINE` 红线作废声明；
+   - 变更/新增卡正文在预算内（$\le 3{,}000$ 字）直接内联新正文；超预算超大卡（如 10KB–14KB SOP）仅附截断预览并显式指令模型再次调用 `skill` 读取最新全文，同时刷新 `skill` provider 与缓存使其立即返回最新版内容，防止超大文档撑爆上下文。
+4. **压缩驱逐与溢出重试无损恢复**：
+   - 当 `compaction/summary` 将早先 `team-role-upgrade` 压入 `shadowedSeqs`，或触发 `CONTEXT_WINDOW_EXCEEDED` 溢出重试路径时，`SeatPromptJournal` 自动按初始基线与最新快照差量 $\Delta(S_{\text{base}}, S_{\text{latest}})$ 补发恢复增量，确保席位在高压缩长会话后绝不静默退回 $P_0(g)$ 旧规范。
 
 ---
 

@@ -13,6 +13,10 @@ import {
 import type { LeaderPolicy, Snapshot } from '../../shared/index.js'
 import { FederationError, type FederatedRun, type FederatedSeat } from '../../shared/federation.js'
 import { BriefReminderTracker, planBriefDelivery, planCharterDelivery, type CharterCursor, type BriefCursor } from '../../shared/federation-briefs.js'
+import {
+  computeRoleDelta, sameContentFingerprint, snapshotContentFingerprint,
+  type RoleContentFingerprint, type RoleDeltaSnapshot,
+} from '../../shared/role-delta.js'
 import { ExperienceJournal } from '../team-runtime/memory-layering.js'
 import { scheduleReminderIds, type ActiveDelegation } from './settlement.js'
 import { installRolePrompt } from '../isolation/index.js'
@@ -30,6 +34,11 @@ export interface DeliveryBoundaryState {
   parentToSiblingSessionIds?: ReadonlySet<string>
   isReportableSchedule?: (scheduleIds: readonly string[]) => Promise<boolean>
 }
+export interface RoleUpgradeState {
+  base: RoleDeltaSnapshot
+  latest: RoleDeltaSnapshot
+  snapshotAt?: (revision: number) => Promise<RoleDeltaSnapshot | undefined>
+}
 export interface FederatedPromptOptions {
   dutyOf?: (seat: FederatedSeat) => string
   policyOf?: () => LeaderPolicy | undefined
@@ -37,6 +46,9 @@ export interface FederatedPromptOptions {
   taskSummaryOf?: (seatId: string) => Promise<{ open: number; handoff: number } | null>
   hasDirectParentReportAfter?: (turn: number, afterSeq: number) => Promise<boolean>
   deliveryBoundaryState?: (parent: FederatedSeat) => Promise<DeliveryBoundaryState>
+  roleUpgradeState?: () => Promise<RoleUpgradeState | undefined>
+  onRoleUpgradeCommitted?: (revision: number) => void
+  onRoleUpgradeAligned?: (revision: number) => void
 }
 export interface StepDeliveryContext {
   turn: number
@@ -60,6 +72,10 @@ declare module '@deepseek-ai/dsh-llm' {
     'team-scoped-brief': { kind: 'team-scoped-brief'; form: 'notice'; summary: string; cursor: BriefCursor }
     'team-own-scoped-brief': { kind: 'team-own-scoped-brief'; form: 'notice'; summary: string; cursor: BriefCursor }
     'team-experience-recovery': { kind: 'team-experience-recovery'; form: 'notice'; summary: string; names: string[]; restored: string[] }
+    'team-role-upgrade': {
+      kind: 'team-role-upgrade'; form: 'notice'; summary: string; revision: number
+      roleHash: string; memoryHashes: Record<string, string>; inlined: string[]; invalidated: string[]; fromBase?: boolean
+    }
     'team-delegation-state': { kind: 'team-delegation-state'; form: 'notice'; summary: string; compactionSeq: number }
     'team-delivery-boundary': { kind: 'team-delivery-boundary'; form: 'notice'; summary: string; turn: number; undeliveredSeq: number }
     'team-task-reminder': { kind: 'team-task-reminder'; form: 'notice'; summary: string; key: string }
@@ -70,6 +86,9 @@ declare module '@deepseek-ai/dsh-llm' {
 export function buildStaticSeatPrefix(roleSnapshot: Pick<Snapshot, 'role'>, _seatId: string, locale: Locale) {
   const { meta, body } = roleSnapshot.role
   return [locale === 'en' ? 'Work and reply in English.' : '请用中文协作与回复。', meta.name, meta.summary, body,
+    locale === 'en'
+      ? 'Later host <role-upgrade-delta> notices supersede any conflicting rules in this initial role prompt.'
+      : '后续宿主下发的 <role-upgrade-delta> 增量通知可覆盖本初始角色设定中的冲突条款。',
     locale === 'en'
       ? 'Use the latest team-topology notice for local addresses and authority. The latest direct user instruction overrides older briefs and assignments. When redirecting work or changing hard constraints, supervisors must correct any conflicting group brief with update_scoped_brief before assigning via send_message. End the turn with your complete final report. The host delivers it to your direct supervisor automatically, so do not send it again. Use send_message for assignments, substantive peer handoffs (intent: "handoff"), or interim blockers and questions (intent: "question"). Upward messages default to questions and leave the delegation open. If waiting for an answer, end without a final text. A different closing message counts as your report. The team lead may use wait_agent to gather results in the same turn or end the turn for asynchronous Fan-In. Interrupt only on a stop, redirection or confirmed stall.'
       : '按最新组织通知的地址和职权协作。用户最新直接指令优先于旧简报和旧派单。主管改向或变更硬约束时，若小组简报有冲突，先用 update_scoped_brief 更正，再用 send_message 派单。用完整终稿结束本轮，宿主会自动送达直属上级，无需重复发送。用 send_message 派单、同级实质交接（intent: "handoff"）或中途上报阻塞和请示（intent: "question"）。向上的消息默认是请示，不关闭委派。仅等待答复时以空正文结束，另写不同的终稿即视为交付。总队长可用 wait_agent 在同一轮收齐结果，也可结束本轮并等待宿主异步汇合。仅在叫停、改向或确认卡死时打断。',
@@ -108,6 +127,9 @@ export function planTopologySuffix(previous: TopologyCursor | null, snapshot: Sn
   const delegation = childIds.length ? (en
     ? 'In children, assign work directly to independent workers (canDelegate: false, no delegation rights), while supervisors (canDelegate: true) lead a subtree.'
     : 'children 中，独立执行席（canDelegate: false）无派单权，须直接派活，主管（canDelegate: true）带领子树。') : null
+  const independentHint = childIds.length ? (en
+    ? 'Set independent: true on assign when a standalone long task should not block the current batch barrier.'
+    : '若某项任务独立且耗时较长、无需阻塞本批汇总，派单可设 independent: true。') : null
   const names = new Map<string, number>()
   for (const { displayName } of [ownAddress, ...n.children, ...n.siblings, ...(n.parent ? [n.parent] : [])])
     names.set(displayName, (names.get(displayName) ?? 0) + 1)
@@ -120,7 +142,7 @@ export function planTopologySuffix(previous: TopologyCursor | null, snapshot: Sn
   const sharedNames = [...names.values()].some(count => count > 1)
     ? (en ? 'Use the listed seatId for shared names.' : '同名时用所列 seatId 寻址。') : null
   const text = [revoke && (en ? 'Previous authority over the former scope is revoked.' : '先前管理范围的旧职权已撤销。'),
-    promotion, authority, rights, delegation, sharedNames, JSON.stringify(addresses)].filter(Boolean).join('\n')
+    promotion, authority, rights, delegation, independentHint, sharedNames, JSON.stringify(addresses)].filter(Boolean).join('\n')
   return { cursor, notice: createUserMessage({ source: { kind: 'team-topology', form: 'notice',
     summary: boundContextSummary(en ? 'Current team neighborhood' : '当前团队邻域'), cursor }, content: [{ type: 'text', text }] }) }
 }
@@ -208,6 +230,12 @@ export class SeatPromptJournal {
   private readonly documentCalls = new Map<string, { name: string; seq: number }>()
   private taskReminder?: { key: string; seq: number }
   private readonly experiences = new ExperienceJournal()
+  private roleUpgrade?: {
+    revision: number
+    fingerprint: RoleContentFingerprint
+    seqs: Set<number>
+    evicted: boolean
+  }
   private delegationCheck?: number
   private compactedSeq = 0
   private checkedCompactionSeq = 0
@@ -236,6 +264,7 @@ export class SeatPromptJournal {
       for (const seq of e.data.shadowedSeqs) {
         for (const positions of [this.topologySeqs, this.briefSeqs, this.policySeqs]) positions.delete(seq)
         if (this.taskReminder?.seq === seq) this.taskReminder = undefined
+        if (this.roleUpgrade?.seqs.delete(seq)) this.roleUpgrade.evicted = true
         this.charter.evict(seq)
         this.ownBrief.evict(seq)
       }
@@ -284,6 +313,17 @@ export class SeatPromptJournal {
       if (src.kind === 'team-delegation-state' && src.compactionSeq === this.delegationCheck) this.delegationCheck = undefined
       if (src.kind === 'team-delivery-boundary') {
         if (src.turn === this.activeTurn) this.remindedDeliveryKey = `${src.turn}:${src.undeliveredSeq}`
+        return
+      }
+      if (src.kind === 'team-role-upgrade') {
+        const seqs = src.fromBase || !this.roleUpgrade ? new Set<number>() : this.roleUpgrade.seqs
+        seqs.add(e.seq)
+        this.roleUpgrade = {
+          revision: src.revision,
+          fingerprint: { roleHash: src.roleHash, memoryHashes: { ...src.memoryHashes } },
+          seqs,
+          evicted: src.fromBase ? false : (this.roleUpgrade?.evicted ?? false),
+        }
         return
       }
       if (src.kind === 'team-topology') {
@@ -385,7 +425,12 @@ export class SeatPromptJournal {
   }
 
   get retryContext() {
-    return { topology: this.topologySeqs.size > 0, policy: this.policySeqs.size > 0 && this.policy?.policyHash !== 'none', evicted: this.experiences.evicted }
+    return {
+      topology: this.topologySeqs.size > 0,
+      policy: this.policySeqs.size > 0 && this.policy?.policyHash !== 'none',
+      evicted: this.experiences.evicted,
+      roleUpgradeEvicted: Boolean(this.roleUpgrade?.evicted),
+    }
   }
 
   private policyNotice(hasReports: boolean, leader: boolean, locale: Locale, options: FederatedPromptOptions) {
@@ -561,7 +606,53 @@ export class SeatPromptJournal {
           content: [{ type: 'text', text }] }))
       }
     }
-    const recovery = this.experiences.recovery(en)
+    let skipExperienceRecovery: Set<string> | undefined
+    const upgradeState = await options.roleUpgradeState?.()
+    if (upgradeState) {
+      const { base, latest, snapshotAt } = upgradeState
+      const baseFp = snapshotContentFingerprint(base)
+      const latestFp = snapshotContentFingerprint(latest)
+      const activeUpgrade = this.roleUpgrade
+      const needsBaseDiff = !activeUpgrade || activeUpgrade.evicted
+      const activeFp = needsBaseDiff ? baseFp : activeUpgrade.fingerprint
+      if (sameContentFingerprint(activeFp, latestFp)) {
+        options.onRoleUpgradeAligned?.(latest.publishedRevision)
+      } else {
+        let previous: RoleDeltaSnapshot = base
+        let fromBase = true
+        if (!needsBaseDiff && activeUpgrade) {
+          const prevSnap = await snapshotAt?.(activeUpgrade.revision)
+          if (prevSnap && sameContentFingerprint(snapshotContentFingerprint(prevSnap), activeUpgrade.fingerprint)) {
+            previous = prevSnap
+            fromBase = false
+          }
+        }
+        const delta = computeRoleDelta(previous, latest, {
+          locale,
+          readSkillNames: this.experiences.readNames(),
+        })
+        if (delta.changed) {
+          skipExperienceRecovery = new Set([...delta.inlined, ...delta.previewed, ...delta.invalidated])
+          notices.push(createUserMessage({
+            source: {
+              kind: 'team-role-upgrade',
+              form: 'notice',
+              summary: boundContextSummary(en ? `Role updated (r${delta.revision})` : `角色设定已热更新（r${delta.revision}）`),
+              revision: delta.revision,
+              roleHash: delta.roleHash,
+              memoryHashes: delta.memoryHashes,
+              inlined: delta.inlined,
+              invalidated: delta.invalidated,
+              fromBase,
+            },
+            content: [{ type: 'text', text: delta.text }],
+          }))
+        } else {
+          options.onRoleUpgradeAligned?.(latest.publishedRevision)
+        }
+      }
+    }
+    const recovery = this.experiences.recovery(en, skipExperienceRecovery)
     if (recovery) {
       const { text, names, restored } = recovery
       notices.push(createUserMessage({ source: { kind: 'team-experience-recovery', form: 'notice', names, restored,
@@ -629,7 +720,12 @@ export async function installFederatedPrompt(agent: Agent, runId: string, seatId
   const stop = scope.on('session/event', (session, e) => {
     if (session !== agent.session || !session.isOwnSeq(e.seq)) return
     if (backlog) backlog.push(e)
-    else journal.observe(e)
+    else {
+      journal.observe(e)
+      if (e.type === 'user/message' && !e.sourceEventSeqs?.length && e.data.source.kind === 'team-role-upgrade') {
+        options.onRoleUpgradeCommitted?.(e.data.source.revision)
+      }
+    }
   })
   try {
     const query = scope.get('sessionQuery')
@@ -657,7 +753,8 @@ export async function installFederatedPrompt(agent: Agent, runId: string, seatId
     const evicted = after.evicted.filter(name => !before.evicted.includes(name))
     const policyLost = before.policy && !after.policy
     const topologyLost = before.topology && !after.topology
-    if (!policyLost && !topologyLost && !evicted.length) return action
+    const roleUpgradeLost = !before.roleUpgradeEvicted && after.roleUpgradeEvicted
+    if (!policyLost && !topologyLost && !evicted.length && !roleUpgradeLost) return action
     const current = readActive()
     if (!current) return action
     const manager = current.seats.some(s => s.status === 'active' && s.parentSeatId === seatId)
@@ -666,6 +763,9 @@ export async function installFederatedPrompt(agent: Agent, runId: string, seatId
       policyLost && (en ? 'Follow the latest user instructions and stay within your authority.' : '以用户最新指令为准，勿越权。'),
       topologyLost && (en ? 'Check local addresses with list_agents.' : '用 list_agents 核对邻域。'),
       manager && (en ? 'Check outstanding deliveries before reassigning or finalizing.' : '重派或交终稿前先核实未收齐的交付。'),
+      roleUpgradeLost && (en
+        ? 'Your latest role/experience upgrade notice was compacted; follow the updated rules and reload changed role-exp-* cards via skill if needed.'
+        : '此前下发的角色与经验热更新通知已被压缩，请遵守最新规则，必要时用 skill 重读已更新的 role-exp-* 经验卡。'),
       evicted.length && (en ? 'Reread relevant cards via skill: ' : '相关经验先用 skill 重读：') + evicted.join(', '),
     ].filter(Boolean).join(en ? ' ' : '')
     agent.session.append('user/message', createUserMessage({

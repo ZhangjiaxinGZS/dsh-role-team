@@ -12,7 +12,7 @@ import { isDescendantOf, projectNeighborhood } from './topology.js'
 import type { ScheduleBinding } from './schedules.js'
 import { withFederationFile } from './tasks.js'
 import {
-  FederationTransport, binding, deliveryKey, federationDigest, queueByKey, rootBinding, sameRoot,
+  FederationTransport, binding, deliveryKey, federationDigest, isBufferedReport, queueByKey, rootBinding, sameRoot,
   messageScopes, type ScopeWarnings, type DeliveryReceipt, type RootBinding, type SettlementMessage,
 } from './transport.js'
 
@@ -23,7 +23,11 @@ type ToolClassifiers = {
 type End = SessionEvent<'turn/end'>
 type SettlementSchedule = Pick<ScheduleBinding, 'scheduleId' | 'ownerSeatId' | 'reportToParent' | 'status'>
 type RootLog = Pick<Session, 'id' | 'isOwnSeq'> & { header: Pick<Session['header'], 'origin'> }
-const delegation = z.strictObject({ id: z.string(), from: binding, to: binding, createdAtSeq: z.int(), scopes: z.array(z.string()).optional() })
+const delegation = z.strictObject({
+  id: z.string(), from: binding, to: binding, createdAtSeq: z.int(),
+  scopes: z.array(z.string()).optional(), independent: z.boolean().optional(),
+  dispatchedAt: z.number().optional(),
+})
 const claim = z.object({ owner: binding, seq: z.int(), briefId: z.string(), bindingRevision: z.int(), scopes: z.array(z.string()) })
 type Claim = z.infer<typeof claim>
 const delegationSchema = z.object({
@@ -34,8 +38,44 @@ const delegationSchema = z.object({
 })
 type Delegation = z.infer<typeof delegationSchema>['edges'][number]
 type Delegations = Map<string, Delegation>
-export type ActiveDelegation = { id: string; toSeatId: string; toDisplayName: string; toSessionId: string; toGeneration: number; scopes?: string[] }
-type DelegationsChanged = { runId: string; parentSessionId: string; remaining: number }
+export function isBarrierEdge(edge: { independent?: boolean }) {
+  return !edge.independent
+}
+export type ActiveDelegation = {
+  id: string; toSeatId: string; toDisplayName: string; toSessionId: string; toGeneration: number
+  scopes?: string[]; independent?: boolean
+}
+export type DelegationsChanged = { runId: string; parentSessionId: string; remaining: number }
+export type StragglerGuardConfig = { minWaitMs: number; budgetMs: number; coalesceMs: number; scaleFactor?: number }
+export const DEFAULT_STRAGGLER_GUARD: StragglerGuardConfig = {
+  minWaitMs: 30_000, budgetMs: 180_000, coalesceMs: 5_000, scaleFactor: 2,
+}
+export function computeStragglerWindowMs(
+  config: StragglerGuardConfig,
+  count: number,
+  firstDurationMs?: number,
+): number {
+  const { minWaitMs, budgetMs, scaleFactor = 2 } = config
+  const fixedBudget = budgetMs / Math.max(1, count)
+  const raw = firstDurationMs !== undefined
+    ? Math.min(fixedBudget, scaleFactor * Math.max(0, firstDurationMs))
+    : fixedBudget
+  return Math.min(budgetMs, Math.max(minWaitMs, raw))
+}
+export function computeStragglerDelayMs(
+  config: StragglerGuardConfig,
+  count: number,
+  elapsedMs: number,
+  firstDurationMs?: number,
+): number {
+  const targetWindow = computeStragglerWindowMs(config, count, firstDurationMs)
+  return Math.max(targetWindow - Math.max(0, elapsedMs), config.coalesceMs)
+}
+export type StragglerCheckpoint = { runId: string; parentSessionId: string; bufferedCount: number }
+type BufferedWave = {
+  runId: string; parent: RootBinding; firstBufferedAt: number; count: number; firstDurationMs?: number
+  timer?: ReturnType<typeof setTimeout>
+}
 type PendingDelegationChange = { event?: DelegationsChanged; deliveryIds: Set<string>; unread: Set<string> }
 
 type OwnershipWarnings = ScopeWarnings & {
@@ -142,9 +182,24 @@ function unjournaledEnd(events: readonly SessionEvent[], edges: readonly Delegat
   if (!missing.size) return end
 }
 
-function rememberDelegation(edges: Delegations, receipt: DeliveryReceipt) {
+function rememberDelegation(edges: Delegations, receipt: DeliveryReceipt, dispatchedAt?: number) {
   const { deliveryId: id, from, to, senderSeq: createdAtSeq } = receipt
-  if (!edges.has(id)) edges.set(id, { id, from, to, createdAtSeq, ...(receipt.scopes && { scopes: receipt.scopes }) })
+  if (!edges.has(id)) edges.set(id, {
+    id, from, to, createdAtSeq,
+    ...(receipt.scopes && { scopes: receipt.scopes }),
+    ...(receipt.independent && { independent: true }),
+    ...(dispatchedAt !== undefined && { dispatchedAt }),
+  })
+}
+
+function closedEdgeDurationMs(closedEdges: readonly Delegation[], settledAt: number): number | undefined {
+  let earliest: number | undefined
+  for (const edge of closedEdges) {
+    if (typeof edge.dispatchedAt === 'number') {
+      earliest = earliest === undefined ? edge.dispatchedAt : Math.min(earliest, edge.dispatchedAt)
+    }
+  }
+  return earliest === undefined ? undefined : Math.max(0, settledAt - earliest)
 }
 const reportSchema = z.object({
   key: z.string(), parent: binding.nullable(), text: z.string(),
@@ -408,12 +463,21 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
       const ids = parentEdges
       const peer = seats.find(seat => seat.status === 'active' && seat.parentSeatId === parent.seatId &&
         sameRoot(rootBinding(seat), handoff.to))
-      const scopes = handoff.scopes ?? [...new Set(edges.filter(edge => ids.includes(edge.id)).flatMap(edge => edge.scopes ?? []))]
+      const closedEdges = edges.filter(edge => ids.includes(edge.id))
+      const scopes = handoff.scopes ?? [...new Set(closedEdges.flatMap(edge => edge.scopes ?? []))]
+      const independent = handoff.independent !== undefined
+        ? handoff.independent
+        : closedEdges.length > 0 && closedEdges.every(edge => edge.independent === true)
       if (!ids.length || peer) return {
         key, parent, action: 'silent', reference: handoff.deliveryId, status: 'pending', text: header + '\n已向同级交接。',
         ...(ids.length && {
           closedDelegations: ids,
-          transfer: { id: handoff.deliveryId, from: parent, to: handoff.to, createdAtSeq: handoff.senderSeq, ...(scopes.length && { scopes }) },
+          transfer: {
+            id: handoff.deliveryId, from: parent, to: handoff.to, createdAtSeq: handoff.senderSeq,
+            ...(scopes.length && { scopes }),
+            ...(independent && { independent: true }),
+            dispatchedAt: Date.now(),
+          },
         }),
       }
     }
@@ -454,15 +518,22 @@ export class FederationSettlement {
   private readonly wakeupQueues = new Map<string, Promise<unknown>>()
   private readonly reconciledThrough = new Map<string, number>()
   private readonly delegationListeners = new Set<(event: DelegationsChanged) => void>()
+  private readonly stragglerListeners = new Set<(event: StragglerCheckpoint) => void>()
   private readonly pendingDelegationChanges = new Map<string, Map<string, PendingDelegationChange>>()
+  private readonly bufferedWaves = new Map<string, BufferedWave>()
+  private readonly stragglerConfig: StragglerGuardConfig | null
+  private disposed = false
   constructor(private readonly transport: FederationTransport,
     private readonly options: ToolClassifiers & {
       listSchedules?: (runId: string) => Promise<readonly SettlementSchedule[]>
       listBriefs?: (runId: string) => Promise<readonly ScopedBrief[]>
       isRunArchived?: (runId: string) => boolean
       isArchived?: (sessionId: string) => boolean
+      localeOf?: (runId: string) => 'zh' | 'en' | undefined
+      stragglerGuard?: StragglerGuardConfig | false
       onReconcileError?: (error: unknown) => void
     } = {}) {
+    this.stragglerConfig = options.stragglerGuard === false ? null : (options.stragglerGuard ?? DEFAULT_STRAGGLER_GUARD)
     transport.setScopeCheck(receipt => this.scopeWarnings(receipt).catch(error => {
       // Diagnostics must never turn a confirmed delivery into a retry.
       this.options.onReconcileError?.(error)
@@ -473,29 +544,58 @@ export class FederationSettlement {
       return !open.some(edge => sameRoot(edge.from, from)) &&
         !this.pendingDelegationChanges.get(from.runId)?.get(from.sessionId)?.unread.size
     })
-    transport.setReportBuffer(async (from, parent) =>
-      (await this.activeDelegationsOf(from.runId, parent)).some(edge => edge.toSeatId !== from.seatId))
+    transport.setReportBuffer(async (from, parent) => {
+      const active = await this.activeDelegationsOf(from.runId, parent)
+      const own = active.filter(edge => edge.toSeatId === from.seatId)
+      if (own.length && own.every(edge => edge.independent === true)) return false
+      return active.some(edge => edge.toSeatId !== from.seatId && isBarrierEdge(edge))
+    })
     transport.onConfirmed(async (records, quiet) => {
+      for (const r of records) {
+        if (r.status === 'confirmed' && !quiet.has(r.deliveryId) && r.relation !== 'sibling' && r.intent !== 'notice')
+          this.clearBufferedWave(r.to.sessionId)
+      }
       const direct = records.filter(r => r.status === 'confirmed' && (isDownwardDelegation(r) || isDirectReport(r)))
       if (!direct.length) return
       const runId = direct[0].from.runId
       let needsReconcile = false
       await this.delegations(runId, ({ edges, closed, replayedThrough, wakeups }) => {
-        const quietParents: RootBinding[] = []
+        const quietParents = new Map<string, { parent: RootBinding; count: number; firstDurationMs?: number }>()
+        const now = Date.now()
         for (const r of direct) {
+          if (isDownwardDelegation(r) && !closed.has(r.deliveryId)) {
+            const existing = edges.get(r.deliveryId)
+            if (!existing && (r.confirmationOrder ?? 0) > replayedThrough) rememberDelegation(edges, r, now)
+            else if (existing && existing.dispatchedAt === undefined) edges.set(r.deliveryId, { ...existing, dispatchedAt: now })
+          }
           if ((r.confirmationOrder ?? 0) <= replayedThrough) continue
-          if (isDownwardDelegation(r) && !closed.has(r.deliveryId)) rememberDelegation(edges, r)
           if (isDirectReport(r)) {
-            for (const edge of edges.values()) if (matchesDelegation(edge, r.to, r.from)) closed.add(edge.id)
-            if (quiet.has(r.deliveryId)) quietParents.push(r.to)
+            const matched: Delegation[] = []
+            for (const edge of edges.values()) if (matchesDelegation(edge, r.to, r.from)) {
+              closed.add(edge.id)
+              matched.push(edge)
+            }
+            if (quiet.has(r.deliveryId)) {
+              const durationMs = closedEdgeDurationMs(matched, now)
+              const entry = quietParents.get(r.to.sessionId)
+              if (entry) {
+                entry.count++
+                if (entry.firstDurationMs === undefined && durationMs !== undefined) entry.firstDurationMs = durationMs
+              } else quietParents.set(r.to.sessionId, { parent: r.to, count: 1, firstDurationMs: durationMs })
+            }
           }
         }
-        if (quietParents.length) {
-          const waiting = new Set([...edges.values()].filter(edge => !closed.has(edge.id)).map(edge => edge.from.sessionId))
-          for (const parent of quietParents) {
-            if (!waiting.has(parent.sessionId)) {
+        if (quietParents.size) {
+          const waitingBarrier = new Set([...edges.values()]
+            .filter(edge => !closed.has(edge.id) && isBarrierEdge(edge))
+            .map(edge => edge.from.sessionId))
+          for (const { parent, count, firstDurationMs } of quietParents.values()) {
+            if (!waitingBarrier.has(parent.sessionId)) {
               wakeups.set(parent.sessionId, parent)
+              this.clearBufferedWave(parent.sessionId)
               needsReconcile = true
+            } else {
+              this.noteBufferedReport(runId, parent, count, firstDurationMs)
             }
           }
         }
@@ -569,12 +669,13 @@ export class FederationSettlement {
     const seats = new Map(this.transport.store.read(runId).seats.map(seat => [seat.seatId, seat]))
     const owner = seats.get(parent.seatId)
     if (owner?.status !== 'active' || !sameRoot(rootBinding(owner), parent)) return []
-    return open.flatMap(({ id, from, to, scopes }) => {
+    return open.flatMap(({ id, from, to, scopes, independent }) => {
       if (!sameRoot(parent, from)) return []
       const target = seats.get(to.seatId)
       if (target?.status !== 'active' || target.parentSeatId !== parent.seatId || !sameRoot(rootBinding(target), to)) return []
       return [{ id, toSeatId: to.seatId, toDisplayName: target.displayName,
-        toSessionId: to.sessionId, toGeneration: to.generation, ...(scopes && { scopes }) }]
+        toSessionId: to.sessionId, toGeneration: to.generation,
+        ...(scopes && { scopes }), ...(independent && { independent: true }) }]
     })
   }
 
@@ -583,9 +684,90 @@ export class FederationSettlement {
     return () => { this.delegationListeners.delete(listener) }
   }
 
+  onStragglerCheckpoint(listener: (event: StragglerCheckpoint) => void): () => void {
+    this.stragglerListeners.add(listener)
+    return () => { this.stragglerListeners.delete(listener) }
+  }
+
   private publishDelegationChange(event: DelegationsChanged) {
     for (const listener of [...this.delegationListeners]) {
       try { listener(event) } catch { /* Observers cannot undo a durable ledger write. */ }
+    }
+  }
+
+  private publishStragglerCheckpoint(event: StragglerCheckpoint) {
+    for (const listener of [...this.stragglerListeners]) {
+      try { listener(event) } catch { /* Observers cannot undo a durable ledger write. */ }
+    }
+  }
+
+  private clearBufferedWave(parentSessionId: string) {
+    const wave = this.bufferedWaves.get(parentSessionId)
+    if (!wave) return
+    if (wave.timer) clearTimeout(wave.timer)
+    this.bufferedWaves.delete(parentSessionId)
+  }
+
+  private clearAllBufferedWaves() {
+    for (const wave of this.bufferedWaves.values()) {
+      if (wave.timer) clearTimeout(wave.timer)
+    }
+    this.bufferedWaves.clear()
+  }
+
+  private noteBufferedReport(runId: string, parent: RootBinding, addedCount = 1, firstDurationMs?: number) {
+    if (!this.stragglerConfig || this.disposed || addedCount <= 0) return
+    const now = Date.now()
+    let wave = this.bufferedWaves.get(parent.sessionId)
+    if (wave) {
+      if (wave.timer) clearTimeout(wave.timer)
+      wave.runId = runId
+      wave.parent = parent
+      wave.count += addedCount
+    } else {
+      wave = { runId, parent, firstBufferedAt: now, count: addedCount, ...(firstDurationMs !== undefined && { firstDurationMs }) }
+      this.bufferedWaves.set(parent.sessionId, wave)
+    }
+    const elapsed = Math.max(0, now - wave.firstBufferedAt)
+    const delay = computeStragglerDelayMs(this.stragglerConfig, wave.count, elapsed, wave.firstDurationMs)
+    const current = wave
+    const timer = setTimeout(() => {
+      if (this.bufferedWaves.get(parent.sessionId) !== current || current.timer !== timer) return
+      // Single-shot backoff: clear before firing so the parent is never harassed again until a new child finishes.
+      this.bufferedWaves.delete(parent.sessionId)
+      current.timer = undefined
+      void this.track(this.fireStragglerGuard(current)).catch(error => this.options.onReconcileError?.(error))
+    }, Math.max(0, Math.ceil(delay)))
+    timer.unref?.()
+    current.timer = timer
+  }
+
+  private async fireStragglerGuard(wave: BufferedWave) {
+    if (this.disposed) return
+    await this.waitForRun(wave.runId)
+    if (this.disposed) return
+    const stillStraggling = async () => {
+      if (this.disposed || !this.isActive(wave.parent)) return false
+      // A child of this parent has already ended its turn and is queued to settle on the next tick.
+      // Yield without waiting on runQueues (preserving lock order targetQueues -> delegationQueues);
+      // if barrier edges still remain after that turn settles, noteBufferedReport will re-arm cleanly.
+      if (this.queue.some(({ turn }) => turn.from.runId === wave.runId && turn.parent && sameRoot(turn.parent, wave.parent)))
+        return false
+      const { open } = await this.delegations(wave.runId)
+      return open.some(edge => sameRoot(edge.from, wave.parent) && isBarrierEdge(edge))
+    }
+    const outcome = await this.transport.wakeBufferedSettlements(
+      wave.parent,
+      stillStraggling,
+      'straggler',
+      this.options.localeOf?.(wave.runId),
+    )
+    if (outcome === 'running' && !this.disposed && await stillStraggling()) {
+      this.publishStragglerCheckpoint({
+        runId: wave.runId,
+        parentSessionId: wave.parent.sessionId,
+        bufferedCount: wave.count,
+      })
     }
   }
 
@@ -706,10 +888,10 @@ export class FederationSettlement {
               for (const [id, { owner }] of claims)
                 if (!managers.has(owner.seatId) || !active(owner, seats.get(owner.seatId))) claims.delete(id)
             }
-            const parentsWithChildren = new Set([...edges.values()].map(edge => edge.from.sessionId))
-            for (const root of detached) if (!parentsWithChildren.has(root.sessionId)) wakeups.set(root.sessionId, root)
+            const parentsWithBarrierChildren = new Set([...edges.values()].filter(isBarrierEdge).map(edge => edge.from.sessionId))
+            for (const root of detached) if (!parentsWithBarrierChildren.has(root.sessionId)) wakeups.set(root.sessionId, root)
             for (const [sessionId, root] of wakeups)
-              if (parentsWithChildren.has(sessionId) || !active(root, seats.get(root.seatId))) wakeups.delete(sessionId)
+              if (parentsWithBarrierChildren.has(sessionId) || !active(root, seats.get(root.seatId))) wakeups.delete(sessionId)
           }
           prune()
           const result = await update?.({ edges, closed, replayedThrough, wakeups, recovered, claims })
@@ -731,6 +913,14 @@ export class FederationSettlement {
             pending.length !== previousWakeups.length || pending.some((root, i) => root !== previousWakeups[i])) {
             const before = countDelegations(ledger.edges)
             const after = countDelegations(open)
+            const beforeBarrier = countDelegations(ledger.edges.filter(isBarrierEdge))
+            const afterBarrier = countDelegations(open.filter(isBarrierEdge))
+            const openIds = new Set(open.map(edge => edge.id))
+            const closedCounts = new Map<string, number>()
+            for (const edge of ledger.edges) {
+              if (!openIds.has(edge.id))
+                closedCounts.set(edge.from.sessionId, (closedCounts.get(edge.from.sessionId) ?? 0) + 1)
+            }
             ledger.claims = claims.size ? [...claims.values()] : undefined
             ledger.edges = open
             ledger.closedIds = [...closed]
@@ -738,7 +928,12 @@ export class FederationSettlement {
             await save()
             for (const parentSessionId of new Set([...before.keys(), ...after.keys()])) {
               const remaining = after.get(parentSessionId) ?? 0
-              if (remaining !== (before.get(parentSessionId) ?? 0))
+              const barrierRemaining = afterBarrier.get(parentSessionId) ?? 0
+              const closedCount = closedCounts.get(parentSessionId) ?? 0
+              if (barrierRemaining === 0 && (beforeBarrier.get(parentSessionId) ?? 0) > 0)
+                this.clearBufferedWave(parentSessionId)
+              if (remaining !== (before.get(parentSessionId) ?? 0) ||
+                barrierRemaining !== (beforeBarrier.get(parentSessionId) ?? 0) || closedCount > 0)
                 changes.push({ runId, parentSessionId, remaining })
             }
           }
@@ -781,10 +976,18 @@ export class FederationSettlement {
 
   /** After listeners are detached, drain queued turns, replay, and any work they admitted. */
   async flush(): Promise<void> {
+    this.clearAllBufferedWaves()
     while (this.queue.length || this.inFlight.size) {
       if (this.queue.length) this.drain()
       await Promise.allSettled(this.inFlight)
     }
+    this.clearAllBufferedWaves()
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true
+    this.clearAllBufferedWaves()
+    await this.flush()
   }
 
   // Release ledger and journal locks before observing or delivering: resolving
@@ -887,6 +1090,8 @@ export class FederationSettlement {
         const { source } = event.data
         if (source.kind === 'agent-message' && 'deliveryId' in source && typeof source.deliveryId === 'string')
           this.pendingDelegationChanges.get(binding.runId)?.get(binding.sessionId)?.unread.delete(source.deliveryId)
+        if (!replay && isBufferedReport(event.data))
+          this.clearBufferedWave(binding.sessionId)
       }
       if (event.type === 'turn/start') turnEvents = [event]
       else if (turnEvents.length) turnEvents.push(event)
@@ -972,7 +1177,7 @@ export class FederationSettlement {
       const seats = this.transport.store.read(runId).seats
       const snapshot = [...edges.values()]
       return this.settlementJournal(runId, async (reports, save) => {
-        const outbound = new Map<string, { message: SettlementMessage; report: SettlementReport }>()
+        const outbound = new Map<string, { message: SettlementMessage; report: SettlementReport; durationMs?: number }>()
         const byKey = new Map(reports.map(r => [r.key, r]))
         const { listSchedules } = this.options
         let schedules: Promise<readonly SettlementSchedule[]> | undefined
@@ -1028,6 +1233,9 @@ export class FederationSettlement {
         }
 
         const batch = [...plans.values()]
+        const edgeById = new Map<string, Delegation>(snapshot.map(edge => [edge.id, edge]))
+        for (const { report } of batch) if (report.transfer && !edgeById.has(report.transfer.id))
+          edgeById.set(report.transfer.id, report.transfer)
         applyPlans(edges, closed, batch.map(({ report }) => report))
         // Replay can see earlier turns of this session. Only the registering turn or a later
         // close can release a claim, and only after both sides of the delegation have settled.
@@ -1037,26 +1245,36 @@ export class FederationSettlement {
             ![...edges.values()].some(e => sameRoot(e.from, row.owner) || sameRoot(e.to, row.owner)))
             claims.delete(turn.from.sessionId)
         }
-        const waiting = new Set([...edges.values()].map(edge => edge.from.sessionId))
+        const waitingBarrier = new Set([...edges.values()].filter(isBarrierEdge).map(edge => edge.from.sessionId))
+        const settledAt = Date.now()
         for (const { turn, report, fresh } of batch) {
           if (report.status !== 'pending' || !report.parent) continue
+          const closedEdges = (report.closedDelegations ?? [])
+            .map(id => edgeById.get(id))
+            .filter((edge): edge is Delegation => edge !== undefined)
+          const closedIndependentOnly = closedEdges.length > 0 && closedEdges.every(edge => edge.independent === true)
           report.deliveryMode ??= report.action !== 'wake' ||
-              (fresh && !report.urgent && report.causality === 'report' && waiting.has(report.parent.sessionId))
+              (fresh && !report.urgent && report.causality === 'report' &&
+                !closedIndependentOnly && waitingBarrier.has(report.parent.sessionId))
             ? 'inject' : 'wake'
           const parentSessionId = report.parent.sessionId
           const deliveryIds = waitForDelivery.get(parentSessionId) ?? new Set<string>()
           deliveryIds.add(turn.key)
           waitForDelivery.set(parentSessionId, deliveryIds)
-          outbound.set(turn.key, { report, message: {
-            from: turn.from, toSeatId: report.parent.seatId, parent: report.parent,
-            senderSeq: turn.end.seq, turn: turn.end.data.turn, text: report.text, deliveryId: report.key,
-            mode: report.deliveryMode, causality: report.causality, ...(report.urgent ? { urgent: true } : {}),
-          } })
+          outbound.set(turn.key, {
+            report,
+            durationMs: closedEdgeDurationMs(closedEdges, settledAt),
+            message: {
+              from: turn.from, toSeatId: report.parent.seatId, parent: report.parent,
+              senderSeq: turn.end.seq, turn: turn.end.data.turn, text: report.text, deliveryId: report.key,
+              mode: report.deliveryMode, causality: report.causality, ...(report.urgent ? { urgent: true } : {}),
+            },
+          })
         }
         if (batch.some(({ fresh }) => fresh) || outbound.size) await save()
         for (const { report } of transfers) {
           const { from, id } = report.transfer!
-          if (!waiting.has(from.sessionId) && closed.has(id)) wakeups.set(from.sessionId, from)
+          if (!waitingBarrier.has(from.sessionId) && closed.has(id)) wakeups.set(from.sessionId, from)
         }
         return outbound
       })
@@ -1084,11 +1302,29 @@ export class FederationSettlement {
     // A buffered report may be replayed after the final wake has already been claimed.
     const delivered = [...confirmed].map(id => outbound.get(id)!)
     const waking = new Set(delivered.filter(({ message }) => message.mode === 'wake').map(({ message }) => message.parent.sessionId))
-    const quietParents = delivered.filter(({ message, report }) => message.mode === 'inject' &&
-      report.causality === 'report' && !waking.has(message.parent.sessionId)).map(({ message }) => message.parent)
-    if (quietParents.length) await this.delegations(runId, ({ edges, wakeups }) => {
-      const waiting = new Set([...edges.values()].map(edge => edge.from.sessionId))
-      for (const root of quietParents) if (!waiting.has(root.sessionId)) wakeups.set(root.sessionId, root)
+    for (const parentSessionId of waking) this.clearBufferedWave(parentSessionId)
+    const quietParents = new Map<string, { parent: RootBinding; count: number; firstDurationMs?: number }>()
+    for (const { message, report, durationMs } of delivered) {
+      if (message.mode === 'inject' && report.causality === 'report' && !waking.has(message.parent.sessionId)) {
+        const entry = quietParents.get(message.parent.sessionId)
+        if (entry) {
+          entry.count++
+          if (entry.firstDurationMs === undefined && durationMs !== undefined) entry.firstDurationMs = durationMs
+        } else quietParents.set(message.parent.sessionId, { parent: message.parent, count: 1, firstDurationMs: durationMs })
+      }
+    }
+    let addedWakeups = false
+    if (quietParents.size) await this.delegations(runId, ({ edges, wakeups }) => {
+      const waitingBarrier = new Set([...edges.values()].filter(isBarrierEdge).map(edge => edge.from.sessionId))
+      for (const { parent, count, firstDurationMs } of quietParents.values()) {
+        if (!waitingBarrier.has(parent.sessionId)) {
+          wakeups.set(parent.sessionId, parent)
+          this.clearBufferedWave(parent.sessionId)
+          addedWakeups = true
+        } else {
+          this.noteBufferedReport(runId, parent, count, firstDurationMs)
+        }
+      }
     })
 
     const byKey = await this.settlementJournal(runId, async (reports, save) => {
@@ -1097,7 +1333,7 @@ export class FederationSettlement {
       if (confirmed.size) await save()
       return byKey
     })
-    if (pending.length || quietParents.length) void this.reconcile(runId).catch(error => this.options.onReconcileError?.(error))
+    if (pending.length || addedWakeups) void this.reconcile(runId).catch(error => this.options.onReconcileError?.(error))
     for (const w of waiters) {
       if (errors.has(w.turn.key)) w.reject(errors.get(w.turn.key))
       else w.resolve(byKey.get(w.turn.key))

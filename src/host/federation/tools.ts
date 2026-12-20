@@ -14,7 +14,7 @@ import { inferScheduleScope, scheduleChange, scheduleDraft, scheduleScope } from
 import type { Input } from '../../shared/runtime.js'
 import { readToolRegistry, registerSeatTool } from '../isolation/index.js'
 import { scheduleTiming, timingFields, toolTiming } from '../team-runtime/schedules.js'
-import type { ActiveDelegation, FederationSettlement } from './settlement.js'
+import { isBarrierEdge, type ActiveDelegation, type FederationSettlement, type StragglerCheckpoint } from './settlement.js'
 import type { FederationStore } from './store.js'
 import { mayManageTask, type TeamTaskStore } from './tasks.js'
 import type { ScopedBriefStore } from './briefs.js'
@@ -46,6 +46,7 @@ export interface FederatedToolServices {
   delegations?: {
     activeOf(parent: RootBinding): Promise<ActiveDelegation[]>
     onChanged(listener: (event: { runId: string; parentSessionId: string; remaining: number }) => void): () => void
+    onStragglerCheckpoint?(listener: (event: StragglerCheckpoint) => void): () => void
   }
   waitForDeliveries?: (sessionId: string) => Promise<void>
   quiescence?: {
@@ -78,10 +79,13 @@ function toolSpec<S extends z.ZodObject>(effect: ToolWorkEffect, schema: S, read
 const toolSpecs = {
   send_message: toolSpec('work', z.strictObject({
     agent: id, message: id, intent: messageIntent.optional(), scopes: z.array(z.string()).optional(),
+    independent: z.boolean().optional(),
   })),
   list_agents: toolSpec('non-work', z.strictObject({}), true),
   interrupt_agent: toolSpec('work', z.strictObject({ agent: id, expectedTurn: z.int().positive(), expectedGeneration: revision })),
-  wait_agent: toolSpec('non-work', z.strictObject({})),
+  wait_agent: toolSpec('non-work', z.strictObject({
+    mode: z.enum(['barrier', 'any', 'all']).optional(),
+  })),
   team_task_create: toolSpec('non-work', z.strictObject({
     title: id, description: id.optional(), owner: id.optional(), blockedBy: z.array(id).optional(), expectedRevision: revision.optional(),
     writeScopes: z.array(id).optional(),
@@ -140,11 +144,12 @@ function isWakingInboxMessage({ source }: UserMessage, hasOpenDelegations: boole
     ('reason' in source && typeof source.reason === 'string' && source.reason !== 'completed')
 }
 
+type WaitMode = 'barrier' | 'any' | 'all'
 type WaitResult = {
   timedOut: false
   allSettled: boolean
   activeDelegations: string[]
-  reason: 'all_settled' | 'input_arrived' | 'delegations_idle'
+  reason: 'all_settled' | 'barrier_settled' | 'partial_settled' | 'straggler_checkpoint' | 'input_arrived' | 'delegations_idle'
   idleDelegations?: string[]
 }
 
@@ -167,13 +172,17 @@ function sameQuiescence(a: QuiescenceSnapshot, b: QuiescenceSnapshot) {
 }
 
 function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServices, parent: RootBinding,
-  hasNativeSubagents: (signal: AbortSignal) => Promise<boolean>, seen: Set<MessageId>, signal: AbortSignal) {
+  hasNativeSubagents: (signal: AbortSignal) => Promise<boolean>, seen: Set<MessageId>, signal: AbortSignal,
+  mode: WaitMode = 'barrier') {
   const activeOf = async () => (await services.delegations?.activeOf(parent)) ?? []
   const { quiescence } = services
   return new Promise<{ result: WaitResult; active: readonly ActiveDelegation[] }>((resolve, reject) => {
     let done = false
     let checking = 0
     let fanIn: { delivered: boolean } | undefined
+    let initialBarrier: boolean | undefined
+    let knownOpenIds: Set<string> | undefined
+    let partialSettled = false
     const inserted = new Map<MessageId, UserMessage>()
     const watched = new Set([parent.sessionId])
     let candidate: AbortController | undefined
@@ -185,6 +194,7 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
       if (done) return
       done = true
       offDelegations?.()
+      offStraggler?.()
       offInbox()
       offDisposed()
       offNativeStart()
@@ -196,7 +206,14 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
     }
     const fail = (error: unknown) => finish(() => reject(error))
     const onAbort = () => fail(signal.reason)
+    const markBufferedSeen = () => {
+      for (const message of [...(agent.inbox?.nextStep ?? []), ...inserted.values()]) {
+        if (isBufferedReport(message)) seen.add(message.id)
+      }
+    }
     const complete = (reason: WaitResult['reason'], active: readonly ActiveDelegation[], question = false) => finish(() => {
+      if (reason === 'barrier_settled' || reason === 'partial_settled' || reason === 'straggler_checkpoint')
+        markBufferedSeen()
       const seats = new Map<string, string>()
       for (const { toSeatId, toDisplayName } of active) {
         if (!seats.has(toSeatId)) seats.set(toSeatId, toDisplayName)
@@ -207,6 +224,10 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
     })
     const wakingInputs = (hasOpenDelegations: boolean) => [...(agent.inbox?.nextStep ?? []), ...inserted.values()]
       .filter(message => !seen.has(message.id) && isWakingInboxMessage(message, hasOpenDelegations || fanIn !== undefined))
+    const unreadBuffered = () => [...(agent.inbox?.nextStep ?? []), ...inserted.values()]
+      .filter(message => !seen.has(message.id) && isBufferedReport(message))
+    const hasOpenTarget = (active: readonly ActiveDelegation[]) =>
+      mode === 'barrier' && initialBarrier ? active.some(isBarrierEdge) : active.length > 0
     const checkQuiescence = () => {
       if (!quiescence || done || candidate) return
       const check = new AbortController()
@@ -231,28 +252,46 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
       const revision = ++checking
       let active = await activeOf()
       if (done || revision !== checking) return
+      if (initialBarrier === undefined) initialBarrier = active.some(isBarrierEdge)
+      const currentIds = new Set(active.map(edge => edge.id))
+      if (knownOpenIds) {
+        for (const id of knownOpenIds) if (!currentIds.has(id)) partialSettled = true
+      }
+      knownOpenIds = currentIds
+      let openTarget = hasOpenTarget(active)
       let waking = wakingInputs(active.length > 0)
-      if (!waking.length && !active.length && !fanIn && services.waitForDeliveries) {
+      let anyReports = mode === 'any' ? unreadBuffered() : []
+      if (!waking.length && (!openTarget || (mode === 'any' && partialSettled)) && !fanIn && services.waitForDeliveries) {
         // The ledger can reach zero before the final report is put in the inbox.
         await services.waitForDeliveries(agent.id)
         active = await activeOf()
         if (done || revision !== checking) return
+        const latestIds = new Set(active.map(edge => edge.id))
+        for (const id of knownOpenIds) if (!latestIds.has(id)) partialSettled = true
+        knownOpenIds = latestIds
+        openTarget = hasOpenTarget(active)
         waking = wakingInputs(active.length > 0)
+        anyReports = mode === 'any' ? unreadBuffered() : []
       }
-      if (!waking.length && (active.length || fanIn?.delivered === false)) return
+      const readyForAny = mode === 'any' && (partialSettled || anyReports.length > 0)
+      if (!waking.length && !readyForAny && (openTarget || fanIn?.delivered === false)) return
+      if (!waking.length && readyForAny && fanIn?.delivered === false) return
       const hasNative = active.length === 0 && await hasNativeSubagents(signal)
       if (done || revision !== checking) return
       for (const message of waking) seen.add(message.id)
+      for (const message of anyReports) seen.add(message.id)
       if (waking.some(({ source }) => source.kind === 'agent-message' && 'intent' in source && source.intent === 'question')) complete('input_arrived', active, true)
       else if (!active.length && !hasNative) complete('all_settled', active)
       else if (waking.length) complete('input_arrived', active)
+      else if (mode === 'barrier' && initialBarrier && !active.some(isBarrierEdge)) complete('barrier_settled', active)
+      else if (readyForAny) complete('partial_settled', active)
     }
     const offInbox = scope.on('agent/inbox/inserted', ({ agent: recipient, message }) => {
       if (recipient !== agent || done || seen.has(message.id)) return
       if (isDirectNoticeSource(message.source)) return
       // Buffered settlements are still available in nextStep. Keep other live
       // insertions too, including user messages queued for a later turn.
-      if (isWakingInboxMessage(message, true)) {
+      if (isWakingInboxMessage(message, true) || (mode === 'any' && isBufferedReport(message))) {
         invalidate()
         inserted.set(message.id, message)
       }
@@ -268,6 +307,23 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
     const offDisposed = scope.on('agent/disposed', ({ agent: disposed }) => {
       if (disposed === agent) fail(new FederationError('ADDRESS_UNAVAILABLE', 'wait_agent caller was disposed'))
     })
+    const offStraggler = mode === 'barrier' ? services.delegations?.onStragglerCheckpoint?.(event => {
+      if (done || event.runId !== parent.runId || event.parentSessionId !== agent.id) return
+      void (async () => {
+        await services.waitForDeliveries?.(agent.id)
+        const active = await activeOf()
+        if (done) return
+        if (!active.length) {
+          await refresh()
+          return
+        }
+        if (initialBarrier && !active.some(isBarrierEdge)) {
+          complete('barrier_settled', active)
+          return
+        }
+        if (active.some(isBarrierEdge)) complete('straggler_checkpoint', active)
+      })().catch(fail)
+    }) : undefined
     const offDelegations = services.delegations?.onChanged(event => {
       if (done || event.runId !== parent.runId) return
       if (watched.has(event.parentSessionId)) {
@@ -275,7 +331,8 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
         checkQuiescence()
       }
       if (event.parentSessionId !== agent.id) return
-      if (event.remaining > 0) {
+      const needsFlush = event.remaining === 0 || mode === 'any'
+      if (!needsFlush) {
         fanIn = undefined
       } else {
         const final = { delivered: false }
@@ -475,7 +532,15 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     if (!children?.length) return
     const names = new Map<string, number>()
     for (const child of children) names.set(child.displayName, (names.get(child.displayName) ?? 0) + 1)
-    const rows = new Map(children.map(child => [child.seatId, {
+    type DirectReportLoadRow = {
+      seat: string
+      seatId?: string
+      status: 'running' | 'idle'
+      openDelegations: number
+      independentDelegations?: number
+      unreadBufferedReports: number
+    }
+    const rows = new Map<string, DirectReportLoadRow>(children.map(child => [child.seatId, {
       seat: child.displayName, ...(names.get(child.displayName)! > 1 && { seatId: child.seatId }),
       status: scope.agents.get(child.currentSessionId as SessionId)?.status === 'running' ? 'running' : 'idle',
       openDelegations: 0, unreadBufferedReports: 0,
@@ -483,8 +548,11 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     const bySession = new Map(children.map(child => [child.currentSessionId, child]))
     for (const edge of active) {
       const child = bySession.get(edge.toSessionId)
-      if (child && child.seatId === edge.toSeatId && child.currentGeneration === edge.toGeneration)
-        rows.get(child.seatId)!.openDelegations++
+      if (child && child.seatId === edge.toSeatId && child.currentGeneration === edge.toGeneration) {
+        const row = rows.get(child.seatId)!
+        row.openDelegations++
+        if (edge.independent) row.independentDelegations = (row.independentDelegations ?? 0) + 1
+      }
     }
     for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
       const { source } = message
@@ -512,7 +580,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     return turn.openTurnStartSeq === null ? null : { live, turn: turn.lastTurn }
   }
 
-  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice only for non-actionable updates to running peers or direct reports. Never send notice to your parent. Peer questions are for short consultations. Transfer work via handoff or have the common supervisor assign it. Optional scopes on assign/handoff share paths or resource IDs with the recipient and check for overlap. Omit scopes for question, notice, report, or read-only work. For your parent, ask a question or finish your turn for automatic delivery. Omitted intent defaults to assign for direct reports and question for other neighbors.',
+  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice only for non-actionable updates to running peers or direct reports. Never send notice to your parent. Peer questions are for short consultations. Transfer work via handoff or have the common supervisor assign it. Optional scopes on assign/handoff share paths or resource IDs with the recipient and check for overlap. Omit scopes for question, notice, report, or read-only work. Set independent: true only on assign/handoff for a long-running or standalone task decoupled from the current batch barrier. For your parent, ask a question or finish your turn for automatic delivery. Omitted intent defaults to assign for direct reports and question for other neighbors.',
     async (args, { seats, self }, exec) => {
       const { parent, siblings, children } = projectNeighborhood(seats, seatId)
       const toSeatId = resolveAddress(args.agent, parent ? [parent, ...siblings, ...children] : children)
@@ -531,7 +599,9 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
           })) throw new ReportNotReady()
         receipt = await services.send({ from: rootBinding(self), toSeatId, text: args.message, mode, locale: language,
           turn: scope.agents.turnBoundaryOf(agent.session).lastTurn, senderSeq: agent.session.seq - 1,
-          deliveryId: exec.callId, ...(args.scopes && { scopes: args.scopes }), ...(args.intent ? { intent: args.intent } : {}) }, exec.signal)
+          deliveryId: exec.callId, ...(args.scopes && { scopes: args.scopes }),
+          ...(args.independent !== undefined && { independent: args.independent }),
+          ...(args.intent ? { intent: args.intent } : {}) }, exec.signal)
       } catch (error) {
         if (!(error instanceof ReportNotReady)) throw error
         return { accepted: false, status: 'not_sent', reason: 'delegations_pending',
@@ -584,13 +654,13 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       return { accepted: true }
     })
   tool('wait_agent', language === 'zh'
-    ? '仅等待直属下属和私有子代理完成工作，不等待上级或同级的答复。叶席可等待自己启动的原生私有子代理。向上级或同级提问后，直接结束本轮等待来信，不要调用 wait_agent。全部结单即返回。上级指令、下属请示、异常或用户插话会打断等待。delegations_idle 表示仍有委派但全员停工，请向列出的下属确认阻塞。'
-    : 'Wait only for direct reports and private subagents to finish. Leaf seats can wait for their own native subagents. This tool does not wait for replies from your supervisor or peers. After asking them a question, end the turn and await their reply without calling wait_agent. Returns when all work settles. Supervisor instructions, child questions, failures and user input interrupt the wait. On delegations_idle, check blockers with the listed reports.',
-    async (_, { self }, exec) => {
+    ? '仅等待直属下属和私有子代理完成工作，不等待上级或同级的答复。叶席可等待自己启动的原生私有子代理。向上级或同级提问后，直接结束本轮等待来信，不要调用 wait_agent。全部结单即返回。默认 mode="barrier" 等当前普通委派全部结单（若仅有独立委派则等独立委派结单）；mode="any" 任一下属交卷即返回；mode="all" 等含独立委派在内的全部任务结单。上级指令、下属请示、异常或用户插话会打断等待。delegations_idle 表示仍有委派但全员停工，请向列出的下属确认阻塞。'
+    : 'Wait only for direct reports and private subagents to finish. Leaf seats can wait for their own native subagents. This tool does not wait for replies from your supervisor or peers. After asking them a question, end the turn and await their reply without calling wait_agent. Returns when all work settles. Default mode="barrier" waits for all regular delegations (or remaining independent ones if none); mode="any" returns as soon as any report finishes; mode="all" waits for every delegation including independent ones. Supervisor instructions, child questions, failures and user input interrupt the wait. On delegations_idle, check blockers with the listed reports.',
+    async (args, { self }, exec) => {
       if (!reportedInput || reportedInput.rootCallId !== exec.rootCallId)
         reportedInput = { rootCallId: exec.rootCallId, ids: new Set() }
       const { result, active } = await waitForAgent(scope, agent, services, rootBinding(self), hasNativeSubagents,
-        reportedInput.ids, AbortSignal.any([exec.signal, lifetime.signal]))
+        reportedInput.ids, AbortSignal.any([exec.signal, lifetime.signal]), args.mode ?? 'barrier')
       return { ...result, ...loadTail(projectLoad(active)) }
     })
   tool('team_task_create', 'Create a pending task with optional description, visible dependencies, and writeScopes listing files or directories this task owns. Address the owner by seat ID or unique display name. The board revision is optional.',

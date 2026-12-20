@@ -29,6 +29,7 @@ const document = z.object({
   configs: z.array(config),
   generations: z.array(
     federationGenerationSchema.extend({
+      baseRoleRev: z.int().optional(),
       handoff: z.string().optional(),
       roleSnapshotHash: z.string(),
       memoryIds: z.array(z.string()),

@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Decoupled fan-in (`independent` edges & scoped `wait_agent` modes)**: Added optional `independent: true` on `send_message` delegations and `mode: "barrier" | "any" | "all"` (default `"barrier"`) on `wait_agent`, allowing independent long-running delegations to settle on their own track without blocking fast-batch barrier releases (`134.69s → 33.72s`, `−75.0%` fast-batch latency in live A/B verification).
+- **Scale-adaptive straggler early-release guard**: Added a single-shot wave checkpoint (`W(k, d1) = clamp(min(B/k, α·d1), W_min, W_max)`, default `B = 180s`, `α = 2`, `W_min = 30s`, `W_max = 180s`) that wakes a manager once when buffered completions wait behind an unannounced slow sibling, even when no `independent: true` flag was set—then clears the wave timer to prevent repeat spam while producing `0` spurious wakes on 4-layer 13-seat Cookiecutter (`367/367` in `6.61m`).
+- **In-generation immutable prefix $P_0$ & zero-click role/memory hot evolution**: Kept each seat's initial system prompt $P_0$ byte-identical across its generation (preserving KV prefix cache) with a `+21`-token static delegation clause that resolves OpenAI `system > user` instruction-hierarchy conflicts, paired with exact content-hash tail diffs (`<role-upgrade-delta>`), `RED LINE` invalidation of updated/deleted same-name cards already read in the session, bounded inline bodies vs. truncated preview + mandatory `skill` re-read for oversized cards (`> 3,000` chars), and automatic delta re-injection after `/compact` or `CONTEXT_WINDOW_EXCEEDED` eviction.
+
+### Changed
+- **Verification suite**: Expanded automated unit and integration coverage to **1,223 / 1,223** passing tests covering decoupled fan-in, scale-adaptive straggler backoff, zero-click hot role/memory upgrades, oversized card re-read triggers, and compaction/overflow recovery.
+
+### Documentation
+- Updated `docs/FEDERATION-COLLABORATION-THEORY.md` (Formulas 7–10, Decisions 10–11, regression checklist, and evidence index), `docs/DESIGN.md` (§2.9–§2.10), `docs/FEDERATION-IRON-LAWS.md` (Rule II scale-adaptive guard & Rule V in-generation prefix immutability), `docs/BENCHMARKS.md` (§9.6), and `README.zh-CN.md`.
+
 ## [0.7.0-rc.1] - 2026-12-19
 
 ### Added

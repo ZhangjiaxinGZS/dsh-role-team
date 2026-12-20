@@ -74,6 +74,7 @@ export interface FederationMessage {
   causality?: DeliveryCausality
   intent?: MessageIntent
   scopes?: string[]
+  independent?: boolean
   urgent?: boolean
 }
 export interface SettlementMessage extends FederationMessage { parent: RootBinding }
@@ -81,7 +82,8 @@ const receipt = z.object({
   from: binding, to: binding, deliveryId: z.string(), turn: z.int(), senderSeq: z.int(),
   relation: z.enum(['parent', 'sibling', 'child']), kind: z.enum(['direct', 'settlement']),
   topologyRevision: z.int(), textHash: z.string(), requestedMode: z.enum(['steer', 'followup', 'inject', 'wake']),
-  scopes: z.array(z.string()).optional(), intent: messageIntent.optional(), urgent: z.boolean().optional(),
+  scopes: z.array(z.string()).optional(), intent: messageIntent.optional(), independent: z.boolean().optional(),
+  urgent: z.boolean().optional(),
   status: z.enum(['unconfirmed', 'confirmed']),
   confirmationOrder: z.int().positive().optional(),
 })
@@ -115,7 +117,7 @@ function legacyIntent(receipt: DeliveryReceipt): MessageIntent {
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'team-fan-in-ready': { kind: 'team-fan-in-ready'; form: 'notice' }
+    'team-fan-in-ready': { kind: 'team-fan-in-ready'; form: 'notice'; reason?: 'reconcile' | 'straggler' }
   }
 }
 
@@ -225,14 +227,25 @@ export class FederationTransport {
     await this.targetQueues.get(sessionId)?.catch(() => {})
   }
 
-  async wakeBufferedSettlements(target: RootBinding, isActive: () => Promise<boolean>) {
+  async wakeBufferedSettlements(
+    target: RootBinding,
+    isActive: () => Promise<boolean>,
+    reason: 'reconcile' | 'straggler' = 'reconcile',
+    locale?: 'zh' | 'en',
+  ): Promise<boolean | 'running'> {
     if (!(await isActive())) return true
     const recipient = await this.host.resolveAgent(target.sessionId)
     return queueByKey(this.targetQueues, target.sessionId, async () => {
-      if (!(await isActive()) || recipient.isRunning?.() || !recipient.hasBufferedSettlements?.()) return true
+      if (!(await isActive()) || !recipient.hasBufferedSettlements?.()) return true
+      if (recipient.isRunning?.()) return reason === 'straggler' ? 'running' : true
+      const text = reason === 'straggler'
+        ? (locale === 'zh'
+          ? '部分直属下属已完工并空闲，其余委派仍在运行。请先查看已缓冲的汇报，按需验收或派发新任务，也可继续等待剩余结果。'
+          : 'Some direct reports have finished and are idle while other delegations are still running. Review the buffered reports to verify or assign new work, or continue waiting.')
+        : 'The remaining delegation changed. Review the buffered reports.'
       recipient.enqueue('followup', createUserMessage({
-        source: { kind: 'team-fan-in-ready', form: 'notice' },
-        content: [{ type: 'text', text: 'The remaining delegation changed. Review the buffered reports.' }],
+        source: { kind: 'team-fan-in-ready', form: 'notice', ...(reason === 'straggler' ? { reason } : {}) },
+        content: [{ type: 'text', text }],
       }))
       return recipient.flush()
     })
@@ -313,9 +326,10 @@ export class FederationTransport {
           const route = initial[i]
           const intent = m.intent ?? defaultIntent(route.relation, kind)
           const scopes = intent === 'assign' || intent === 'handoff' ? messageScopes(m.scopes) : undefined
+          const independent = (intent === 'assign' || intent === 'handoff') && m.independent === true ? true : undefined
           const expected = receipt.parse({ ...route, from: m.from, turn: m.turn, senderSeq: m.senderSeq,
             requestedMode: m.mode, textHash: federationDigest(m.text), deliveryId: m.deliveryId, kind, status: 'unconfirmed',
-            intent, ...(scopes && { scopes }), urgent: m.urgent })
+            intent, ...(scopes && { scopes }), ...(independent && { independent }), urgent: m.urgent })
           const prior = rows.find(r => r.deliveryId === m.deliveryId && r.kind === kind)
           if (!prior) { rows.push(expected); return expected }
           const compatibleMode = prior.requestedMode === m.mode ||
@@ -327,9 +341,11 @@ export class FederationTransport {
             ? m.intent === undefined || m.intent === legacyIntent(prior)
             : prior.intent === expected.intent
           const compatibleUrgency = prior.intent === undefined || (prior.urgent === true) === (m.urgent === true)
+          const compatibleIndependent = (prior.independent === true) === (expected.independent === true)
           if (!sameRoot(expected.to, prior.to) || !sameRoot(expected.from, prior.from) || prior.turn !== m.turn ||
             JSON.stringify(prior.scopes) !== JSON.stringify(scopes) ||
-            prior.textHash !== expected.textHash || !compatibleMode || !compatibleIntent || !compatibleUrgency)
+            prior.textHash !== expected.textHash || !compatibleMode || !compatibleIntent || !compatibleUrgency ||
+            !compatibleIndependent)
             throw new FederationError('OPERATION_ID_CONFLICT')
           if (prior.status === 'unconfirmed') retry.add(key(prior))
           return prior
