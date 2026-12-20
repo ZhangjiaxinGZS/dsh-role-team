@@ -39,6 +39,7 @@ export type Pane = {
   chatHint?: string
   seat?: Seat
   leaderSessionId?: string
+  followsLeaderPermission?: boolean
   workspaceCwd?: string
   readOnly?: boolean
   onSelection?: () => void
@@ -139,6 +140,7 @@ const BoundPane = memo(function BoundPane({
   draftOwner,
   seat,
   leaderSessionId,
+  followsLeaderPermission,
   workspaceCwd,
   readOnly = false,
   onSelection,
@@ -281,6 +283,7 @@ const BoundPane = memo(function BoundPane({
             formalSessionIds,
             seat: readOnly ? undefined : seat,
             leaderSessionId,
+            followsLeaderPermission,
             onSelection,
             toolbarActions,
             chatHint,
@@ -302,6 +305,7 @@ const PaneContext = createContext<{
   onSelection?: () => void
   seat?: Seat
   leaderSessionId?: string
+  followsLeaderPermission?: boolean
 } | null>(null)
 // Instantiated by the DSH renderer underneath the retained reference, including its scoped interaction hook.
 export function SessionChat(
@@ -452,10 +456,24 @@ type PermissionSlot = PropsRuntime<'conversation.input.left'> &
 
 export function ChildPermission(props: PermissionSlot) {
   const pane = useContext(PaneContext)
-  if (!pane?.seat?.parentSeatId || !pane.leaderSessionId || pane.reference.sessionId !== props.sessionId)
-    return null
+  if (!pane || pane.reference.sessionId !== props.sessionId) return null
+  if (pane.seat?.parentSeatId && pane.leaderSessionId) {
+    return (
+      <LeaderPermission key={pane.leaderSessionId} {...props} leaderSessionId={pane.leaderSessionId} />
+    )
+  }
+  if (pane.followsLeaderPermission && pane.seat) {
+    return <FederatedPermissionHint />
+  }
+  return null
+}
+
+function FederatedPermissionHint() {
+  const { t } = useUi()
   return (
-    <LeaderPermission key={pane.leaderSessionId} {...props} leaderSessionId={pane.leaderSessionId} />
+    <Tooltip label={t('followLeaderHint')} side="top" delayMs={400} portal>
+      <span className="rt-permission-hint">{t('followLeader')}</span>
+    </Tooltip>
   )
 }
 

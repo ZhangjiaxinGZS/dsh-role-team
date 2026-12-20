@@ -5,7 +5,7 @@ import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { useEffect, useState } from 'react'
 import type { Ui } from '../ui.js'
-import { teamMessage } from './team-report-folding.js'
+import { parseFederationSettlementHeader, teamMessage } from './team-report-folding.js'
 
 type TailProps = PropsRuntime<'conversation.chat.turnTail'>
 type Receipt = { time: number; text: string; turn?: number }
@@ -26,11 +26,11 @@ export function receivedReports(window: SessionEventWindow, child: string): Rece
         const sender = source.senderSessionId ?? (from && typeof from === 'object' && 'sessionId' in from ? from.sessionId : undefined)
         if (sender !== child) continue
         const text = message.content.flatMap(b => b.type === 'text' ? [b.text] : []).join('')
-        const newline = text.indexOf('\n')
-        const header = newline >= 0 && / · turn (\d+) · (?:human|agent|mixed|system) · completed$/u.exec(text.slice(0, newline))
-        if (!header || ('turn' in source && source.turn !== Number(header[1]))) continue
+        const senderSeatId = 'senderSeatId' in source && typeof source.senderSeatId === 'string' ? source.senderSeatId : undefined
+        const header = parseFederationSettlementHeader(text, senderSeatId)
+        if (!header || header.reason !== 'completed' || ('turn' in source && source.turn !== header.turn)) continue
         seen.add(message.id)
-        receipts.push({ time: event.time, turn: Number(header[1]), text: text.slice(newline + 1).trim() })
+        receipts.push({ time: event.time, turn: header.turn, text: text.slice(header.bodyOffset).trim() })
         continue
       }
       if (source.kind !== 'subagent-settled' || source.senderSessionId !== child) continue

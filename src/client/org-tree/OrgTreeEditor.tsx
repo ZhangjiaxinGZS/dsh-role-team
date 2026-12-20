@@ -32,6 +32,7 @@ import {
   briefChanges,
   children,
   fromDetail,
+  middleManagerMissingDuty,
   mime,
   parkedCount,
   projectBriefs,
@@ -526,6 +527,7 @@ function Editor(props: EditorProps) {
       lead = s.seatId === tree.leader,
       opened = selected === s.seatId
     const carrying = drag?.kind === 'seat' && drag.id === s.seatId
+    const missingDuty = middleManagerMissingDuty(tree, s, props.roles)
     return (
       <li key={s.seatId}>
         <div
@@ -582,6 +584,7 @@ function Editor(props: EditorProps) {
               </button>
             </span>
           </div>
+          {missingDuty && <small className="rt-org-duty-hint">{t('orgTreeManagerDutyHint')}</small>}
           {briefs
             .filter((b) => b.ownerSeatId === s.seatId && reports.length > 0)
             .map((b) => tag({ kind: 'brief', id: b.briefId }, t('orgTreeBriefTag') + ' · ' + s.displayName))}
@@ -649,6 +652,7 @@ function Editor(props: EditorProps) {
       const reports = children(tree, id)
       const leader = id === tree.leader
       const closed = folded.has(id) || (drag?.kind === 'seat' && drag.id === id)
+      const missingDuty = middleManagerMissingDuty(tree, seat, props.roles)
       const item = { kind: 'seat', id } as const
       function rename(value: string) {
         const name = value.trim()
@@ -710,6 +714,7 @@ function Editor(props: EditorProps) {
               )}
             </span>
           </div>
+          {missingDuty && <small className="rt-org-duty-hint rt-live-duty-hint">{t('orgTreeManagerDutyHint')}</small>}
         </li>,
       )
       if (!closed) for (const child of reports) visit(child, depth + 1)

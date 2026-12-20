@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -15,7 +16,7 @@ import type { RoleTeamRpc } from '../../shared/index.js'
 import { canReport, ReportOption } from '../workbench/ReportOption.js'
 import { BriefConflictDialog } from './BriefConflictDialog.js'
 import {
-  isTopologyConflict, topologyConflictCode, Notice, teamError, useAction, useUi,
+  isTopologyConflict, topologyConflictCode, Notice, StopTeamModal, teamError, useAction, useUi,
   type Seat, type FederatedTeamDetail as Detail, type Ui,
 } from '../ui.js'
 import {
@@ -24,6 +25,7 @@ import {
   type BriefMove,
   children,
   fromDetail,
+  middleManagerMissingDuty,
   mime,
   relocate,
   topology,
@@ -40,6 +42,7 @@ import type { OrgRoleChoice } from './types.js'
 
 export interface LiveMemberTreeProps {
   runId: string
+  teamTitle?: string
   seats: Seat[]
   active: boolean
   target: string
@@ -508,6 +511,54 @@ export function ActionIcon({ kind }: { kind: keyof typeof actionPaths }) {
   )
 }
 
+export function preferredScrollBehavior(): ScrollBehavior {
+  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+}
+
+export function scrollActivePillIntoView(
+  container: HTMLElement | null,
+  selector: string,
+  behavior: ScrollBehavior = preferredScrollBehavior(),
+) {
+  if (!container) return
+  const active = container.querySelector<HTMLElement>(selector)
+  if (!active) return
+  const containerRect = container.getBoundingClientRect()
+  const activeRect = active.getBoundingClientRect()
+  if (containerRect.width > 0 && activeRect.width > 0) {
+    const viewLeft = containerRect.left + container.clientLeft
+    const viewWidth = container.clientWidth || containerRect.width
+    const viewRight = viewLeft + viewWidth
+    if (activeRect.left >= viewLeft - 1 && activeRect.right <= viewRight + 1) return
+    const itemLeft = activeRect.left - viewLeft + container.scrollLeft
+    const itemRight = itemLeft + activeRect.width
+    const maxScroll = Math.max(container.scrollWidth - viewWidth, itemRight - viewWidth, 0)
+    const targetLeft =
+      activeRect.width >= viewWidth ? itemLeft : itemLeft + activeRect.width / 2 - viewWidth / 2
+    const nextLeft = Math.max(0, Math.min(maxScroll, Math.round(targetLeft)))
+    if (typeof container.scrollTo === 'function') container.scrollTo({ left: nextLeft, behavior })
+    else container.scrollLeft = nextLeft
+    return
+  }
+  if (active.offsetWidth > 0 && container.clientWidth > 0) {
+    const itemLeft = active.offsetLeft
+    const itemRight = itemLeft + active.offsetWidth
+    if (itemLeft >= container.scrollLeft - 1 && itemRight <= container.scrollLeft + container.clientWidth + 1) return
+    const maxScroll = Math.max(container.scrollWidth - container.clientWidth, itemRight - container.clientWidth, 0)
+    const targetLeft =
+      active.offsetWidth >= container.clientWidth
+        ? itemLeft
+        : itemLeft + active.offsetWidth / 2 - container.clientWidth / 2
+    const nextLeft = Math.max(0, Math.min(maxScroll, Math.round(targetLeft)))
+    if (typeof container.scrollTo === 'function') container.scrollTo({ left: nextLeft, behavior })
+    else container.scrollLeft = nextLeft
+    return
+  }
+  active.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior })
+}
+
+const STRIP_SETTLE_MS = 350
+
 export function LiveMemberTree(props: LiveMemberTreeProps) {
   return <MemberTree key={props.runId} {...props} />
 }
@@ -520,6 +571,7 @@ function MemberTree(props: LiveMemberTreeProps) {
   const [detail, setDetail] = useState<Detail>()
   const [error, setError] = useState('')
   const [conflict, setConflict] = useState<{ move: BriefMove; base: Detail }>()
+  const [stopConfirm, setStopConfirm] = useState(false)
   function busyNotice(team: Detail, ids = [...team.busySeatIds, ...team.pendingApprovalSeatIds]) {
     const blockingSeatNames = team.seats.filter(s => s.status === 'active' && ids.includes(s.seatId)).map(s => s.displayName)
     return teamError(t, 'TEAM_BUSY_REORG_BLOCKED', { blockingSeatNames })!
@@ -594,7 +646,7 @@ function MemberTree(props: LiveMemberTreeProps) {
       nudge?.cancel()
     }
   }, [remindOnOutsidePress])
-  const locked = !!(draft || drag || picker || conflict || review || action.busy)
+  const locked = !!(draft || drag || picker || conflict || review || stopConfirm || action.busy)
   const lock = useRef(false)
   lock.current = locked
   const timer = useRef<number>()
@@ -604,6 +656,36 @@ function MemberTree(props: LiveMemberTreeProps) {
   const clearTimer = () => window.clearTimeout(timer.current)
   const suppressHover = useRef(false)
   const [hoveredSeat, setHoveredSeat] = useState<{ seatId: string; source: 'strip' | 'tree' }>()
+  const hoveredSeatRef = useRef(hoveredSeat)
+  hoveredSeatRef.current = hoveredSeat
+  const strip = useRef<HTMLDivElement>(null)
+  const stripHovered = useRef(false)
+  const stripInteracting = useRef(false)
+  const stripSettleTimer = useRef<number>()
+  const clearStripSettle = useCallback(() => {
+    window.clearTimeout(stripSettleTimer.current)
+    stripSettleTimer.current = undefined
+  }, [])
+  const ensureActivePillVisible = useCallback(
+    (behavior?: ScrollBehavior) => {
+      if (props.mobile) return
+      clearStripSettle()
+      scrollActivePillIntoView(strip.current, '.rt-live-pill[aria-pressed="true"]', behavior)
+    },
+    [props.mobile, clearStripSettle],
+  )
+  const scheduleStripSettle = useCallback(
+    (delay = STRIP_SETTLE_MS) => {
+      clearStripSettle()
+      stripSettleTimer.current = window.setTimeout(() => {
+        stripSettleTimer.current = undefined
+        if (!stripHovered.current && !stripInteracting.current && hoveredSeatRef.current?.source !== 'tree') {
+          ensureActivePillVisible()
+        }
+      }, delay)
+    },
+    [clearStripSettle, ensureActivePillVisible],
+  )
   function clearHover() {
     setHoveredSeat(undefined)
   }
@@ -629,8 +711,11 @@ function MemberTree(props: LiveMemberTreeProps) {
   }
   function leave() {
     inside.current = false
+    stripHovered.current = false
+    const hadHover = !!hoveredSeatRef.current
     clearHover()
     clearTimer()
+    if (!hadHover && !stripInteracting.current) ensureActivePillVisible()
     if (!props.mobile && !lock.current)
       timer.current = window.setTimeout(() => {
         if (!lock.current && !inside.current) expand(false)
@@ -1199,30 +1284,115 @@ function MemberTree(props: LiveMemberTreeProps) {
     visit(null)
     return ordered
   }, [props.seats, props.mobile])
-  const { working, approval } = useActivitySummary(props.active ? pills.map(({ seat }) => seat.currentSessionId) : [])
-  const strip = useRef<HTMLDivElement>(null)
+  const activeSessionIds = useMemo(
+    () => (props.active ? props.seats.filter((s) => s.status === 'active').map((s) => s.currentSessionId) : []),
+    [props.active, props.seats],
+  )
+  const { working, approval } = useActivitySummary(activeSessionIds)
+  const hasRunning = props.active && (working > 0 || approval > 0)
   useEffect(() => {
     const element = strip.current
-    if (!element) return
+    if (!element || props.mobile) return
     const wheel = (event: WheelEvent) => {
       if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY) return
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientWidth : 1
       const before = element.scrollLeft
       element.scrollLeft += event.deltaY * unit
-      if (element.scrollLeft !== before) event.preventDefault()
+      if (element.scrollLeft !== before) {
+        event.preventDefault()
+        if (!stripHovered.current && !stripInteracting.current && hoveredSeatRef.current?.source !== 'tree') {
+          scheduleStripSettle()
+        }
+      }
     }
+    const onScroll = () => {
+      if (!stripHovered.current && !stripInteracting.current && hoveredSeatRef.current?.source !== 'tree') {
+        scheduleStripSettle()
+      }
+    }
+    const onScrollEnd = () => {
+      if (!stripHovered.current && !stripInteracting.current && hoveredSeatRef.current?.source !== 'tree') {
+        ensureActivePillVisible()
+      }
+    }
+    const onTouchStart = () => {
+      stripInteracting.current = true
+      stripHovered.current = false
+      clearStripSettle()
+    }
+    const onTouchEnd = () => {
+      stripInteracting.current = false
+      if (!stripHovered.current && hoveredSeatRef.current?.source !== 'tree') {
+        scheduleStripSettle()
+      }
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      stripInteracting.current = true
+      if (event.pointerType && event.pointerType !== 'mouse') stripHovered.current = false
+      clearStripSettle()
+    }
+    const onPointerEnd = () => {
+      if (!stripInteracting.current) return
+      stripInteracting.current = false
+      if (!stripHovered.current && hoveredSeatRef.current?.source !== 'tree') {
+        scheduleStripSettle()
+      }
+    }
+    const observer =
+      typeof ResizeObserver === 'undefined'
+        ? undefined
+        : new ResizeObserver(() => {
+            if (!stripHovered.current && !stripInteracting.current && hoveredSeatRef.current?.source !== 'tree') {
+              ensureActivePillVisible()
+            }
+          })
+    observer?.observe(element)
     element.addEventListener('wheel', wheel, { passive: false })
-    return () => element.removeEventListener('wheel', wheel)
-  }, [props.mobile])
+    element.addEventListener('scroll', onScroll, { passive: true })
+    element.addEventListener('scrollend', onScrollEnd, { passive: true })
+    element.addEventListener('touchstart', onTouchStart, { passive: true })
+    element.addEventListener('touchend', onTouchEnd, { passive: true })
+    element.addEventListener('touchcancel', onTouchEnd, { passive: true })
+    element.addEventListener('pointerdown', onPointerDown, { passive: true })
+    window.addEventListener('pointerup', onPointerEnd, { passive: true })
+    window.addEventListener('pointercancel', onPointerEnd, { passive: true })
+    return () => {
+      observer?.disconnect()
+      element.removeEventListener('wheel', wheel)
+      element.removeEventListener('scroll', onScroll)
+      element.removeEventListener('scrollend', onScrollEnd)
+      element.removeEventListener('touchstart', onTouchStart)
+      element.removeEventListener('touchend', onTouchEnd)
+      element.removeEventListener('touchcancel', onTouchEnd)
+      element.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('pointerup', onPointerEnd)
+      window.removeEventListener('pointercancel', onPointerEnd)
+      clearStripSettle()
+    }
+  }, [props.mobile, ensureActivePillVisible, scheduleStripSettle, clearStripSettle])
   useEffect(() => {
-    strip.current?.querySelector('[aria-pressed=true]')?.scrollIntoView?.({
-      block: 'nearest', inline: 'nearest',
-      behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
-    })
-  }, [props.target, props.mobile, pills.length])
+    ensureActivePillVisible()
+  }, [props.target, props.mobile, pills.length, ensureActivePillVisible])
+  const wasOpen = useRef(false)
   useEffect(() => {
-    if (!open || !hoveredSeat || props.mobile) return
-    const behavior = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+    if (wasOpen.current && !open && !stripInteracting.current) {
+      ensureActivePillVisible()
+    }
+    wasOpen.current = !!open
+  }, [open, ensureActivePillVisible])
+  const prevHoveredSeat = useRef<typeof hoveredSeat>(undefined)
+  useEffect(() => {
+    const prev = prevHoveredSeat.current
+    prevHoveredSeat.current = hoveredSeat
+    if (props.mobile) return
+    if (!hoveredSeat) {
+      if (prev && !stripHovered.current && !stripInteracting.current) {
+        ensureActivePillVisible()
+      }
+      return
+    }
+    if (!open) return
+    const behavior = preferredScrollBehavior()
     if (hoveredSeat.source === 'strip') {
       const targetRow = Array.from(list.current?.querySelectorAll<HTMLElement>('[data-seat]') ?? [])
         .find((el) => el.dataset.seat === hoveredSeat.seatId)
@@ -1232,11 +1402,12 @@ function MemberTree(props: LiveMemberTreeProps) {
         .find((el) => el.dataset.seat === hoveredSeat.seatId)
       targetPill?.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior })
     }
-  }, [open, hoveredSeat, props.mobile])
+  }, [open, hoveredSeat, props.mobile, ensureActivePillVisible])
   const cancel = () => {
     if (draft?.review && !draft.submitting && drafts.get(props.runId) === draft)
       publishDraft(props.runId, { ...draft, review: undefined })
     setPicker(undefined)
+    setStopConfirm(false)
   }
   return (
     <div
@@ -1290,7 +1461,21 @@ function MemberTree(props: LiveMemberTreeProps) {
               </small>
             )}
           </button>
-          <div className="rt-live-strip" ref={strip} onMouseEnter={() => hoverBar(350)}>
+          <div
+            className="rt-live-strip"
+            ref={strip}
+            onMouseEnter={() => {
+              stripHovered.current = true
+              clearStripSettle()
+              hoverBar(350)
+            }}
+            onMouseLeave={() => {
+              stripHovered.current = false
+              if (!stripInteracting.current && hoveredSeatRef.current?.source !== 'tree') {
+                ensureActivePillVisible()
+              }
+            }}
+          >
             {pills.map(({ seat, manager }) => (
               <button
                 key={seat.seatId}
@@ -1324,6 +1509,15 @@ function MemberTree(props: LiveMemberTreeProps) {
           <header>
             <strong>{t('members')}</strong>
             {props.active && <small className="rt-live-drag-hint">{t('liveTreeDragHint')}</small>}
+            {hasRunning && (
+              <button
+                type="button"
+                className="rt-live-stop-team"
+                onClick={() => setStopConfirm(true)}
+              >
+                {t('stopTeam')}
+              </button>
+            )}
             {props.active && !props.mobile && undo && (
               <button type="button" disabled={!!draft || unavailable} onClick={() => {
                 if (busy) return showBusyNotice()
@@ -1372,6 +1566,7 @@ function MemberTree(props: LiveMemberTreeProps) {
                 const node = displayTree.seats.find((s) => s.seatId === id)!
                 const manager = children(displayTree, id).length > 0
                 const lead = displayTree.leader === id
+                const missingDuty = middleManagerMissingDuty(displayTree, node, props.roles)
                 return (
                   <li
                     key={id}
@@ -1594,6 +1789,7 @@ function MemberTree(props: LiveMemberTreeProps) {
                         </span>
                       )}
                     </div>
+                    {missingDuty && <small className="rt-org-duty-hint rt-live-duty-hint">{t('orgTreeManagerDutyHint')}</small>}
                   </li>
                 )
               })}
@@ -1715,6 +1911,17 @@ function MemberTree(props: LiveMemberTreeProps) {
         name={name(conflict.move.target!)} blocked={frozen || staleChoice}
         warning={busy && detail ? busyNotice(detail) : staleChoice ? t('briefConflict') : undefined}
         cancel={() => setConflict(undefined)} choose={mode => stageBrief({ ...conflict.move, mode })} />}
+      {stopConfirm && (
+        <StopTeamModal
+          runId={props.runId}
+          teamName={props.teamTitle ?? detail?.meta.title}
+          close={() => setStopConfirm(false)}
+          onStopped={() => {
+            setToast({ text: t('stopTeamDone') })
+            props.onChanged()
+          }}
+        />
+      )}
     </div>
   )
 }

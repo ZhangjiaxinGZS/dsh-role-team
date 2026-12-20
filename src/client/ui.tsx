@@ -240,10 +240,61 @@ export function Modal({
     </NativeModal>
   )
 }
-type MenuAction = 'deleteRole' | 'renameTeam' | 'copyTeamLineup' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
+function StopIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <rect x="5.5" y="5.5" width="5" height="5" rx="0.9" fill="currentColor" />
+    </svg>
+  )
+}
+export function StopTeamModal({
+  runId,
+  teamName,
+  close,
+  onStopped,
+}: {
+  runId: string
+  teamName?: string
+  close: () => void
+  onStopped?: (result: { interruptedSeatIds: string[]; interruptedCount: number }) => void
+}) {
+  const { call, t } = useUi()
+  const action = useAction()
+  const hint = teamName
+    ? t('stopTeamConfirmHint').replace('{name}', () => teamName)
+    : t('stopTeamConfirmHintFallback')
+  return (
+    <Modal title={t('stopTeamConfirmTitle')} close={close} locked={action.busy}>
+      <p>{hint}</p>
+      <Notice>{action.error}</Notice>
+      <footer>
+        <button type="button" data-modal-autofocus disabled={action.busy} onClick={close}>
+          {t('cancel')}
+        </button>
+        <button
+          type="button"
+          className="rt-destructive"
+          disabled={action.busy}
+          onClick={() =>
+            action.run(async () => {
+              const result = await call('interruptTeam', { runId })
+              close()
+              onStopped?.(result)
+            })
+          }
+        >
+          {t('stopTeam')}
+        </button>
+      </footer>
+    </Modal>
+  )
+}
+type MenuAction = 'deleteRole' | 'renameTeam' | 'copyTeamLineup' | 'stopTeam' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
 const actionIcons = {
   renameTeam: IconEditOutlineRegular,
   copyTeamLineup: IconCopyOutlineRegular,
+  stopTeam: StopIcon,
   deleteRole: IconTrashOutlineRegular,
   deleteTeam: IconTrashOutlineRegular,
   archiveTeam: IconArchiveOutlineRegular,
@@ -289,7 +340,7 @@ export function MoreMenu({
           id,
           label: t(id),
           icon: <Icon size={16} />,
-          danger: id === 'deleteRole' || id === 'deleteTeam' || id === 'deleteMemory',
+          danger: id === 'stopTeam' || id === 'deleteRole' || id === 'deleteTeam' || id === 'deleteMemory',
         }
       })}
       onClose={() => setOpen(false)}

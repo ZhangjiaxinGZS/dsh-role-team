@@ -607,12 +607,12 @@ it('silences mixed sibling+child turns without parent obligation while preservin
   ] as SessionEvent[], { type: 'turn/end', seq: 54, data: { turn: 6, reason: { kind: 'completed' } } } as SessionEvent<'turn/end'>)
   expect(schedSilent).toMatchObject({ action: 'silent' })
 
-  const humanWake = await settlement.settle(binding('a'), { id: SessionId('a'), header: {} as never, isOwnSeq: () => true }, [
+  const humanSilent = await settlement.settle(binding('a'), { id: SessionId('a'), header: {} as never, isOwnSeq: () => true }, [
     { type: 'turn/start', seq: 61, data: { turn: 7 } },
     { type: 'user/message', seq: 62, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Direct user ask.' }] } },
     { type: 'assistant/message', seq: 63, data: { turn: 7, message: { content: [{ type: 'text', text: 'Handled user ask.' }] } } },
   ] as SessionEvent[], { type: 'turn/end', seq: 64, data: { turn: 7, reason: { kind: 'completed' } } } as SessionEvent<'turn/end'>)
-  expect(humanWake).toMatchObject({ action: 'wake', causality: 'notice' })
+  expect(humanSilent).toMatchObject({ action: 'silent', closedDelegations: [] })
 
   const subagentWorkWake = await settlement.settle(binding('a'), { id: SessionId('a'), header: {} as never, isOwnSeq: () => true }, [
     { type: 'turn/start', seq: 71, data: { turn: 8 } },

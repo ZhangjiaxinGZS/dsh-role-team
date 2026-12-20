@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { BRIEF_UNIT_LIMIT, CHARTER_UNIT_LIMIT } from '../../shared/brief-length.js'
 import type { FederatedTeamSnapshot } from '../federation/types.js'
 import type { TeamRuntime, Seat } from '../team-runtime/index.js'
 import { bind, clip, words, type Scope, type Model } from './protocol.js'
@@ -65,34 +66,110 @@ export function scopedTeam(runtime: TeamRuntime, scope: Scope): Team | undefined
   return nativeTeam(runtime, run.runId)
 }
 
+export function isTwoLevelFederated(team: Team) {
+  if (team.engine !== 'federated-roots-v1') return false
+  const { leaderSeatId } = team.run
+  let hasDirectReports = false
+  for (const seat of team.seats) {
+    if (!available(seat) || seat.seatId === leaderSeatId) continue
+    if (seat.parentSeatId === leaderSeatId) hasDirectReports = true
+    else return false
+  }
+  return hasDirectReports
+}
+
 export async function mobileBrief(runtime: TeamRuntime, team: Team) {
   const { runId, leaderSeatId } = team.run
   if (team.engine === 'native-tree-v1') {
     const brief = await runtime.briefs.read(runId)
     const expectedHash = brief?.hash ?? null
-    return { text: brief?.text ?? '', args: { expectedHash }, version: expectedHash ?? 'empty', webOnly: false }
+    return {
+      kind: 'native' as const,
+      text: brief?.text ?? '',
+      args: { expectedHash },
+      version: expectedHash ?? 'empty',
+      webOnly: false,
+      unitLimit: BRIEF_UNIT_LIMIT,
+    }
+  }
+  const charter = await runtime.federation!.readCharter(runId)
+  if (isTwoLevelFederated(team)) {
+    const args = {
+      target: 'charter' as const,
+      topologyRevision: team.topologyRevision,
+      expectedHash: charter?.hash ?? null,
+      expectedRevision: charter?.revision ?? null,
+    }
+    const version = createHash('sha256').update(JSON.stringify([runId, args])).digest('hex')
+    return {
+      kind: 'charter' as const,
+      text: charter?.text ?? '',
+      args,
+      version,
+      webOnly: false,
+      unitLimit: CHARTER_UNIT_LIMIT,
+    }
   }
   const briefs = (await runtime.federation!.listBriefs(runId)).filter(b => !b.archived)
-  const brief = briefs.find(b => b.ownerSeatId === leaderSeatId)
-  const args = { ownerSeatId: leaderSeatId, topologyRevision: team.topologyRevision, briefId: brief?.briefId ?? null,
-    expectedBindingRevision: brief?.bindingRevision ?? null, expectedHash: brief?.hash ?? null }
-  const version = createHash('sha256').update(JSON.stringify([runId, args])).digest('hex')
-  const webOnly = !team.seats.some(s => available(s) && s.parentSeatId === leaderSeatId) ||
-    briefs.some(b => b.ownerSeatId !== leaderSeatId)
-  return { text: brief?.text ?? '', args, version, webOnly }
+  const leaderBrief = briefs.find(b => b.ownerSeatId === leaderSeatId)
+  const args = {
+    target: 'charter' as const,
+    topologyRevision: team.topologyRevision,
+    expectedHash: charter?.hash ?? null,
+    expectedRevision: charter?.revision ?? null,
+  }
+  const version = createHash('sha256').update(JSON.stringify([runId, 'webOnly', args, leaderBrief?.hash ?? null])).digest('hex')
+  return {
+    kind: 'charter' as const,
+    text: charter?.text || leaderBrief?.text || '',
+    args,
+    version,
+    webOnly: true,
+    unitLimit: CHARTER_UNIT_LIMIT,
+  }
 }
 export const webBriefNote = (locale: string) => words(locale)(
   '请打开网页工作台管理主管简报与组织树。', 'Open the web workbench to manage supervisor briefs and the team tree.')
+
+export function mentionableSeats(team: Team, sessionId?: string): MobileSeat[] {
+  if (team.run.status !== 'active') return []
+  const active = team.seats.filter(available)
+  if (team.engine !== 'federated-roots-v1') return active
+  const viewer = sessionId ? active.find(s => s.currentSessionId === sessionId) : undefined
+  if (!viewer) return []
+  return active.filter(s => s.seatId !== viewer.seatId && (
+    s.seatId === viewer.parentSeatId ||
+    s.parentSeatId === viewer.seatId ||
+    (viewer.parentSeatId !== null && s.parentSeatId === viewer.parentSeatId)
+  ))
+}
+
+function normalizeDisplayName(name: string) {
+  return name.replace(/[\r\n\u2028\u2029]+/gu, ' ').trim()
+}
+
+export function mentionInsert(team: Team, seat: MobileSeat, candidates: readonly MobileSeat[], sessionId?: string) {
+  const name = normalizeDisplayName(seat.displayName)
+  const active = team.seats.filter(available)
+  const viewer = sessionId ? active.find(s => s.currentSessionId === sessionId) : undefined
+  const visible = new Map<string, string>()
+  if (viewer && team.engine === 'federated-roots-v1') visible.set(viewer.seatId, normalizeDisplayName(viewer.displayName))
+  for (const candidate of candidates) visible.set(candidate.seatId, normalizeDisplayName(candidate.displayName))
+  let matches = 0
+  for (const label of visible.values()) if (label === name) matches++
+  return matches > 1 ? `@${name} · ${seat.seatId} ` : `@${name} `
+}
 
 export type Activity = 'busy' | 'approval' | 'idle' | 'unknown'
 export const empty = (locale: string) => words(locale)('请在团队会话中打开。', 'Open this in a team conversation.')
 const more = (locale: string, n: number, shown: number) => n > shown
   ? words(locale)(`显示前 ${shown} 项，共 ${n} 项。请在网页版查看全部。`, `Showing ${shown} of ${n}. See all in the web workbench.`) : ''
 
-export function members(runtime: TeamRuntime, team: Team, states: Map<string, Activity>, locale: string) {
+export function members(runtime: TeamRuntime, team: Team, states: Map<string, Activity>, locale: string, viewerSessionId?: string) {
   const t = words(locale)
   const labels = { busy: t('忙碌', 'Busy'), approval: t('待批', 'Approval'), idle: t('空闲', 'Idle'), unknown: t('未知', 'Unknown') }
   const visible = team.seats.filter(s => !s.removedAt)
+  const mentionable = new Set(mentionableSeats(team, viewerSessionId).map(s => s.seatId))
   const rows = visible.map(s => {
     const active = team.run.status === 'active' && available(s)
     const state = states.get(s.currentSessionId) ?? 'unknown'
@@ -106,7 +183,7 @@ export function members(runtime: TeamRuntime, team: Team, states: Map<string, Ac
     return {
       title: clip(indent + s.displayName, 80), subtitle: clip(subtitle, 48),
       trailing, tone: active && state === 'approval' ? 'warn' : active && state === 'busy' ? 'info' : 'muted',
-      ...(active && { action: { id: 'mention', args: { seatId: s.seatId, generation: s.currentGeneration } } })
+      ...(active && mentionable.has(s.seatId) && { action: { id: 'mention', args: { seatId: s.seatId, generation: s.currentGeneration } } })
     }
   })
   const pages: Model = { rows: [] }

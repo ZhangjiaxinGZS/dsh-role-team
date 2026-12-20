@@ -180,6 +180,7 @@
     "deleteMemory": "删除经验",
     "deleteHint": "确认从角色档案中删除这条经验？",
     "followLeader": "权限跟随队长",
+    "followLeaderHint": "默认跟随队长权限；切换队长权限时会同步给全队，也可单独调整此成员。",
     "chooseModel": "选择模型",
     "effort": "推理档位",
     "modelDefault": "模型默认",
@@ -530,6 +531,12 @@
     "rolePickerEmpty": "未找到匹配角色",
     "rolePickerNoSummary": "暂无职责简介",
     "rolePickerDutyTitle": "职责简介",
-    "scheduleDragTreeHint": "可在上方成员树中拖拽岗位任务标签，更换负责人"
+    "orgTreeManagerDutyHint": "建议在角色档案中补充简短职责简介，便于总队长按职责派单，同时保持分层汇报边界。",
+    "scheduleDragTreeHint": "可在上方成员树中拖拽岗位任务标签，更换负责人",
+    "stopTeam": "停止全队",
+    "stopTeamConfirmTitle": "停止全队",
+    "stopTeamConfirmHint": "确定要停止「{name}」中全部正在运行的成员吗？当前进行中的回复和任务将被立即中断。",
+    "stopTeamConfirmHintFallback": "确定要停止当前团队中全部正在运行的成员吗？当前进行中的回复和任务将被立即中断。",
+    "stopTeamDone": "已停止全部运行中的成员"
   }
 }

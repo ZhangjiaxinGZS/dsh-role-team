@@ -10,8 +10,8 @@ export const directoryTeams = (runtime: TeamRuntime) => activeRuns(runtime).slic
 // Form paths have a restricted alphabet; they must stay attached to the same run after reordering.
 export const directoryKey = (runId: string) => 'r' + createHash('sha256').update(runId).digest('hex').slice(0, 40)
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
-const fitsBrief = (text: string, count: number) => Array.from(text).length <= 2000 &&
-  countBriefUnits(text) <= BRIEF_UNIT_LIMIT && bytes(text) <= Math.floor(16_384 / count)
+const fitsBrief = (text: string, count: number, limit = BRIEF_UNIT_LIMIT) => Array.from(text).length <= 2000 &&
+  countBriefUnits(text) <= limit && bytes(text) <= Math.floor(16_384 / count)
 
 export const webButton = (locale: string) => ({
   type: 'actions', items: [{ label: words(locale)('打开网页工作台', 'Open Web Workbench'), icon: 'web', action: 'open-web' }],
@@ -58,7 +58,7 @@ export async function directoryView(runtime: TeamRuntime, { locale, components }
     const args = { runId, ...brief?.args, shownVersion: bind(key + '.version') }
     const fields = seatActions(team, teams.length, locale)
     if (brief && !brief.webOnly && components.includes('form') && components.includes('textField') &&
-      fitsBrief(text, teams.length) && bytes({ ...args, shownVersion: brief.version, values: { [field]: text } }) <= 4096) {
+      fitsBrief(text, teams.length, brief.unitLimit) && bytes({ ...args, shownVersion: brief.version, values: { [field]: text } }) <= 4096) {
       fields.push({ type: 'form', submit: { id: 'save', args }, submitLabel: t('保存简报', 'Save brief'),
         children: [{ type: 'textField', label: t('团队简报', 'Team brief'), bind: field, maxLength: 2000, multiline: true, maxLines: 6 }] })
     } else fields.push(info(t('团队简报', 'Team brief')), info(bind(key + '.text')))
@@ -98,7 +98,7 @@ export function directoryFeed(runtime: TeamRuntime, locale: string, signal: Abor
         entry.tasks ??= board(runtime, team, locale, signal)
         const [brief, tasks] = await Promise.all([entry.brief.catch(() => { delete entry.brief; return undefined }),
           entry.tasks.catch(() => { delete entry.tasks; return undefined })])
-        const text = brief?.text ?? '', full = fitsBrief(text, teams.length)
+        const text = brief?.text ?? '', full = fitsBrief(text, teams.length, brief?.unitLimit)
         const rows = tasks ? [...tasks.rows.in_progress as { title: string }[], ...tasks.rows.pending as { title: string }[]] : []
         model[directoryKey(runId)] = {
           text: full ? text : clip(text, 240),

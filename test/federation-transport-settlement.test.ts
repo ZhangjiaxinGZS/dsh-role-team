@@ -159,8 +159,8 @@ it('does not turn a parked parent notice into a report or change a human-only tu
   expect(calls).toHaveLength(1)
   const next = await settle('x', [start(10, 2), human(11), assistant(12, [text('Answer.')], 2),
     ev('user/message', 13, calls[0].msg), assistant(14, [], 2)], end('completed', 15, 2))
-  expect(next).toMatchObject({ action: 'wake', causality: 'notice' })
-  expect(next?.text).toContain('· human · completed]\nAnswer.')
+  expect(next).toMatchObject({ action: 'silent', closedDelegations: [] })
+  expect(calls).toHaveLength(1)
 })
 
 it.each(['native', 'ptc'])('keeps a confirmed report final across inbound and outbound %s notices', async mode => {
@@ -221,11 +221,11 @@ it('ignores private subagents, foreign roots, inherited starts/ends, fork repair
 })
 it.each(['completed', 'error', 'blocked', 'max-tokens', 'interrupted', 'aborted'])('isolates the final seq range and classifies %s', async kind => {
   await dispatch('a', 'x', 'assigned work')
-  const r = await settle('x', [start(0, 0), assistant(1, [text('STALE')], 0), end('completed', 2, 0), start(3), human(4),
+  const r = await settle('x', [start(0, 0), assistant(1, [text('STALE')], 0), end('completed', 2, 0), start(3), relay(4),
     assistant(5, [{ type: 'reasoning', text: 'SECRET' }, { type: 'tool-call' }, text('preamble')]),
     ev('tool/result', 6, { content: [text('TOOL RAW')] }), ev('assistant/attempt', 7, { stream: ['RAW'] })], end(kind))
   expect(r?.text).toContain('本轮无文本终稿')
-  expect(r?.text).toContain('human · ' + kind)
+  expect(r?.text).toContain('agent · ' + kind)
   expect(r?.text.includes('部分结果')).toBe(kind !== 'completed')
   expect(r?.text).not.toMatch(/STALE|SECRET|RAW|PRIVATE|preamble/)
 })
@@ -261,7 +261,7 @@ it.each([
   ['assistant preamble', [assistant(5, [text('Tool preamble'), { type: 'tool-call' }])]],
 ] as const)('does not recover old output across %s', async (_, boundary) => {
   const report = await settle('x', [
-    start(), human(2), assistant(4, [text('Previous public result')]), ...boundary,
+    start(), relay(2), assistant(4, [text('Previous public result')]), ...boundary,
     assistant(7, [{ type: 'reasoning', text: 'Private tail' }]),
   ])
   expect(report?.text.split('\n').slice(1)).toEqual(['本轮无文本终稿'])
@@ -271,7 +271,7 @@ it.each([
 it('does not recover public output from the prior turn into an empty current turn', async () => {
   const report = await settle('x', [
     start(1, 1), assistant(3, [text('Prior result')]), end('completed', 4, 1), start(5, 2),
-    human(6), assistant(8, [], 2),
+    relay(6), assistant(8, [], 2),
   ], end('completed', 9, 2))
   expect(report?.text.split('\n').slice(1)).toEqual(['本轮无文本终稿'])
 })
@@ -405,6 +405,8 @@ it.each([false, true])('classifies a PTC program with work dispatch=%s by its ne
 
 it('classifies chat visibility separately from transcript inputs', () => {
   expect(isSilentTeamNotice({ kind: 'team-policy' })).toBe(true)
+  expect(isSilentTeamNotice({ kind: 'team-fan-in-ready' })).toBe(true)
+  expect(isSilentTeamNotice({ kind: 'team-retry-reminder' })).toBe(true)
   expect(isSilentTeamNotice({ kind: 'team-topology' })).toBe(false)
   expect(isSilentTeamNotice({ kind: 'toString' })).toBe(false)
   expect(isSilentTeamNotice(null)).toBe(false)
@@ -463,11 +465,11 @@ it('reports a reminder batch if an owned occurrence opted in and no direct paren
   expect(calls.map(c => [c.id, c.mode])).toEqual([['session-y', 'steer'], ['session-a', 'followup'], ['session-a', 'steer']])
 })
 
-it.each([human, relay])('reports scheduled work with human or agent input even when the binding is silent', async input => {
+it.each([[human, 'silent'], [relay, 'wake']] as const)('classifies scheduled work with %s input when the binding is silent', async (input, expected) => {
   const listSchedules = vi.fn(async () => [{ scheduleId: 'clock', ownerSeatId: 'x', reportToParent: false, status: 'active' as const }])
   restart({ listSchedules })
   const result = await settle('x', [start(), scheduleInput(2, renderReminderFraming(reminder('clock'))), input(3)])
-  expect(result).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(result).toMatchObject({ action: expected, status: 'confirmed' })
   expect(listSchedules).not.toHaveBeenCalled()
 })
 it('coalesces simultaneous child completions and duplicate end notifications into a single parent wake', async () => {
@@ -508,7 +510,7 @@ it('observes a managed session through startup replay, concurrent publication, l
   type Listener = (session: Session, event: SessionEvent) => void
   let notify: Listener
   const cut = [start(0, 0), assistant(1, [text('inherited')], 0), end('completed', 2, 0),
-    start(3), human(4), assistant(5, [text('first')]), end('completed', 6)]
+    start(3), relay(4), assistant(5, [text('first')]), end('completed', 6)]
   const scope = {
     on(_event: string, observer: Listener) { notify = observer; return vi.fn() },
     sessionQuery: { async observeSession() {
@@ -610,33 +612,31 @@ it('delivers an explicit escalation and closes a child delegation on a partial e
   expect(await openDelegations()).toMatchObject([{ id: 'task A' }])
 })
 
-it.each(['error', 'interrupted'])('reports the supervisor’s %s while a child is still pending', async reason => {
+it.each(['error', 'interrupted'])('reports the supervisor’s %s while a child is still pending without closing the parent delegation', async reason => {
   await dispatch('root', 'a', 'task A')
   await dispatch('a', 'x', 'task X')
-  expect(await finish('a', 1, inbound('a'), 'partial A', reason)).toMatchObject({ action: 'wake', status: 'confirmed' })
+  expect(await finish('a', 1, inbound('a'), 'partial A', reason)).toMatchObject({ action: 'wake', status: 'confirmed', closedDelegations: [] })
   expect(received('root')).toHaveLength(1)
   expect(messages().at(-1)).toContain(reason + ' · 部分结果')
-  expect(await openDelegations()).toMatchObject([{ id: 'task X' }])
+  expect(await openDelegations()).toMatchObject([{ id: 'task A' }, { id: 'task X' }])
 })
 
-it('keeps notice from a private user conversation within one upward hop', async () => {
-  expect(await finish('x', 1, 'human', 'private result')).toMatchObject({ action: 'wake', status: 'confirmed' })
-  expect(inbound('a').source).toMatchObject({ relation: 'parent', causality: 'notice' })
-  expect(await finish('a', 1, inbound('a'), 'checked the notice')).toMatchObject({ action: 'silent', status: 'confirmed' })
+it('keeps a private user conversation silent without waking the parent', async () => {
+  expect(await finish('x', 1, 'human', 'private result')).toMatchObject({ action: 'silent', status: 'confirmed', closedDelegations: [] })
+  expect(received('a')).toHaveLength(0)
   expect(received('root')).toHaveLength(0)
 })
 
-it('preserves the upstream assignment when a user interrupts the supervisor with a side request', async () => {
+it('preserves the upstream assignment silently when a user chats with a busy supervisor on a side request', async () => {
   await dispatch('root', 'a', 'task A')
   await dispatch('a', 'x', 'task X')
   expect(await finish('a', 1, inbound('a'), 'waiting')).toMatchObject({ action: 'silent' })
-  expect(await finish('a', 2, 'human', 'side task B')).toMatchObject({ action: 'wake', status: 'confirmed' })
-  expect(inbound('root').source).toMatchObject({ causality: 'notice' })
-  expect(messages().at(-1)).toContain('human · completed]\nside task B')
+  expect(await finish('a', 2, 'human', 'side task B')).toMatchObject({ action: 'silent', status: 'confirmed', closedDelegations: [] })
+  expect(received('root')).toHaveLength(0)
   expect(await openDelegations()).toMatchObject([{ id: 'task A' }, { id: 'task X' }])
   await finish('x', 1, inbound('x'), 'child result')
   expect(await finish('a', 3, inbound('a'), 'finished task A')).toMatchObject({ action: 'wake', status: 'confirmed' })
-  expect(received('root')).toHaveLength(2)
+  expect(received('root')).toHaveLength(1)
   expect(inbound('root').source).toMatchObject({ causality: 'report' })
   expect(messages().at(-1)).toContain('finished task A')
   expect(await openDelegations()).toEqual([])
@@ -657,13 +657,16 @@ it.each(['moved', 'archived', 'reset'])('prunes a %s child’s obsolete delegati
 })
 
 it.each([true, false])('routes settlement wake based on parent running=%s', async isRunning => {
+  await dispatch('a', 'x', 'work')
   if (isRunning) running.add(binding('a').sessionId)
-  await finish('x', 1, 'human', 'result')
+  await finish('x', 1, inbound('x'), 'result')
   expect(received('a')).toMatchObject([{ mode: isRunning ? 'steer' : 'followup' }])
 })
 
 it('serializes overlapping drains for one run and coalesces three child completions into one wake', async () => {
   team.push(seat('w', 'a'))
+  await dispatch('root', 'b', 'other group task')
+  for (const id of ['x', 'y', 'w']) await dispatch('a', id, 'task ' + id)
   const busy = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   flush.mockImplementationOnce(async () => {
@@ -671,10 +674,10 @@ it('serializes overlapping drains for one run and coalesces three child completi
     await release.promise
     return true
   })
-  const first = finish('b', 1, 'human', 'other group')
+  const first = finish('b', 1, inbound('b'), 'other group')
   await busy.promise
   const plan = vi.spyOn(bus, 'directReceipts')
-  const second = ['x', 'y', 'w'].map(id => finish(id, 1, 'human', 'result ' + id))
+  const second = ['x', 'y', 'w'].map(id => finish(id, 1, inbound(id), 'result ' + id))
   const cleanup = settlement.flush()
   try {
     await new Promise<void>(resolve => setImmediate(resolve))
@@ -745,18 +748,20 @@ it('uses the sender display name and generation, disambiguating only duplicate a
   peer.status = 'archived'
   team.push(operator, peer)
 
-  expect((await finish(operator.seatId, 1, 'human', 'first result'))?.text).toBe(
-    '[Operator (gen 1) · turn 1 · human · completed]\nfirst result')
+  await dispatch(operator.parentSeatId!, operator.seatId, 'first task')
+  expect((await finish(operator.seatId, 1, inbound(operator.seatId), 'first result'))?.text).toBe(
+    '[Operator (gen 1) · turn 1 · agent · completed]\nfirst result')
   expect(inbound('a').source).toMatchObject({ senderName: 'Operator', senderGeneration: 1 })
   operator.currentGeneration += 1
   operator.currentSessionId = 'operator-gen-2'
-  expect((await finish(operator.seatId, 1, 'human', 'second result'))?.text).toBe(
-    '[Operator (gen 2) · turn 1 · human · completed]\nsecond result')
+  await dispatch(operator.parentSeatId!, operator.seatId, 'second gen task')
+  expect((await finish(operator.seatId, 1, inbound(operator.seatId), 'second result'))?.text).toBe(
+    '[Operator (gen 2) · turn 1 · agent · completed]\nsecond result')
   expect(inbound('a').source).toMatchObject({ senderName: 'Operator', senderGeneration: 2 })
   peer.status = 'active'
-  await dispatch(operator.parentSeatId!, operator.seatId, 'second task')
-  expect((await finish(operator.seatId, 2, 'human', 'partial result', 'error'))?.text).toBe(
-    '[Operator#seat-1 (gen 2) · turn 2 · human · error · 部分结果]\npartial result')
+  await dispatch(operator.parentSeatId!, operator.seatId, 'third task')
+  expect((await finish(operator.seatId, 2, inbound(operator.seatId), 'partial result', 'error'))?.text).toBe(
+    '[Operator#seat-1 (gen 2) · turn 2 · agent · error · 部分结果]\npartial result')
   expect(messages().join('')).not.toContain(uid)
 })
 
@@ -1113,4 +1118,43 @@ it('routes wake deliveries by causal authority: sibling always followup, running
   restart()
   expect(await bus.send({ ...legacySibling, mode: 'followup' })).toMatchObject({ status: 'confirmed', requestedMode: 'steer' })
   expect(calls).toHaveLength(1)
+})
+
+it('localizes settlement fallback strings and reconcile wakeups by run locale', async () => {
+  restart({ localeOf: () => 'en' })
+  await dispatch('a', 'x', 'assigned work')
+  const partial = await settle('x', [start(1), relay(2)], end('error'))
+  expect(partial?.text).toContain('error · partial result')
+  expect(partial?.text).toContain('No final text in this turn')
+
+  // Peer handoff fallback in English
+  await dispatch('a', 'x', 'handoff task')
+  await bus.send(message('y', { deliveryId: 'en-handoff', intent: 'handoff', turn: 2, senderSeq: 14 }))
+  const handedOff = await settle('x', [start(11, 2), relay(12)], end('completed', 19, 2))
+  expect(handedOff?.text).toContain('Handed off to peer.')
+
+  // Reconcile wakeup localized for zh vs en via wakeBufferedSettlements & settlement.reconcile
+  for (const [locale, expected] of [
+    ['zh', '其余委派状态已变更，请查看已缓冲的汇报。'],
+    ['en', 'The remaining delegation changed. Review the buffered reports.'],
+  ] as const) {
+    const enqueued: UserMessage[] = []
+    const localBus = new FederationTransport(store, dir, {
+      async resolveAgent() {
+        return {
+          accepted: async () => new Set(),
+          isRunning: () => false,
+          hasBufferedSettlements: () => true,
+          enqueue: (_mode, msg) => { enqueued.push(msg) },
+          flush: async () => true,
+        }
+      },
+    })
+    const localSettlement = new FederationSettlement(localBus, { localeOf: () => locale })
+    await localBus.wakeBufferedSettlements(binding('a'), async () => true, 'reconcile', locale)
+    expect(enqueued).toHaveLength(1)
+    expect(enqueued[0].source).toMatchObject({ kind: 'team-fan-in-ready', form: 'notice' })
+    expect(enqueued[0].content).toEqual([{ type: 'text', text: expected }])
+    await localSettlement.dispose()
+  }
 })

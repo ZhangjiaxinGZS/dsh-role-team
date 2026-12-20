@@ -27,8 +27,24 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => {
     extractMarkdownPlainText: (markdown: string) => markdown.split('\n')[0].replaceAll('**', ''),
     useModalLayer: () => {}, MarkdownText: ({ text }: { text: string }) => <p>{text}</p>, Button: 'button', HoverCard: ({ anchor }: { anchor: ReactNode }) => anchor,
     Tooltip: ({ children }: { children: ReactNode }) => children,
-    Menu: ({ open, anchor, children }: { open: boolean; anchor: ReactNode; children: ReactNode }) =>
-      <>{anchor}{open && <div role="menu">{children}</div>}</>,
+    Menu: ({ open, anchor, children, items, onSelect }: {
+      open: boolean; anchor: ReactNode; children?: ReactNode;
+      items?: { id: string; label: ReactNode; danger?: boolean }[]; onSelect?: (id: string) => void
+    }) => (
+      <>
+        {anchor}
+        {open && (
+          <div role="menu">
+            {children}
+            {items?.map(item => (
+              <button key={item.id} role="menuitem" data-danger={item.danger ? 'true' : undefined} onClick={() => onSelect?.(item.id)}>
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </>
+    ),
     MenuItemButton: ({ children, onSelect, disabled }: { children: ReactNode; onSelect(): void; disabled?: boolean }) =>
       <button role="menuitem" onClick={onSelect} disabled={disabled}>{children}</button>,
     Modal: ({ title, children, closeLabel, onClose }: { title: string; children: ReactNode; closeLabel: string; onClose(): void }) =>
@@ -818,4 +834,89 @@ it.each([
   const payload = f.call.mock.calls.find(([method]) => method === 'createFederatedTeam')![1]
   if (inherited) expect(payload).toHaveProperty('leaderPolicy', policy)
   else expect(payload).not.toHaveProperty('leaderPolicy')
+})
+
+it('shows Stop team in the team list overflow menu only for active running teams and confirms before interrupting', async () => {
+  const f = fixture()
+  const runningRun = {
+    ...f.team.run,
+    runId: 'org-running',
+    title: 'Running Squad',
+    status: 'active' as const,
+    rootSessionId: 'rt-root-Director',
+    memberSessionIds: ['rt-root-Director', 'rt-root-Dev'],
+  }
+  const idleRun = {
+    ...f.team.run,
+    runId: 'org-idle',
+    title: 'Idle Squad',
+    status: 'active' as const,
+    rootSessionId: 'rt-idle-lead',
+    memberSessionIds: ['rt-idle-lead'],
+  }
+  const archivedRun = {
+    ...f.team.run,
+    runId: 'org-archived',
+    title: 'Archived Squad',
+    status: 'archived' as const,
+    rootSessionId: 'rt-arch-lead',
+    memberSessionIds: ['rt-arch-lead'],
+  }
+  const runs = [runningRun, idleRun, archivedRun]
+  const statusMap = new Map([
+    ['rt-root-Dev', { running: true, completionUnread: false }],
+    ['rt-idle-lead', { running: false, completionUnread: false }],
+    ['rt-arch-lead', { running: true, completionUnread: false }],
+  ])
+  f.ui.sessionStatus = {
+    subscribe: () => () => {},
+    getSnapshot: () => statusMap,
+  } as unknown as Ui['sessionStatus']
+  const origCall = f.call.getMockImplementation()!
+  f.call.mockImplementation((async (method: string, input: unknown) => {
+    if (method === 'listTeams') return runs
+    if (method === 'getTeam') return { ...f.team, run: runningRun }
+    if (method === 'interruptTeam') return { interruptedSeatIds: ['Dev'], interruptedCount: 1 }
+    return origCall(method, input)
+  }) as typeof origCall)
+  rememberNavigation('team', 'org-running')
+  f.mount(<Workbench roles={roles} />)
+
+  // Wait for teams list & folded top member bar to render.
+  const moreRunning = await screen.findByRole('button', { name: `${en.ui.moreActions} · Running Squad` })
+  const bar = document.querySelector<HTMLElement>('.rt-live-bar')!
+  expect(within(bar).queryByRole('button', { name: en.ui.stopTeam })).toBeNull()
+
+  // Idle team overflow menu must NOT contain Stop team.
+  const moreIdle = screen.getByRole('button', { name: `${en.ui.moreActions} · Idle Squad` })
+  fireEvent.click(moreIdle)
+  expect(within(screen.getByRole('menu')).queryByRole('menuitem', { name: en.ui.stopTeam })).toBeNull()
+  fireEvent.click(moreIdle)
+
+  // Archived team overflow menu must NOT contain Stop team.
+  const moreArchived = screen.getByRole('button', { name: `${en.ui.moreActions} · Archived Squad` })
+  fireEvent.click(moreArchived)
+  expect(within(screen.getByRole('menu')).queryByRole('menuitem', { name: en.ui.stopTeam })).toBeNull()
+  fireEvent.click(moreArchived)
+
+  // Running team overflow menu DOES show Stop team (danger style).
+  fireEvent.click(moreRunning)
+  const stopItem = within(screen.getByRole('menu')).getByRole('menuitem', { name: en.ui.stopTeam })
+  expect(stopItem.getAttribute('data-danger')).toBe('true')
+
+  // Clicking Stop team opens confirmation modal; Cancel does NOT invoke interruptTeam.
+  fireEvent.click(stopItem)
+  const dialog = screen.getByRole('dialog', { name: en.ui.stopTeamConfirmTitle })
+  expect(within(dialog).getByText(en.ui.stopTeamConfirmHint.replace('{name}', 'Running Squad'))).toBeTruthy()
+  fireEvent.click(within(dialog).getByRole('button', { name: en.ui.cancel }))
+  expect(screen.queryByRole('dialog', { name: en.ui.stopTeamConfirmTitle })).toBeNull()
+  expect(f.call).not.toHaveBeenCalledWith('interruptTeam', expect.anything())
+
+  // Re-open menu and confirm -> invokes interruptTeam({ runId: 'org-running' }) and closes dialog.
+  fireEvent.click(moreRunning)
+  fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: en.ui.stopTeam }))
+  const confirmDialog = screen.getByRole('dialog', { name: en.ui.stopTeamConfirmTitle })
+  fireEvent.click(within(confirmDialog).getByRole('button', { name: en.ui.stopTeam }))
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: en.ui.stopTeamConfirmTitle })).toBeNull())
+  expect(f.call).toHaveBeenCalledWith('interruptTeam', { runId: 'org-running' })
 })

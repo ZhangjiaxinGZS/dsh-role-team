@@ -479,7 +479,7 @@ export class SeatPromptJournal {
     if (!human && !relay && inputs.some(m => isDirectNoticeSource(m.source))) {
       if (!inputs.some(isInboundWork)) return false
     }
-    if (human) return true
+    if (human) return relay
     if (!relay) return inputs.some(isInboundWork)
     const relaySenders = relays.map(source => {
       const senderSeatId = 'senderSeatId' in source ? source.senderSeatId : undefined
@@ -607,7 +607,8 @@ export class SeatPromptJournal {
       }
     }
     let skipExperienceRecovery: Set<string> | undefined
-    const upgradeState = await options.roleUpgradeState?.()
+    const atTurnBoundary = stepContext === undefined || stepContext.step === 1
+    const upgradeState = atTurnBoundary ? await options.roleUpgradeState?.() : undefined
     if (upgradeState) {
       const { base, latest, snapshotAt } = upgradeState
       const baseFp = snapshotContentFingerprint(base)

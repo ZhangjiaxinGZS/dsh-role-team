@@ -180,6 +180,7 @@
     "deleteMemory": "Delete experience",
     "deleteHint": "Delete this experience from the role profile?",
     "followLeader": "Permissions follow the lead",
+    "followLeaderHint": "Follows the team lead’s permission by default. Changing the lead’s permission syncs across the team; you can also adjust this member individually.",
     "chooseModel": "Choose model",
     "effort": "Reasoning effort",
     "modelDefault": "Model default",
@@ -530,6 +531,12 @@
     "rolePickerEmpty": "No matching roles",
     "rolePickerNoSummary": "No duty summary yet",
     "rolePickerDutyTitle": "Duty summary",
-    "scheduleDragTreeHint": "Drag role-task tags in the member tree to reassign them"
+    "orgTreeManagerDutyHint": "Tip: Add a short duty summary in the role profile so upper leadership can route tasks cleanly while keeping 1-hop reporting boundaries.",
+    "scheduleDragTreeHint": "Drag role-task tags in the member tree to reassign them",
+    "stopTeam": "Stop team",
+    "stopTeamConfirmTitle": "Stop team",
+    "stopTeamConfirmHint": "Stop all running members in “{name}”? In-progress replies and tasks will be interrupted immediately.",
+    "stopTeamConfirmHintFallback": "Stop all running members in this team? In-progress replies and tasks will be interrupted immediately.",
+    "stopTeamDone": "Stopped all running members"
   }
 }

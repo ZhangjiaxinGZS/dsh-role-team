@@ -724,8 +724,9 @@ it.each(['zh', 'en'] as const)('preserves the %s dispatch and courtesy acknowled
     }
     expect(leader.text).toContain('update_team_charter')
     expect(supervisor.text).not.toMatch(/update_team_charter|队长|向用户澄清|the leader|wait for confirmation/)
-    const groupBoundaries = locale === 'zh' ? ['向直属上级确认', '可直接问用户', '向直属上级同步结果']
-      : ['Ask your direct supervisor', 'Clarify direct user requests with the user', 'report results to your supervisor']
+    const groupBoundaries = locale === 'zh'
+      ? ['向直属上级确认', '用户指令永远优先级最高', '空闲时用户直接私聊，职责内独立事项直接完成答复用户，不打扰上级']
+      : ['Ask your direct supervisor', 'Direct user instructions always take highest priority', 'reply directly without disturbing your supervisor']
     for (const part of groupBoundaries) expect(supervisor.text).toContain(part)
     const fallbackForDelegatedWork = locale === 'zh'
       ? '仅在无匹配下属或下属无法完成时，才兜底接手该部分'
@@ -737,7 +738,12 @@ it.each(['zh', 'en'] as const)('preserves the %s dispatch and courtesy acknowled
   expect(member.tag).toBe('team-member-policy')
   expect(member.text).toContain(acknowledgment)
   expect(member.text).toContain(deliveryRule)
-  expect(member.text).toContain(locale === 'zh' ? '主动向直属上级同步结果' : 'proactively report the result to your supervisor')
+  expect(member.text).toContain(locale === 'zh'
+    ? '若用户明确要求停止或改向上级已派任务，立即照办并主动用 send_message 告知直属上级'
+    : 'If the user explicitly asks to stop or redirect an assigned task, comply immediately and notify your direct supervisor via send_message')
+  expect(member.text).toContain(locale === 'zh'
+    ? '空闲时用户直接私聊，职责内独立事项直接完成答复用户，不打扰上级'
+    : 'When idle and contacted directly by the user, handle standalone requests within your role and reply directly without disturbing your supervisor')
   expect(member.text).not.toMatch(/update_scoped_brief|update_team_charter/)
 })
 
@@ -781,8 +787,11 @@ it.each(['zh', 'en'] as const)('keeps evidence, review authority and silent noti
       expect(text.includes(zh ? '可承担跨组衔接' : 'Supervisors may handle integration glue')).toBe(role === 'supervisor')
       expect(text.includes('ownScopes')).toBe(role !== 'member')
       for (const clause of locale === 'zh'
-        ? ['各级管理席（含 L0）', '权限内可修', 'question 或二次 assign', '环境、沙箱、权限或外部不可达', '必须结案并向用户如实披露', '声明唯一归属', '无人认领的公共模块']
-        : ['At every level including L0', 'fixable within current permissions', 'question or a second assign', 'environment, sandbox, permission or external access', 'disclose those limits to the user', 'declaring sole ownership', 'unclaimed shared modules'])
+        ? ['各级管理席（含 L0）', '权限内可修', 'question 或二次 assign', '环境、沙箱、权限或外部不可达', '必须结案并向用户如实披露',
+          '明确承担复核职责的席位仍应完成所指派的复核', '用户可直接解除的外部阻塞', '勿盲目放弃', '声明唯一归属', '无人认领的公共模块']
+        : ['At every level including L0', 'fixable within current permissions', 'question or a second assign', 'environment, sandbox, permission or external access',
+          'disclose those limits to the user', 'seats explicitly assigned to review must still perform their assigned review',
+          'external blocker is user-resolvable', 'instead of blindly giving up', 'declaring sole ownership', 'unclaimed shared modules'])
         expect(text.includes(clause)).toBe(role !== 'member')
       expect(text.includes(locale === 'zh' ? '不逐项复核' : 'without item-by-item review')).toBe(role === 'supervisor')
       for (const clause of management) expect(text.includes(clause)).toBe(role !== 'member')
@@ -1459,11 +1468,19 @@ it.each(['en', 'zh'] as const)('injects delivery-boundary note once per undelive
   expect(await j.planStep('B', 1, 6, [])).toBeUndefined()
   expect(await j.planStep('B', 1, 6, [parentSteer('question')])).toBeUndefined()
 
-  // New tool-free draft in same turn + human steer -> triggers once for the new draft seq
+  // New tool-free draft in same turn (after a parent relay in turnInputs) + human steer -> triggers once for the new draft seq
+  j.append('user/message', parentSteer('question'))
   const draft2 = j.append('assistant/message', { turn: 1, step: 6, message: { content: [{ type: 'text', text: 'Updated synthesis.' }] } })
   const note2 = await j.planStep('B', 1, 7, [humanSteer])
   expect(note2?.source).toMatchObject({ kind: 'team-delivery-boundary', turn: 1, undeliveredSeq: draft2 })
   expect(note2?.content).toEqual([{ type: 'text', text: expectedText }])
+
+  // Pure human direct chat (human && !relay) settles silent -> zero delivery-boundary reminder
+  const directHumanTurn = makeJournal()
+  directHumanTurn.append('turn/start', { turn: 1 })
+  directHumanTurn.append('user/message', humanSteer)
+  directHumanTurn.append('assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Private reply to user.' }] } })
+  expect(await directHumanTurn.planStep('B', 1, 2, [humanSteer])).toBeUndefined()
 
   // Confirmed explicit direct report to parent after draft2 suppresses reminder
   expect(await j.planStep('B', 1, 7, [parentSteer('question')], {

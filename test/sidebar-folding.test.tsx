@@ -104,7 +104,7 @@ describe('sidebar team folding projections', () => {
     expect(projected.byId[sid('rt-root-leader-gen2')].updatedAt).toBe(4000)
   })
 
-  it('rolls up member running, approval priority, and unread state onto the single team leader row', () => {
+  it('rolls up member running and approval priority onto the leader row while keeping completionUnread/completionFailed leader-only', () => {
     const index = buildTeamFoldingSnapshot([teamRun()])
     const statuses: SessionStatusSnapshot = new Map<SessionId, SessionStatus>([
       [sid('rt-root-leader'), { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
@@ -116,9 +116,28 @@ describe('sidebar team folding projections', () => {
     const leader = projected.get(sid('rt-root-leader'))
     expect(leader?.running).toBe(true)
     expect(leader?.pendingInteraction?.kind).toBe('approval')
-    expect(leader?.completionUnread).toBe(true)
-    expect(leader?.completionFailed).toBe(true)
+    expect(leader?.completionUnread).toBe(false)
+    expect(leader?.completionFailed).toBe(false)
     expect(projectSessionStatuses(statuses, index)).toBe(projected)
+
+    // When the leader itself is unread/failed, preserve its own badges.
+    const leaderUnread: SessionStatusSnapshot = new Map<SessionId, SessionStatus>([
+      [sid('rt-root-leader'), { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: true }],
+      [sid('rt-root-coder'), { running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+    ])
+    const projectedUnread = projectSessionStatuses(leaderUnread, index)
+    expect(projectedUnread.get(sid('rt-root-leader'))).toMatchObject({
+      running: true,
+      completionUnread: true,
+      completionFailed: true,
+    })
+
+    // Member-only unread/failed with no running or pending interaction does not even mutate the map.
+    const idleMemberUnread: SessionStatusSnapshot = new Map<SessionId, SessionStatus>([
+      [sid('rt-root-leader'), { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+      [sid('rt-root-ui'), { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: true }],
+    ])
+    expect(projectSessionStatuses(idleMemberUnread, index)).toBe(idleMemberUnread)
   })
 
   it('updates visibility seamlessly after leader transfer (换帅)', () => {
@@ -297,5 +316,88 @@ describe('registerSidebarTeamFolding slot shadowing', () => {
     expect(screen.getByTestId('dir-flow').textContent).toBe('native-picker')
 
     for (const stop of cleanups) stop()
+  })
+
+  it('refreshes folding when a team session is removed via the native sidebar or after a cross-tab reorg on window focus without looping', async () => {
+    let listState: SessionListState = {
+      phase: 'ready',
+      ids: [sid('rt-root-leader'), sid('rt-root-coder'), sid('ordinary-chat')],
+      byId: {
+        [sid('rt-root-leader')]: summary('rt-root-leader'),
+        [sid('rt-root-coder')]: summary('rt-root-coder'),
+        [sid('ordinary-chat')]: summary('ordinary-chat'),
+      },
+      projectionsBySession: {},
+    }
+    const listSubs = new Set<() => void>()
+    const emitList = () => { for (const fn of listSubs) fn() }
+
+    const slots = {
+      entries: () => [],
+      entriesOfSlot: () => [],
+      subscribe: () => () => {},
+      inject: (_name: string, setup: () => (() => void) | void) => setup() ?? (() => {}),
+      register: () => () => {},
+    }
+    const ctx = new Context()
+    const cleanups: (() => void)[] = []
+    const fakeCtx = Object.assign(Object.create(ctx), {
+      slots,
+      sessions: {
+        list: {
+          getSnapshot: () => listState,
+          subscribe: (fn: () => void) => {
+            listSubs.add(fn)
+            return () => { listSubs.delete(fn) }
+          },
+        },
+      },
+      effect: (fn: () => (() => void) | void) => {
+        const stop = fn()
+        if (stop) cleanups.push(stop)
+      },
+    })
+
+    let runs: Run[] = [teamRun()]
+    const call = vi.fn(async (method: string) => {
+      if (method === 'listTeams') return runs
+      return []
+    }) as unknown as Ui['call']
+
+    registerSidebarTeamFolding(fakeCtx, call)
+    await waitFor(() => expect(call).toHaveBeenCalledTimes(1))
+
+    // Unrelated updates to existing sessions (e.g. running flag toggles) do not re-fetch.
+    listState = {
+      ...listState,
+      byId: {
+        ...listState.byId,
+        [sid('rt-root-coder')]: summary('rt-root-coder', { running: true }),
+      },
+    }
+    emitList()
+    expect(call).toHaveBeenCalledTimes(1)
+
+    // Deleting/archiving a known team session from the native sidebar triggers a single refresh.
+    runs = []
+    listState = {
+      ...listState,
+      ids: [sid('ordinary-chat')],
+      byId: { [sid('ordinary-chat')]: summary('ordinary-chat') },
+    }
+    emitList()
+    await waitFor(() => expect(call).toHaveBeenCalledTimes(2))
+    emitList()
+    expect(call).toHaveBeenCalledTimes(2)
+
+    // Cross-tab reorg refreshes on window focus once the short cooldown elapses.
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000)
+    try {
+      window.dispatchEvent(new Event('focus'))
+      await waitFor(() => expect(call).toHaveBeenCalledTimes(3))
+    } finally {
+      nowSpy.mockRestore()
+      for (const stop of cleanups) stop()
+    }
   })
 })

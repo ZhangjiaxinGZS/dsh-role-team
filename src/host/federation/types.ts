@@ -41,6 +41,11 @@ export interface FederatedRuntimeView {
   findTeamBySession(sessionId: string): { team: FederatedTeamSnapshot; seat: FederatedSeat } | undefined
   readTasks(runId: string): Promise<FederationTaskBoard>
   readCharter(runId: string): Promise<TeamCharter | null>
+  saveTeamCharter(input: {
+    runId: string
+    text: string
+    expectedHash: string | null
+  }): Promise<{ ok: boolean; charter?: TeamCharter | null; error?: string }>
   listBriefs(runId: string): Promise<ScopedBrief[]>
   saveScopedBrief(input: {
     runId: string

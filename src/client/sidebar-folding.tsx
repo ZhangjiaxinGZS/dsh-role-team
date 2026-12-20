@@ -155,8 +155,10 @@ function interactionRank(kind: string | undefined): number {
 const statusCache = new WeakMap<SessionStatusSnapshot, WeakMap<TeamFoldingSnapshot, SessionStatusSnapshot>>()
 
 /**
- * Roll up running / pending-interaction / unread-completion status from active team
- * members onto the team's single leader row in the sidebar.
+ * Roll up running and pending-interaction status from active team members onto the
+ * team's single leader row in the sidebar. Completion unread/failed badges stay
+ * leader-only (matching `activity.ts`) so hidden member sessions never leave
+ * permanent phantom unread/failed dots.
  */
 export function projectSessionStatuses(
   statuses: SessionStatusSnapshot,
@@ -173,8 +175,8 @@ export function projectSessionStatuses(
     let running = base?.running
     let pendingInteraction = base?.pendingInteraction
     let pendingRank = interactionRank(pendingInteraction?.kind)
-    let completionUnread = base?.completionUnread ?? false
-    let completionFailed = base?.completionFailed ?? false
+    const completionUnread = base?.completionUnread ?? false
+    const completionFailed = base?.completionFailed ?? false
 
     for (const memberId of members) {
       const m = statuses.get(memberId)
@@ -185,18 +187,11 @@ export function projectSessionStatuses(
         pendingRank = rank
         pendingInteraction = m.pendingInteraction
       }
-      if (m.completionUnread) completionUnread = true
-      if (m.completionFailed) completionFailed = true
     }
 
     const changed = !base
-      ? (running === true || pendingInteraction !== undefined || completionUnread || completionFailed)
-      : (
-          base.running !== running
-          || base.pendingInteraction !== pendingInteraction
-          || base.completionUnread !== completionUnread
-          || base.completionFailed !== completionFailed
-        )
+      ? (running === true || pendingInteraction !== undefined)
+      : (base.running !== running || base.pendingInteraction !== pendingInteraction)
     if (changed) {
       if (!next) next = new Map(statuses)
       next.set(leaderId, { running, pendingInteraction, completionUnread, completionFailed })
@@ -316,7 +311,8 @@ export function registerSidebarTeamFolding(ctx: Context, call: Ui['call']): () =
   let disposed = false
   let inflight: Promise<void> | undefined
   let queued = false
-  let lastSeenUnknownKey = ''
+  let lastTriggeredKey = ''
+  let lastRefreshAt = 0
 
   const refresh = () => {
     if (disposed) return
@@ -324,6 +320,7 @@ export function registerSidebarTeamFolding(ctx: Context, call: Ui['call']): () =
       queued = true
       return
     }
+    lastRefreshAt = Date.now()
     inflight = call('listTeams', { includeMemberCounts: true })
       .then((runs) => {
         if (disposed) return
@@ -346,23 +343,44 @@ export function registerSidebarTeamFolding(ctx: Context, call: Ui['call']): () =
   ctx.effect(() => {
     refresh()
     const listStore = ctx.sessions?.list
+    const rootIdsOf = (list: SessionListState | undefined) =>
+      (list?.ids ?? []).filter((id) => id.startsWith('rt-root-'))
+    let prevRootSet = new Set<SessionId>(rootIdsOf(listStore?.getSnapshot()))
     const stopList = listStore?.subscribe?.(() => {
-      const list = listStore.getSnapshot()
-      const unseen = list.ids.filter(
-        (id) => id.startsWith('rt-root-') && !snapshot.knownSessions.has(id),
-      )
-      if (!unseen.length) {
-        lastSeenUnknownKey = ''
+      const curRootIds = rootIdsOf(listStore.getSnapshot())
+      const curRootSet = new Set<SessionId>(curRootIds)
+      const unseen = curRootIds.filter((id) => !snapshot.knownSessions.has(id))
+      const removed = [...prevRootSet].filter((id) => !curRootSet.has(id))
+      prevRootSet = curRootSet
+      if (!unseen.length && !removed.length) {
+        lastTriggeredKey = ''
         return
       }
-      const key = unseen.join(',')
-      if (key === lastSeenUnknownKey) return
-      lastSeenUnknownKey = key
+      const key = unseen.join(',') + '|' + removed.join(',')
+      if (key === lastTriggeredKey) return
+      lastTriggeredKey = key
       refresh()
     })
+    const onForeground = () => {
+      if (disposed || (typeof document !== 'undefined' && document.hidden)) return
+      if (Date.now() - lastRefreshAt < 2000) return
+      refresh()
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onForeground)
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', onForeground)
+    }
     return () => {
       disposed = true
       stopList?.()
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onForeground)
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('focus', onForeground)
+      }
     }
   })
 

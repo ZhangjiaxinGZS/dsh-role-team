@@ -759,6 +759,24 @@ export class TeamRuntime {
       return this.index.runs.delete(runId)
     })
   }
+  async interruptTeam(runId: string): Promise<{ interruptedSeatIds: string[]; interruptedCount: number }> {
+    const { run, seats } = this.getTeam(runId)
+    if (run.status !== 'active') throw new Error('Team is not active')
+    const interruptedSeatIds: string[] = []
+    for (const seat of seats) {
+      if (seat.status !== 'active') continue
+      const id = seat.currentSessionId as SessionId
+      const agent = this.native.ctx.agents?.get(id)
+      if (agent?.status !== 'running') continue
+      if (seat.parentSeatId && this.native.ctx.get('subagents')) {
+        this.native.ctx.subagents.interruptByUser(id)
+      } else {
+        agent.cancel({ kind: 'user' })
+      }
+      interruptedSeatIds.push(seat.seatId)
+    }
+    return { interruptedSeatIds, interruptedCount: interruptedSeatIds.length }
+  }
   async archiveImpact(runId: string) {
     const { rootSessionId } = this.getTeam(runId).run
     const tasks = await this.native.ctx.get('schedule')?.catalog() ?? []

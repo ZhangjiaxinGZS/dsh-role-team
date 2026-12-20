@@ -27,6 +27,7 @@ import { FederationCoordinator } from './coordinator.js'
 import { FederationMetadataStore, type FederationMetadata } from './meta.js'
 import { FederationStore } from './store.js'
 import { FederationSettlement } from './settlement.js'
+import { IdleQuiescenceWatchdog } from './quiescence.js'
 import { FederationTransport, isBufferedReport, nativeFederationHost, deliveryKey, rootBinding, sameRoot, type RootBinding } from './transport.js'
 import { federatedToolEffect, installFederatedTools } from './tools.js'
 import { installFederatedPrompt } from './prompt-sync.js'
@@ -55,7 +56,12 @@ function unclaimed(runId: string, events: readonly SessionEvent[], live = Infini
     if (event.type === 'agent/inbox/spliced' && event.seq < live) {
       for (const message of event.data.inserted) {
         const { source } = message
-        if (isDirectNoticeSource(source) || (source.kind === 'agent-message' &&
+        if (isDirectNoticeSource(source) || (isBufferedReport(message) && isParked(message) &&
+          source.kind === 'agent-message' && 'deliveryKind' in source &&
+          (source.deliveryKind === 'direct' || source.deliveryKind === 'settlement') &&
+          'deliveryId' in source && typeof source.deliveryId === 'string' && 'federationKey' in source &&
+          source.federationKey === deliveryKey(runId, source.deliveryKind, source.deliveryId)) ||
+          (source.kind === 'agent-message' &&
           'deliveryKind' in source && source.deliveryKind === 'settlement' &&
           'deliveryId' in source && typeof source.deliveryId === 'string' &&
           'federationKey' in source && source.federationKey === deliveryKey(runId, 'settlement', source.deliveryId)))
@@ -66,7 +72,7 @@ function unclaimed(runId: string, events: readonly SessionEvent[], live = Infini
   return [...pending.values()]
 }
 
-function restoreInbox(agent: Agent, pending: UserMessage[]) {
+function restoreInbox(agent: Agent, pending: UserMessage[], locale: 'zh' | 'en' = 'zh') {
   if (agent.status !== 'idle' || !pending.length) return
   const queued = new Set([...agent.inbox.nextStep, ...agent.inbox.nextTurn].map(m => m.id))
   for (const message of pending) {
@@ -76,7 +82,7 @@ function restoreInbox(agent: Agent, pending: UserMessage[]) {
   // notice wakes it without adding a second turn or reinserting a live report.
   if (pending.some(m => !isParked(m))) agent.steer(createUserMessage({
     source: { kind: 'team-fan-in-ready', form: 'notice' },
-    content: [{ type: 'text', text: 'Resume the pending team report.' }],
+    content: [{ type: 'text', text: locale === 'en' ? 'Resume the pending team report.' : '请继续处理待处理的团队汇报。' }],
   }))
 }
 
@@ -179,6 +185,7 @@ export class FederationRuntime implements FederatedRuntimeView {
   readonly coordinator: FederationCoordinator
   readonly transport: FederationTransport
   readonly settlement: FederationSettlement
+  readonly quiescenceWatchdog: IdleQuiescenceWatchdog
   private readonly readOnlyDispatches = new WeakSet<SessionEvent>()
   private readonly metadata: FederationMetadataStore
   private readonly root: string
@@ -233,6 +240,7 @@ export class FederationRuntime implements FederatedRuntimeView {
       listSchedules: id => this.coordinator.schedules.list(id),
       isArchived: id => this.team.native.isArchived(id),
       isRunArchived: id => this.metadata.get(id)?.meta.status === 'archived',
+      hasActiveNativeSubagents: id => this.hasActiveNativeSubagents(id),
       localeOf: id => this.metadata.get(id)?.meta.locale,
       listBriefs: id => this.coordinator.briefs.list(id),
       onReconcileError: error => this.ctx.logger.warn(String(error)),
@@ -249,6 +257,31 @@ export class FederationRuntime implements FederatedRuntimeView {
         } catch { /* Unknown or invalid tool effects count as work. */ }
         return 'work'
       },
+    })
+    this.quiescenceWatchdog = new IdleQuiescenceWatchdog({
+      snapshot: (parent, signal, watch, options) => this.quiescenceSnapshot(parent, signal, watch, options),
+      onActivity: listener => this.onQuiescenceActivity(listener),
+      onDelegationsChanged: listener => this.settlement.onDelegationsChanged(listener),
+      resolveParent: (runId, parentSessionId) => {
+        const seat = this.store.read(runId).seats.find(s =>
+          s.status === 'active' && s.currentSessionId === parentSessionId)
+        return seat ? rootBinding(seat) : undefined
+      },
+      runIdOfSession: sessionId => this.findTeamBySession(sessionId)?.team.run.runId,
+      isRunActive: runId => {
+        const doc = this.metadata.get(runId)
+        return !!doc && !doc.deleted && doc.meta.status === 'active'
+      },
+      isParentRunning: parentSessionId => this.ctx.get('agents')?.get(SessionId(parentSessionId))?.status === 'running',
+      hasPendingParentInput: parentSessionId => {
+        const agent = this.ctx.get('agents')?.get(SessionId(parentSessionId))
+        if (!agent) return false
+        return agent.inbox.nextStep.some(m => !isParked(m)) || agent.inbox.nextTurn.length > 0
+      },
+      localeOf: runId => this.metadata.get(runId)?.meta.locale,
+      wakeParent: (parent, isStillQuiescent, idleSeats, locale) =>
+        this.transport.wakeIdleQuiescence(parent, isStillQuiescent, idleSeats, locale),
+      onError: error => this.ctx.logger.warn(String(error)),
     })
   }
   private meta(id: string) {
@@ -315,6 +348,19 @@ export class FederationRuntime implements FederatedRuntimeView {
     }
   }
 
+  private async hasActiveNativeSubagents(sessionId: string): Promise<boolean> {
+    const subagents = this.ctx.get('subagents')
+    if (!subagents) return false
+    try {
+      const descendants = await subagents.listDescendants(SessionId(sessionId))
+      return descendants.some(child => child.kind !== 'child' || (child.mode !== 'external' &&
+        ('status' in child ? child.status === 'running' : child.activity === 'running' &&
+          this.ctx.get('agents')?.get(child.id)?.status !== 'idle')))
+    } catch {
+      return false
+    }
+  }
+
   private onQuiescenceActivity(listener: (sessionId: string, recheck: boolean) => void) {
     const stop = [
       this.ctx.on('agent/status', ({ agent, status }) => listener(agent.id, status === 'idle')),
@@ -329,13 +375,21 @@ export class FederationRuntime implements FederatedRuntimeView {
     return () => { for (const dispose of stop) dispose() }
   }
 
-  private async quiescenceSnapshot(parent: RootBinding, signal: AbortSignal, watch: (sessionId: string) => void) {
+  private async quiescenceSnapshot(
+    parent: RootBinding,
+    signal: AbortSignal,
+    watch: (sessionId: string) => void,
+    options?: { skipParentDeliveryWait?: boolean },
+  ) {
     const { runId } = parent
     await this.settlement.waitForRun(runId)
     const before = await this.settlement.openSubtreeOf(parent)
     if (!before.direct.length || signal.aborted) return
     for (const id of before.sessionIds) watch(id)
-    await Promise.all([...before.sessionIds].map(id => this.transport.waitForDeliveries(id)))
+    const deliveryIds = options?.skipParentDeliveryWait
+      ? [...before.sessionIds].filter(id => id !== parent.sessionId)
+      : [...before.sessionIds]
+    await Promise.all(deliveryIds.map(id => this.transport.waitForDeliveries(id)))
     await this.settlement.waitForRun(runId)
 
     const current = await this.settlement.openSubtreeOf(parent)
@@ -1275,7 +1329,7 @@ export class FederationRuntime implements FederatedRuntimeView {
           if (agent.session.firstLiveSeq && agent.status === 'idle') {
             const session = agent.session
             const history = await session.readEvents(session.inheritedEventCount)
-            if (active()) restoreInbox(agent, unclaimed(runId, history, session.firstLiveSeq))
+            if (active()) restoreInbox(agent, unclaimed(runId, history, session.firstLiveSeq), locale)
           }
           // Never await a delivery resolving this very agent inside agent/created.
           if (this.recovered && agent.session.firstLiveSeq && team.seats.some(s => s.parentSeatId === seat.seatId))
@@ -1298,6 +1352,7 @@ export class FederationRuntime implements FederatedRuntimeView {
   }
   async dispose() {
     this.disposed = true
+    await this.quiescenceWatchdog.dispose()
     await Promise.allSettled(this.leaderArchives.values())
     const mounts = await Promise.allSettled([...this.mounts.values()].map((f) => f.dispose()))
     this.mounts.clear()
@@ -1483,6 +1538,30 @@ export class FederationRuntime implements FederatedRuntimeView {
     agent.cancel({ kind: 'user' }, { keepInbox: true })
     return { accepted: true as const }
   }
+  async interruptTeam(runId: string): Promise<{ interruptedSeatIds: string[]; interruptedCount: number }> {
+    this.active(runId)
+    const { seats } = this.store.read(runId)
+    this.settlement.cancelRunTimers(runId)
+    this.quiescenceWatchdog.cancelRun(runId)
+    const targets: { seatId: string; agent: Agent; turn: number }[] = []
+    for (const seat of seats) {
+      if (seat.status !== 'active') continue
+      const agent = this.ctx.agents.get(SessionId(seat.currentSessionId))
+      if (agent?.status !== 'running') continue
+      const boundary = this.ctx.agents.turnBoundaryOf(agent.session)
+      targets.push({
+        seatId: seat.seatId,
+        agent,
+        turn: boundary.openTurnStartSeq !== null ? boundary.lastTurn : boundary.lastTurn + 1,
+      })
+    }
+    this.settlement.suppressAbortedTurns(targets.map(({ agent, turn }) => ({ sessionId: agent.id, turn })))
+    for (const { agent } of targets) {
+      agent.cancel({ kind: 'user' })
+    }
+    const interruptedSeatIds = targets.map(t => t.seatId)
+    return { interruptedSeatIds, interruptedCount: interruptedSeatIds.length }
+  }
   async updateLeaderPolicy(runId: string, policy: LeaderPolicy) {
     return this.ordered(runId, async () => {
       this.active(runId)
@@ -1511,6 +1590,8 @@ export class FederationRuntime implements FederatedRuntimeView {
     return this.ctx.get('schedule') ? (await this.schedules(id)).filter((s) => s.status === 'active').length : 0
   }
   private async markTeamArchived(id: string) {
+    this.settlement.cancelRunTimers(id)
+    this.quiescenceWatchdog.cancelRun(id)
     await this.metadata.edit(id, d => {
       d.meta.status = 'archived'
       d.meta.updatedAt = now()

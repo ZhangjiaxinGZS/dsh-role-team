@@ -107,6 +107,13 @@ export const runtimeMethods = {
     z.strictObject({ name: indexRecords.team_seats.shape.displayName.nullable(), fromParent: z.boolean().optional() }).nullable(),
   ],
   renameTeam: [run.extend({ title }), indexRecords.team_runs],
+  interruptTeam: [
+    run,
+    z.strictObject({
+      interruptedSeatIds: z.array(id),
+      interruptedCount: z.int().nonnegative(),
+    }),
+  ],
   teamArchiveImpact: [run, z.int().nonnegative()],
   archiveTeam: [run.extend({ expectedActiveSchedules: z.int().nonnegative().optional() }), indexRecords.team_runs],
   deleteTeam: [run, z.boolean()],

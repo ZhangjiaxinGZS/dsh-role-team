@@ -102,7 +102,12 @@ function team(): Detail {
     capabilities: { schedules: true },
   }
 }
-function setup(props: Partial<OrgTreeEditorProps> = {}, d = team(), live?: Partial<LiveMemberTreeProps>) {
+function setup(
+  props: Partial<OrgTreeEditorProps> = {},
+  d = team(),
+  live?: Partial<LiveMemberTreeProps>,
+  sessionStatus?: Ui['sessionStatus'],
+) {
   const onCreated = vi.fn(),
     onChanged = vi.fn()
   const call = vi.fn(async (method: string, input: any): Promise<any> => {
@@ -144,9 +149,12 @@ function setup(props: Partial<OrgTreeEditorProps> = {}, d = team(), live?: Parti
       }
       return d
     }
+    if (method === 'interruptTeam') {
+      return { interruptedSeatIds: ['worker'], interruptedCount: 1 }
+    }
     throw Error(method)
   })
-  const ui = { language: 'en', t: (k: keyof typeof l) => l[k], call } as unknown as Ui
+  const ui = { language: 'en', t: (k: keyof typeof l) => l[k], call, sessionStatus } as unknown as Ui
   const p = {
     mode: 'edit',
     runId: 'run',
@@ -695,6 +703,179 @@ describe('live member tree', () => {
 
     fireEvent.mouseLeave(workerRow)
     expect(workerPill.hasAttribute('data-linked-hover')).toBe(false)
+  })
+
+  it('recenters the active pill in the top strip after tree hover ends or the panel closes', async () => {
+    setup({}, team(), { target: 'chief' })
+    const trigger = button(l.orgTreeExpandMemberTree)
+    const strip = document.querySelector<HTMLElement>('.rt-live-strip')!
+    const chiefPill = strip.querySelector<HTMLButtonElement>('.rt-live-pill[data-seat="chief"]')!
+    const workerPill = strip.querySelector<HTMLButtonElement>('.rt-live-pill[data-seat="worker"]')!
+
+    const chiefScroll = vi.fn()
+    const workerScroll = vi.fn()
+    chiefPill.scrollIntoView = chiefScroll
+    workerPill.scrollIntoView = workerScroll
+
+    fireEvent.click(trigger)
+    await screen.findByRole('list', { name: l.members })
+    const workerRow = row('worker').querySelector<HTMLElement>('.rt-live-row')!
+    chiefScroll.mockClear()
+
+    // Hovering a distant tree row scrolls the strip toward that row's pill.
+    fireEvent.mouseEnter(workerRow)
+    expect(workerScroll).toHaveBeenCalledTimes(1)
+    expect(chiefScroll).not.toHaveBeenCalled()
+
+    // Leaving the tree row immediately brings the active pill back into view.
+    fireEvent.mouseLeave(workerRow)
+    expect(chiefScroll).toHaveBeenCalledWith(expect.objectContaining({ block: 'nearest', inline: 'nearest' }))
+
+    // Hovering again and closing the panel with Escape also restores the active pill.
+    chiefScroll.mockClear()
+    fireEvent.mouseEnter(workerRow)
+    fireEvent.keyDown(trigger.closest('.rt-live-tree')!, { key: 'Escape' })
+    expect(chiefScroll).toHaveBeenCalledWith(expect.objectContaining({ block: 'nearest', inline: 'nearest' }))
+  })
+
+  it('recenters the active pill after manual strip scrolling on mouse leave or touch release without fighting active hover', async () => {
+    vi.useFakeTimers()
+    try {
+      const resizeCallbacks: ResizeObserverCallback[] = []
+      class FakeResizeObserver {
+        constructor(cb: ResizeObserverCallback) {
+          resizeCallbacks.push(cb)
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      }
+      vi.stubGlobal('ResizeObserver', FakeResizeObserver)
+
+      setup({}, team(), { target: 'chief' })
+      const strip = document.querySelector<HTMLElement>('.rt-live-strip')!
+      const chiefPill = strip.querySelector<HTMLButtonElement>('.rt-live-pill[data-seat="chief"]')!
+      const peerPill = strip.querySelector<HTMLButtonElement>('.rt-live-pill[data-seat="peer"]')!
+
+      Object.defineProperty(strip, 'clientWidth', { configurable: true, value: 220 })
+      Object.defineProperty(strip, 'scrollWidth', { configurable: true, value: 800 })
+      Object.defineProperty(chiefPill, 'offsetLeft', { configurable: true, value: 10 })
+      Object.defineProperty(chiefPill, 'offsetWidth', { configurable: true, value: 90 })
+      const scrollTo = vi.fn((opts?: ScrollToOptions | number) => {
+        if (typeof opts === 'object' && typeof opts?.left === 'number') strip.scrollLeft = opts.left
+      })
+      strip.scrollTo = scrollTo as typeof strip.scrollTo
+
+      // While pointer is hovering inside the strip to browse/click another seat, do not steal scroll.
+      fireEvent.mouseEnter(strip)
+      strip.scrollLeft = 420
+      fireEvent.scroll(strip)
+      fireEvent.mouseEnter(peerPill)
+      fireEvent.mouseLeave(peerPill, { relatedTarget: strip })
+      await act(async () => {
+        vi.advanceTimersByTime(500)
+      })
+      expect(scrollTo).not.toHaveBeenCalled()
+      expect(strip.scrollLeft).toBe(420)
+
+      // Leaving the strip immediately scrolls the active pill back into the visible range.
+      fireEvent.mouseLeave(strip)
+      expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ left: 0 }))
+      expect(strip.scrollLeft).toBe(0)
+
+      // Touch swipe: do not recenter mid-swipe; smoothly recenter after touchend settles.
+      scrollTo.mockClear()
+      fireEvent.touchStart(strip)
+      strip.scrollLeft = 460
+      fireEvent.scroll(strip)
+      await act(async () => {
+        vi.advanceTimersByTime(500)
+      })
+      expect(scrollTo).not.toHaveBeenCalled()
+
+      fireEvent.touchEnd(strip)
+      await act(async () => {
+        vi.advanceTimersByTime(349)
+      })
+      expect(scrollTo).not.toHaveBeenCalled()
+      await act(async () => {
+        vi.advanceTimersByTime(1)
+      })
+      expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ left: 0 }))
+      expect(strip.scrollLeft).toBe(0)
+
+      // Resizing the strip while not browsing keeps the active pill visible.
+      scrollTo.mockClear()
+      strip.scrollLeft = 300
+      for (const cb of resizeCallbacks) cb([], {} as ResizeObserver)
+      expect(scrollTo).toHaveBeenCalledWith(expect.objectContaining({ left: 0 }))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows Stop team only inside the expanded member panel header when active and running, never in the collapsed strip, and requires confirmation', async () => {
+    const runningMap = new Map([['rt-root-worker', { running: true, completionUnread: false }]])
+    const idleMap = new Map([['rt-root-worker', { running: false, completionUnread: false }]])
+    const makeStatus = (map: Map<string, { running: boolean; completionUnread: boolean }>) => ({
+      subscribe: () => () => {},
+      getSnapshot: () => map,
+    }) as unknown as Ui['sessionStatus']
+
+    // 1. Active & running: collapsed top strip must NEVER show Stop team.
+    const runningCtx = setup({}, team(), { target: 'chief', teamTitle: 'Alpha Squad' }, makeStatus(runningMap))
+    const bar = document.querySelector<HTMLElement>('.rt-live-bar')!
+    expect(within(bar).queryByRole('button', { name: l.stopTeam })).toBeNull()
+    expect(screen.queryByRole('button', { name: l.stopTeam })).toBeNull()
+
+    // Expand member tree -> Stop team appears in panel header.
+    fireEvent.click(button(l.orgTreeExpandMemberTree))
+    await screen.findByRole('list', { name: l.members })
+    expect(within(bar).queryByRole('button', { name: l.stopTeam })).toBeNull()
+    const header = document.querySelector<HTMLElement>('.rt-live-panel header')!
+    const stopBtn = within(header).getByRole('button', { name: l.stopTeam })
+    expect(stopBtn).toBeTruthy()
+
+    // Clicking Stop team opens confirmation dialog; Cancel does NOT call interruptTeam.
+    fireEvent.click(stopBtn)
+    const dialog = screen.getByRole('dialog', { name: l.stopTeamConfirmTitle })
+    expect(within(dialog).getByText(l.stopTeamConfirmHint.replace('{name}', 'Alpha Squad'))).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole('button', { name: l.cancel }))
+    expect(screen.queryByRole('dialog', { name: l.stopTeamConfirmTitle })).toBeNull()
+    expect(runningCtx.call).not.toHaveBeenCalledWith('interruptTeam', expect.anything())
+
+    // Re-open and confirm -> calls interruptTeam({ runId }) and closes dialog.
+    fireEvent.click(stopBtn)
+    const confirmDialog = screen.getByRole('dialog', { name: l.stopTeamConfirmTitle })
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: l.stopTeam }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: l.stopTeamConfirmTitle })).toBeNull())
+    expect(runningCtx.call).toHaveBeenCalledWith('interruptTeam', {
+      runId: expect.getState().currentTestName,
+    })
+    expect(runningCtx.onChanged).toHaveBeenCalled()
+    runningCtx.unmount()
+
+    // 2. Idle team: Stop team stays hidden even when expanded.
+    const idleCtx = setup({}, team(), { target: 'chief', teamTitle: 'Idle Squad' }, makeStatus(idleMap))
+    fireEvent.click(button(l.orgTreeExpandMemberTree))
+    await screen.findByRole('list', { name: l.members })
+    expect(screen.queryByRole('button', { name: l.stopTeam })).toBeNull()
+    idleCtx.unmount()
+
+    // 3. Archived team: Stop team stays hidden even if status map reports running.
+    const archivedDetail = team()
+    archivedDetail.meta.status = 'archived'
+    const archivedCtx = setup({}, archivedDetail, { active: false, target: 'chief' }, makeStatus(runningMap))
+    fireEvent.click(button(l.orgTreeExpandMemberTree))
+    await screen.findByRole('list', { name: l.members })
+    expect(screen.queryByRole('button', { name: l.stopTeam })).toBeNull()
+    archivedCtx.unmount()
+
+    // 4. Mobile member panel: Stop team also appears when active and running.
+    const mobileCtx = setup({}, team(), { mobile: true, target: 'chief', teamTitle: 'Mobile Squad' }, makeStatus(runningMap))
+    await screen.findByRole('list', { name: l.members })
+    expect(within(document.querySelector<HTMLElement>('.rt-live-panel header')!).getByRole('button', { name: l.stopTeam })).toBeTruthy()
+    mobileCtx.unmount()
   })
 
   it('opens on hover, selects a member and closes when the pointer leaves', async () => {
@@ -1979,4 +2160,65 @@ it('defaults create mode agentMode to standard without blank dash and keeps hash
   fireEvent.click(button(l.create))
   await waitFor(() => expect(onCreated).toHaveBeenCalledOnce())
   expect(call.mock.calls[0][1]).toMatchObject({ agentPreset: 'standard' })
+})
+
+it('shows a non-blocking duty hint for middle managers with empty duty and hides it once filled or for leader/leaf nodes', async () => {
+  const rolesWithoutDuty = [
+    { id: 'r-lead', name: 'Director', summary: '', revision: 1 },
+    { id: 'r-mgr', name: 'Frontend Lead', summary: '', revision: 1 },
+    { id: 'r-leaf', name: 'Developer', summary: '', revision: 1 },
+  ]
+  const rolesWithDuty = rolesWithoutDuty.map((r) =>
+    r.id === 'r-mgr' ? { ...r, summary: 'Owns frontend architecture and UI delivery' } : r,
+  )
+  const threeLayer = [
+    { seatId: 'chief', parentSeatId: null, roleId: 'r-lead', displayName: 'Director' },
+    { seatId: 'mgr', parentSeatId: 'chief', roleId: 'r-mgr', displayName: 'Frontend Lead' },
+    { seatId: 'dev', parentSeatId: 'mgr', roleId: 'r-leaf', displayName: 'Developer' },
+  ]
+
+  // 1. Create mode: middle manager with empty duty shows hint; leader & leaf do not; create remains enabled.
+  const createView = setup({
+    mode: 'create',
+    initialTitle: 'Three Layer Team',
+    initialWorkspaceCwd: '/project',
+    initialLeaderSeatId: 'chief',
+    initialSeats: threeLayer,
+    roles: rolesWithoutDuty,
+  })
+  expect(within(row('mgr')).getByText(l.orgTreeManagerDutyHint)).toBeTruthy()
+  expect(within(row('chief')).queryByText(l.orgTreeManagerDutyHint)).toBeNull()
+  expect(within(row('dev')).queryByText(l.orgTreeManagerDutyHint)).toBeNull()
+  expect((button(l.create) as HTMLButtonElement).disabled).toBe(false)
+  createView.unmount()
+
+  // 2. Once duty summary is filled on the middle manager's role, hint disappears.
+  const filledView = setup({
+    mode: 'create',
+    initialTitle: 'Three Layer Team',
+    initialWorkspaceCwd: '/project',
+    initialLeaderSeatId: 'chief',
+    initialSeats: threeLayer,
+    roles: rolesWithDuty,
+  })
+  expect(screen.queryByText(l.orgTreeManagerDutyHint)).toBeNull()
+  filledView.unmount()
+
+  // 3. Edit mode: same rule applies to 3-layer org tree.
+  const d = team()
+  d.seats = d.seats.map((s) => ({
+    ...s,
+    roleId: s.seatId === 'chief' ? 'r-lead' : s.seatId === 'manager' ? 'r-mgr' : 'r-leaf',
+  }))
+  const editEmpty = setup({ mode: 'edit', roles: rolesWithoutDuty }, d)
+  await waitFor(() => expect(within(row('manager')).getByText(l.orgTreeManagerDutyHint)).toBeTruthy())
+  expect(within(row('chief')).queryByText(l.orgTreeManagerDutyHint)).toBeNull()
+  expect(within(row('worker')).queryByText(l.orgTreeManagerDutyHint)).toBeNull()
+  expect(within(row('peer')).queryByText(l.orgTreeManagerDutyHint)).toBeNull()
+  editEmpty.unmount()
+
+  const editFilled = setup({ mode: 'edit', roles: rolesWithDuty }, d)
+  await waitFor(() => expect(row('manager')).toBeTruthy())
+  expect(screen.queryByText(l.orgTreeManagerDutyHint)).toBeNull()
+  editFilled.unmount()
 })

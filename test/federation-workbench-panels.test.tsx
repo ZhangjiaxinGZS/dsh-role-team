@@ -15,6 +15,13 @@ import { TeamDrawer } from '../src/client/workbench/TeamDrawer.js'
 import { rememberNavigation } from '../src/client/navigation.js'
 import { memberSource } from '../src/client/workbench/TeamMentions.js'
 import { registerTeamReportTail, receivedReports } from '../src/client/workbench/TeamReportTail.js'
+import {
+  parseFederationSettlementHeader,
+  stripDirectMessageFraming,
+  teamMessage,
+  teamMessagePreviewMarkdown,
+} from '../src/client/workbench/team-report-folding.js'
+import { TeamMessageCard } from '../src/client/workbench/TeamTrigger.js'
 import { useTeamTasks } from '../src/client/workbench/TaskBoard.js'
 
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
@@ -24,7 +31,8 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   IconSettingsOutlineRegular: () => null, IconEllipsisOutlineRegular: () => null, IconChevronDownOutlineRegular: () => null,
   IconUsersOutlineRegular: () => null, IconRefreshOutlineRegular: () => null,
   HoverCard: ({ anchor }: { anchor: ReactNode }) => anchor, Menu: ({ anchor }: { anchor: ReactNode }) => anchor,
-  Tooltip: ({ children }: { children: ReactNode }) => children, MenuItemButton: 'button',
+  Tooltip: ({ label, children }: { label?: string; children: ReactNode }) => <span title={label}>{children}</span>, MenuItemButton: 'button',
+  extractMarkdownPlainText: (markdown: string) => markdown.split('\n')[0].replaceAll('**', ''),
   MarkdownText: ({ text }: { text: string }) => <div>{text}</div>,
   Modal: ({ children }: { children: ReactNode }) => <div role="dialog">{children}</div>,
 }))
@@ -687,4 +695,242 @@ it.each([zh.ui, en.ui])('renders controlled RC.2 business failures in the active
     expect(render).not.toThrow(/private|raw-message/)
   }
   expect(localize('gateway/internal')).toThrow('raw-message')
+})
+
+it('parses both bracketed and legacy federated settlement headers and detects receipts in TeamReportTail', () => {
+  expect(parseFederationSettlementHeader('[Coder (gen 1) · turn 3 · agent · completed]\nAll green')).toEqual({
+    label: 'Coder',
+    generation: 1,
+    turn: 3,
+    origin: 'agent',
+    reason: 'completed',
+    partial: false,
+    bracketed: true,
+    bodyOffset: '[Coder (gen 1) · turn 3 · agent · completed]\n'.length,
+  })
+  expect(parseFederationSettlementHeader('[Coder (gen 1) · turn 3 · mixed · failed · 部分结果]\nPartial')).toMatchObject({
+    label: 'Coder',
+    generation: 1,
+    turn: 3,
+    origin: 'mixed',
+    reason: 'failed',
+    partial: true,
+    bracketed: true,
+  })
+  expect(parseFederationSettlementHeader('[Coder (gen 1) · turn 3 · agent · failed · partial result]\nPartial')).toMatchObject({
+    label: 'Coder',
+    generation: 1,
+    turn: 3,
+    origin: 'agent',
+    reason: 'failed',
+    partial: true,
+    bracketed: true,
+  })
+  expect(parseFederationSettlementHeader('c · turn 1 · human · completed\nDone')).toMatchObject({
+    label: 'c',
+    turn: 1,
+    origin: 'human',
+    reason: 'completed',
+    partial: false,
+    bracketed: false,
+  })
+
+  const makeWindow = (text: string, turn = 3) => ({
+    entries: [{
+      event: {
+        time: 50,
+        type: 'agent/inbox/spliced',
+        data: {
+          inserted: [{
+            id: 'm1',
+            source: { kind: 'agent-message', senderSessionId: 'rt-root-c', turn, deliveryKind: 'settlement' },
+            content: [{ type: 'text', text }],
+          }],
+        },
+      },
+    }],
+    change: { kind: 'reset' },
+  }) as unknown as Parameters<typeof receivedReports>[0]
+
+  expect(receivedReports(makeWindow('[Name (gen 1) · turn 3 · agent · completed]\nShipped'), 'rt-root-c'))
+    .toEqual([{ time: 50, turn: 3, text: 'Shipped' }])
+  expect(receivedReports(makeWindow('[Name (gen 1) · turn 3 · mixed · failed · 部分结果]\nPartial'), 'rt-root-c'))
+    .toEqual([])
+  expect(receivedReports(makeWindow('[Name (gen 1) · turn 3 · agent · failed · partial result]\nPartial'), 'rt-root-c'))
+    .toEqual([])
+})
+
+it('strips federated direct-message framing lines from collapsed card previews while keeping full body on expand', () => {
+  const cases = [
+    [
+      '[上级来信 · 队长 · assign]\n本次派单范围 ["src/client/sidebar-folding.tsx"]。未列出的共享或相邻项不自动归属任何人，先核实再动。\n请修复侧边栏红点问题。',
+      '请修复侧边栏红点问题。',
+    ],
+    [
+      '[下属来信 · 工程师 · report]\n已完成修复并补充单测。',
+      '已完成修复并补充单测。',
+    ],
+    [
+      '[同级来信 · 测试 · handoff] 纯文字不会发回同级。仅需实质回复时用 send_message，无需礼貌回复收到。\n已复现边界用例。',
+      '已复现边界用例。',
+    ],
+    [
+      '[Supervisor message · Lead · assign]\nCurrent assignment scope ["src/a.ts"]. Confirm unlisted shared or adjacent items before acting.\nPlease inspect the schedule panel.',
+      'Please inspect the schedule panel.',
+    ],
+    [
+      '[Direct report message · Dev · report]\nDelegated scopes: ["src/a.ts"]\nAll client tests pass.',
+      'All client tests pass.',
+    ],
+    [
+      '[Peer message · QA · handoff]\nPlain text is not sent back. Use send_message only for substantive replies.\nRepro attached in log.txt.',
+      'Repro attached in log.txt.',
+    ],
+  ] as const
+
+  for (const [raw, expectedLine] of cases) {
+    expect(stripDirectMessageFraming(raw)).toBe(expectedLine)
+    const msg = teamMessage({
+      source: { kind: 'agent-message', deliveryKind: 'direct', senderSessionId: 'rt-root-b' },
+      content: [{ type: 'text', text: raw }],
+    })!
+    expect(teamMessagePreviewMarkdown(msg)).toBe(expectedLine)
+    const view = render(<TeamMessageCard message={msg} name="成员" time={0} t={t} />)
+    const trigger = screen.getByRole('button')
+    expect(trigger.querySelector('.rt-report-summary')?.textContent).toBe(expectedLine)
+    fireEvent.click(trigger)
+    expect(view.container.querySelector('.rt-team-trigger-body')?.textContent).toContain(expectedLine)
+    view.unmount()
+  }
+})
+
+it('runs updateTeamScheduleScope before changeTeamSchedule and avoids partial edits when scope update fails', async () => {
+  const team = detail()
+  team.schedules[0].scope = 'team'
+  team.schedules[0].ownerSeatId = 'a'
+  const order: string[] = []
+  let failScope = true
+  let updatedAt = '2026-12-20T00:00:00Z'
+  const call = vi.fn(async (method: string, input: any) => {
+    order.push(method)
+    if (method === 'getFederatedTeam') return team
+    if (method === 'teamSchedules') {
+      return [{ id: 'alarm', title: 'Daily', status: 'paused', prompt: 'Check', updatedAt, timing: { kind: 'every', every_seconds: 120 } }]
+    }
+    if (method === 'updateTeamScheduleScope') {
+      if (failScope) throw new Error('TEAM_BUSY_REORG_BLOCKED')
+      Object.assign(team.schedules[0], input)
+      updatedAt = '2026-12-20T00:01:00Z'
+      return team
+    }
+    if (method === 'changeTeamSchedule') return true
+    throw Error(method)
+  })
+  function Drawer() {
+    const tasks = useTeamTasks(run)
+    return <TeamDrawer team={{ run, seats: [] }} seats={[]} tasks={tasks} close={() => {}} onOwner={() => {}}/>
+  }
+  render(<Client.Provider value={uiFor(call)}><Drawer/></Client.Provider>)
+  fireEvent.click(screen.getByRole('tab', { name: new RegExp(t('schedulesTab')) }))
+  fireEvent.click(within(await screen.findByRole('article')).getByRole('button', { name: t('edit') }))
+  fireEvent.change(screen.getByLabelText(t('timerTitle')), { target: { value: 'Daily v2' } })
+  fireEvent.click(screen.getByRole('button', { name: t('scheduleScopeSeat') }))
+  fireEvent.change(screen.getByLabelText(t('scheduleOwnerLabel')), { target: { value: 'b' } })
+
+  // When scope update fails (e.g. busy), changeTeamSchedule must NOT have been called.
+  order.length = 0
+  fireEvent.click(screen.getByRole('button', { name: t('save') }))
+  await screen.findByText(/TEAM_BUSY_REORG_BLOCKED/)
+  expect(order).toEqual(['updateTeamScheduleScope'])
+  expect(call).not.toHaveBeenCalledWith('changeTeamSchedule', expect.anything())
+
+  // When scope update succeeds, it runs first, refreshes expectedUpdatedAt, then commits content edit.
+  failScope = false
+  order.length = 0
+  fireEvent.click(screen.getByRole('button', { name: t('save') }))
+  await waitFor(() => expect(call).toHaveBeenCalledWith('changeTeamSchedule', expect.objectContaining({
+    id: 'alarm',
+    title: 'Daily v2',
+    expectedUpdatedAt: '2026-12-20T00:01:00Z',
+  })))
+  expect(order.slice(0, 3)).toEqual(['updateTeamScheduleScope', 'teamSchedules', 'changeTeamSchedule'])
+})
+
+it('shows the follows-leader permission hint on non-leader federated seats without activating legacy child controls', async () => {
+  const renderPane = (seatId: string, readOnly = false) => {
+    const s = { ...seats.find(row => row.seatId === seatId)!, nativeAgentName: seatId, adoptedRoleRev: 0, adoptedMemoryRev: 0, pendingRoleRev: null, pendingMemoryRev: null } as Seat
+    const ref = { sessionId: s.currentSessionId as SessionId, ready: Promise.resolve(), release: vi.fn(), binding: { eventSource: { subscribe: () => () => {}, getSnapshot: () => ({ entries: [] }) } } }
+    const ui = {
+      ...uiFor(vi.fn()),
+      retain: vi.fn(() => ref),
+      SessionProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
+      chat: () => (
+        <sessionPane.SessionChat
+          {...({
+            sessionId: ref.sessionId,
+            useConversationViews: () => [{ id: 'chat', label: 'Chat' }],
+            useProjection: () => [],
+            useStore: () => 'chat',
+            selectView: vi.fn(),
+            actions: { openView: vi.fn() },
+            renderSlot: () => null,
+            renderFactorySlot: () => (
+              <>
+                <sessionPane.ChildPermission
+                  {...({
+                    sessionId: ref.sessionId,
+                    useProjection: () => ({ currentValue: 'workspace-write' }),
+                    useSession: () => false,
+                    SessionProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
+                    renderSlot: () => <button>legacy-lead-permission</button>,
+                  } as any)}
+                />
+                <sessionPane.ChildControls
+                  {...({
+                    sessionId: ref.sessionId,
+                    useSession: () => false,
+                    useMobile: () => false,
+                    useDocumentPortal: () => () => null,
+                    Picker: () => <button>legacy-model-picker</button>,
+                    modelFace: () => ({}),
+                    loadCatalog: vi.fn(),
+                    save: vi.fn(),
+                    renderSlot: () => null,
+                  } as any)}
+                />
+              </>
+            ),
+          } as any)}
+        />
+      ),
+    } as unknown as Ui
+    return render(
+      <Client.Provider value={ui}>
+        <sessionPane.SessionPane
+          target={s.currentSessionId as SessionId}
+          seat={s}
+          leaderSessionId={undefined}
+          followsLeaderPermission={seatId !== run.leaderSeatId}
+          readOnly={readOnly}
+        />
+      </Client.Provider>,
+    )
+  }
+
+  const memberView = renderPane('b')
+  expect(await screen.findByText(t('followLeader'))).toBeTruthy()
+  expect(screen.getByTitle(t('followLeaderHint'))).toBeTruthy()
+  expect(screen.queryByText('legacy-lead-permission')).toBeNull()
+  expect(screen.queryByText('legacy-model-picker')).toBeNull()
+  expect(memberView.container.querySelector('.rt-chat')?.getAttribute('data-child')).toBeNull()
+  memberView.unmount()
+
+  renderPane('a')
+  await waitFor(() => expect(document.querySelector('.rt-chat')).toBeTruthy())
+  expect(screen.queryByText(t('followLeader'))).toBeNull()
+  cleanup()
+
+  renderPane('b', true)
+  await waitFor(() => expect(document.querySelector('.rt-chat')).toBeTruthy())
+  expect(screen.queryByText(t('followLeader'))).toBeNull()
 })

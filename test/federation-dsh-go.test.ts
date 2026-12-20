@@ -9,7 +9,7 @@ import { directoryKey } from '../src/host/dsh-go/directory.js'
 import type { Action, Bridge, Data, Panel, Scope } from '../src/host/dsh-go/protocol.js'
 import type { TeamRuntime } from '../src/host/team-runtime/index.js'
 import type { FederatedRuntimeView, FederatedTeamSnapshot } from '../src/host/federation/types.js'
-import type { ScopedBrief } from '../src/shared/federation-briefs.js'
+import type { ScopedBrief, TeamCharter } from '../src/shared/federation-briefs.js'
 import type { FederationTaskBoard } from '../src/shared/federation-tasks.js'
 
 const caps = { locale: 'en', components: ['tabs', 'badge', 'accordion', 'form', 'textField'] }
@@ -17,22 +17,28 @@ const scope = { sessionId: 'session-dev' }
 const cleanup: (() => void)[] = []
 afterEach(() => { for (const stop of cleanup.splice(0)) stop() })
 
-function fixture() {
+function fixture(options?: { twoLevel?: boolean; charter?: TeamCharter | null }) {
   const date = '2026-01-01T00:00:00.000Z'
   function seat(seatId: string, parentSeatId: string | null, displayName: string) {
     return { seatId, runId: 'fed', parentSeatId, displayName, status: 'active' as const, roleId: null,
       currentSessionId: 'session-' + seatId, currentGeneration: 1, updatedAt: date, tenure: 1 }
   }
-  const lead = seat('lead', null, 'Jules'), manager = seat('mgr', 'lead', 'Sam'), dev = seat('dev', 'mgr', 'Lee')
+  const lead = seat('lead', null, 'Jules')
+  const seats = options?.twoLevel
+    ? [lead, seat('dev', 'lead', 'Lee')]
+    : [seat('dev', 'mgr', 'Lee'), lead, seat('mgr', 'lead', 'Sam')]
   const team: FederatedTeamSnapshot = {
     meta: { runId: 'fed', title: 'Federation', locale: 'en', status: 'active', workspaceCwd: '/projects/example',
       createdAt: date, updatedAt: date },
     run: { runId: 'fed', engine: 'federated-roots-v1', leaderSeatId: 'lead', topologyRevision: 3, maxDepth: 5, updatedAt: date },
-    seats: [dev, lead, manager], generations: [],
+    seats, generations: [],
+  }
+  let charter: TeamCharter | null = options?.charter !== undefined ? options.charter : {
+    runId: 'fed', text: 'Team charter plan', hash: 'c'.repeat(64), revision: 2, updatedAt: date, updatedBy: 'user',
   }
   const briefs: ScopedBrief[] = [{ runId: 'fed', ownerSeatId: 'lead', briefId: 'b1', bindingRevision: 2,
     hash: 'a'.repeat(64), text: 'Shared plan', archived: false, updatedAt: date, updatedBy: 'user' }]
-  const tasks: FederationTaskBoard = { revision: 1, tasks: [{ taskId: 't', ownerSeatId: 'dev', assignedBySeatId: 'mgr',
+  const tasks: FederationTaskBoard = { revision: 1, tasks: [{ taskId: 't', ownerSeatId: 'dev', assignedBySeatId: options?.twoLevel ? 'lead' : 'mgr',
     blockedBy: [], needsHandoff: false, title: 'Verify interfaces', status: 'pending' }] }
   const fed = {
     changes: new EventEmitter(), hasRun: (id: string) => id === 'fed', listTeams: () => [team],
@@ -41,7 +47,14 @@ function fixture() {
       const seat = team.seats.find(s => s.currentSessionId === id)
       return seat && { team, seat }
     },
-    readCharter: async () => null, readTasks: vi.fn(async () => tasks), listBriefs: vi.fn(async () => briefs),
+    readCharter: vi.fn(async () => charter ? { ...charter } : null),
+    saveTeamCharter: vi.fn(async (input: Parameters<FederatedRuntimeView['saveTeamCharter']>[0]) => {
+      if ((charter?.hash ?? null) !== input.expectedHash) return { ok: false, error: 'BRIEF_CONFLICT' }
+      const nextRev = (charter?.revision ?? 0) + 1
+      charter = input.text ? { runId: input.runId, text: input.text, hash: 'd'.repeat(64), revision: nextRev, updatedAt: date, updatedBy: 'user' } : null
+      return { ok: true, charter }
+    }),
+    readTasks: vi.fn(async () => tasks), listBriefs: vi.fn(async () => briefs),
     saveScopedBrief: vi.fn(async (_: Parameters<FederatedRuntimeView['saveScopedBrief']>[0]) => ({ ok: true })),
     resetFederatedSeat: vi.fn(async () => ({ generation: 2, sessionId: 'new-root' })),
   } satisfies FederatedRuntimeView
@@ -95,7 +108,12 @@ function fixture() {
     await pick()
     return { pick, confirm }
   }
-  return { panels, strips, bridge, ctx, runtime, team, fed, briefs, tasks, select, nextTurn: () => turn++ }
+  return {
+    panels, strips, bridge, ctx, runtime, team, fed, briefs, tasks, select,
+    nextTurn: () => turn++,
+    getCharter: () => charter,
+    setCharter: (next: TeamCharter | null) => { charter = next },
+  }
 }
 
 // Traverse the declarative bridge view just as the phone resolves nested tabs and accordions.
@@ -116,7 +134,7 @@ function subscribe(data: Data, target: Scope) {
 }
 
 it('renders a DFS roster, both engines in the directory, scoped tasks and a pulse from any federated Root', async () => {
-  const f = fixture(), panel = f.panels.get('workbench')!, directory = f.panels.get('overview')!
+  const f = fixture({ charter: null }), panel = f.panels.get('workbench')!, directory = f.panels.get('overview')!
   const model = subscribe(panel.data, scope), overview = subscribe(directory.data, {}), pulse = subscribe(f.strips.get('pulse')!, scope)
   await vi.waitFor(() => {
     expect(model()).toMatchObject({ title: 'Federation', text: 'Shared plan', rows: [
@@ -126,6 +144,10 @@ it('renders a DFS roster, both engines in the directory, scoped tasks and a puls
     expect(overview()[directoryKey('fed')]).toMatchObject({ text: 'Shared plan', tasks: 'Active tasks: 1 · Verify interfaces' })
     expect(pulse().text).toContain('1 task')
   })
+  // 3-level team with middle manager is webOnly on mobile
+  expect(nodes(await panel.view(scope, caps)).some(n => n.type === 'form')).toBe(false)
+  expect(model().briefNote).toContain('web workbench')
+  expect(overview()[directoryKey('fed')].note).toContain('web workbench')
   expect(f.runtime.briefs.read.mock.calls).not.toContainEqual(['fed'])
   expect(await directory.actions!['open-web']({}, { locale: 'en' })).toEqual({ type: 'open', page: 'web' })
   f.tasks.tasks[0].status = 'completed'
@@ -141,52 +163,126 @@ it('renders a DFS roster, both engines in the directory, scoped tasks and a puls
   expect(f.bridge.refresh).toHaveBeenCalledWith('overview', {})
 })
 
-it.each(['workbench', 'overview'])('pins leader, brief ID, content and binding revision for %s saves', async surface => {
-  const f = fixture(), panel = f.panels.get(surface)!, target = surface === 'workbench' ? scope : {}
+it.each(['workbench', 'overview'])('reads and writes Team Charter for 2-level federated teams on %s with CAS conflict detection', async surface => {
+  const f = fixture({ twoLevel: true }), panel = f.panels.get(surface)!, target = surface === 'workbench' ? scope : {}
   const model = subscribe(panel.data, target), key = directoryKey('fed')
   const view = await panel.view(target, caps)
-  const args = nodes(view).find(n => n.submit?.args.ownerSeatId === 'lead')!.submit!.args
-  expect(args).toMatchObject({ briefId: 'b1', expectedBindingRevision: 2, topologyRevision: 3 })
+  const args = nodes(view).find(n => n.submit?.args.target === 'charter')!.submit!.args
+  expect(args).toMatchObject({ target: 'charter', expectedHash: 'c'.repeat(64), expectedRevision: 2, topologyRevision: 3 })
   await vi.waitFor(() => expect(model()).toBeDefined())
+  expect((surface === 'workbench' ? model() : model()[key]).text).toBe('Team charter plan')
   const version = () => (surface === 'workbench' ? model() : model()[key]).version
   const original = version()
-  const submit = (shownVersion: string) => panel.actions!.save(target, { locale: 'en', value: { ...args, shownVersion,
-    values: { [surface === 'workbench' ? 'data.form.text' : 'data.' + key + '.text']: 'Revision' } } })
+  const submit = (shownVersion: string, text = 'Updated charter') => panel.actions!.save(target, { locale: 'en', value: { ...args, shownVersion,
+    values: { [surface === 'workbench' ? 'data.form.text' : 'data.' + key + '.text']: text } } })
+
+  // Exceeding 500-unit charter limit is rejected before calling saveTeamCharter
+  await expect(submit(original, '汉'.repeat(501))).resolves.toEqual({ toast: 'Exceeds 500-unit charter limit.' })
+  expect(f.fed.saveTeamCharter).not.toHaveBeenCalled()
+
+  // Valid save writes to Team Charter, NOT Leader Group Brief
   await submit(original)
-  expect(f.fed.saveScopedBrief).toHaveBeenCalledWith({ runId: 'fed', ownerSeatId: 'lead', briefId: 'b1', expectedHash: 'a'.repeat(64),
-    expectedBindingRevision: 2, text: 'Revision' }, 3)
-  f.briefs[0].bindingRevision++
+  expect(f.fed.saveTeamCharter).toHaveBeenCalledWith({ runId: 'fed', expectedHash: 'c'.repeat(64), text: 'Updated charter' })
+  expect(f.fed.saveScopedBrief).not.toHaveBeenCalled()
+
+  // Concurrent charter update advances revision & hash -> stale submissions return conflict
   f.fed.changes.emit('changed', 'brief', 'fed')
   await vi.waitFor(() => expect(version()).not.toBe(original))
   await expect(submit(original)).resolves.toEqual({ toast: 'Conflict. Copy draft and reopen brief.' })
   await expect(submit(version())).resolves.toEqual({ toast: 'Conflict. Copy draft and reopen brief.' })
-  f.briefs[0].bindingRevision--
+
+  // Restore charter and bump topologyRevision -> conflict
+  f.setCharter({ runId: 'fed', text: 'Team charter plan', hash: 'c'.repeat(64), revision: 2, updatedAt: '2026-01-01T00:00:00.000Z', updatedBy: 'user' })
   f.team.run.topologyRevision++
   await expect(submit(original)).resolves.toEqual({ toast: 'Conflict. Copy draft and reopen brief.' })
-  f.team.run.topologyRevision--
-  f.briefs[0].briefId = 'b2'
-  await expect(submit(original)).resolves.toEqual({ toast: 'Conflict. Copy draft and reopen brief.' })
-  expect(f.fed.saveScopedBrief).toHaveBeenCalledTimes(1)
+  expect(f.fed.saveTeamCharter).toHaveBeenCalledTimes(1)
 })
 
-it.each(['another supervisor', 'a leaf leader'])('routes brief editing to the web for %s, including already-open forms', async why => {
-  const f = fixture(), panel = f.panels.get('workbench')!, model = subscribe(panel.data, scope)
+it.each(['middle manager added', 'a leaf leader'])('routes brief editing to the web for %s, including already-open forms', async why => {
+  const f = fixture({ twoLevel: true }), panel = f.panels.get('workbench')!, model = subscribe(panel.data, scope)
   const args = nodes(await panel.view(scope, caps)).find(n => n.type === 'form')!.submit!.args
   await vi.waitFor(() => expect(model()).toBeDefined())
   const shownVersion = model().version
-  if (why === 'another supervisor') f.briefs.push({ ...f.briefs[0], ownerSeatId: 'mgr', briefId: 'b3', text: 'Private supervisor brief' })
-  else { f.team.seats = f.team.seats.filter(s => !s.parentSeatId); f.team.run.topologyRevision++ }
-  const target = why === 'another supervisor' ? scope : { sessionId: 'session-lead' }
-  f.fed.changes.emit('changed', why === 'another supervisor' ? 'brief' : 'topology', 'fed')
+  if (why === 'middle manager added') {
+    f.team.seats.push({
+      seatId: 'sub', runId: 'fed', parentSeatId: 'dev', displayName: 'Sub', status: 'active', roleId: null,
+      currentSessionId: 'session-sub', currentGeneration: 1, updatedAt: '2026-01-01T00:00:00.000Z', tenure: 1,
+    })
+  } else {
+    f.team.seats = f.team.seats.filter(s => !s.parentSeatId)
+  }
+  f.team.run.topologyRevision++
+  const target = why === 'middle manager added' ? scope : { sessionId: 'session-lead' }
+  f.fed.changes.emit('changed', 'topology', 'fed')
   const view = await panel.view(target, caps)
   expect(nodes(view).some(n => n.type === 'form')).toBe(false)
   expect(JSON.stringify(view)).toContain('open-web')
   const current = subscribe(panel.data, target)
   await vi.waitFor(() => expect(current().briefNote).toContain('web workbench'))
-  expect(JSON.stringify(current())).not.toContain('Private supervisor brief')
   await expect(panel.actions!.save(target, { locale: 'en', value: { ...args, shownVersion, values: { 'data.form.text': 'stale' } } }))
     .resolves.toEqual({ toast: expect.stringContaining('web workbench') })
+  expect(f.fed.saveTeamCharter).not.toHaveBeenCalled()
   expect(f.fed.saveScopedBrief).not.toHaveBeenCalled()
+})
+
+it('creates a missing Team Charter for a 2-level team with null preconditions and rejects competing creation', async () => {
+  const f = fixture({ twoLevel: true, charter: null }), panel = f.panels.get('workbench')!
+  const model = subscribe(panel.data, scope)
+  await vi.waitFor(() => expect(model()).toBeDefined())
+  expect(model().text).toBe('')
+  const args = nodes(await panel.view(scope, caps)).find(n => n.type === 'form')!.submit!.args
+  expect(args).toMatchObject({ target: 'charter', expectedHash: null, expectedRevision: null, topologyRevision: 3 })
+  const value = { ...args, shownVersion: model().version, values: { 'data.form.text': 'First charter' } }
+  await panel.actions!.save(scope, { locale: 'en', value })
+  expect(f.fed.saveTeamCharter).toHaveBeenCalledWith({ runId: 'fed', text: 'First charter', expectedHash: null })
+  expect(f.fed.saveScopedBrief).not.toHaveBeenCalled()
+  // Competing stale submission now sees non-null charter hash -> conflict
+  await expect(panel.actions!.save(scope, { locale: 'en', value })).resolves.toEqual({ toast: 'Conflict. Copy draft and reopen brief.' })
+  expect(f.fed.saveTeamCharter).toHaveBeenCalledTimes(1)
+})
+
+it('aligns federated @mention with neighborhood visibility and disambiguates duplicate display names', async () => {
+  const f = fixture(), panel = f.panels.get('workbench')!
+  // Add two duplicate-named siblings under mgr (peer1, peer2 both named "Alex")
+  const date = '2026-01-01T00:00:00.000Z'
+  f.team.seats.push(
+    { seatId: 'peer1', runId: 'fed', parentSeatId: 'mgr', displayName: 'Alex', status: 'active', roleId: null,
+      currentSessionId: 'session-peer1', currentGeneration: 1, updatedAt: date, tenure: 1 },
+    { seatId: 'peer2', runId: 'fed', parentSeatId: 'mgr', displayName: 'Alex', status: 'active', roleId: null,
+      currentSessionId: 'session-peer2', currentGeneration: 1, updatedAt: date, tenure: 1 },
+  )
+
+  // From dev (under mgr): neighborhood is parent (mgr/Sam) + siblings (peer1/Alex, peer2/Alex).
+  // Grandparent (lead/Jules) and self (dev/Lee) are NOT mentionable!
+  const model = subscribe(panel.data, scope)
+  await vi.waitFor(() => expect(model()?.rows).toHaveLength(5))
+  const byTitle = new Map<string, { action?: { id: string; args: { seatId: string } } }>(
+    model().rows.map((r: { title: string; action?: { id: string; args: { seatId: string } } }) => [r.title, r]),
+  )
+  expect(byTitle.get('Jules')?.action).toBeUndefined()
+  expect(byTitle.get('↳ Sam')?.action).toMatchObject({ id: 'mention', args: { seatId: 'mgr' } })
+  expect(byTitle.get('│　↳ Lee')?.action).toBeUndefined()
+
+  // Unique neighbor inserts plain @Name
+  expect(panel.actions!.mention(scope, { value: { seatId: 'mgr', generation: 1 }, locale: 'en' }))
+    .toEqual({ insert: '@Sam ' })
+  // Duplicate-named neighbors disambiguate cleanly with seatId (never silent first-match)
+  expect(panel.actions!.mention(scope, { value: { seatId: 'peer1', generation: 1 }, locale: 'en' }))
+    .toEqual({ insert: '@Alex · peer1 ' })
+  expect(panel.actions!.mention(scope, { value: { seatId: 'peer2', generation: 1 }, locale: 'en' }))
+    .toEqual({ insert: '@Alex · peer2 ' })
+  // Out-of-neighborhood (grandparent lead) and self (dev) are rejected with localized toast
+  expect(panel.actions!.mention(scope, { value: { seatId: 'lead', generation: 1 }, locale: 'en' }))
+    .toEqual({ toast: 'Outside this seat’s neighborhood.' })
+  expect(panel.actions!.mention(scope, { value: { seatId: 'dev', generation: 1 }, locale: 'zh-CN' }))
+    .toEqual({ toast: '仅可提及直属上级、同级或直属下属。' })
+
+  // From lead: only direct child mgr is mentionable; grandchildren (dev, peer1, peer2) are not
+  const leadScope = { sessionId: 'session-lead' }
+  expect(panel.actions!.mention(leadScope, { value: { seatId: 'mgr', generation: 1 }, locale: 'en' }))
+    .toEqual({ insert: '@Sam ' })
+  expect(panel.actions!.mention(leadScope, { value: { seatId: 'dev', generation: 1 }, locale: 'en' }))
+    .toEqual({ toast: 'Outside this seat’s neighborhood.' })
 })
 
 it('cancels a member Root and resets the leader Root through the federation', async () => {
@@ -219,29 +315,17 @@ const kit = resolve(process.env.DSH_GO_CHECKOUT ?? '../dsh-go', 'sdk/plugin-kit/
 it.skipIf(!existsSync(kit))('resolves federated forms and actions with the DSH Go SDK', async () => {
   const { checkView } = await import(pathToFileURL(resolve(kit, 'view-check.js')).href)
   const { SchemaSet } = await import(pathToFileURL(resolve(kit, 'json-schema.js')).href)
-  const f = fixture(), schemas = new SchemaSet()
-  for (const id of ['workbench', 'overview']) {
-    const panel = f.panels.get(id)!, target = id === 'workbench' ? scope : {}
-    const model = subscribe(panel.data, target)
-    await vi.waitFor(() => expect(model()).toBeDefined())
-    const view = await panel.view(target, caps)
-    expect(schemas.validate(view, 'view.schema.json')).toEqual([])
-    const result = checkView(view, { data: model() })
-    expect(result).toMatchObject({ ok: true, placeholders: 0, truncated: 0 })
-    expect(result.issues.filter((i: { path: string }) => i.path !== 'view.accent')).toEqual([])
+  for (const twoLevel of [false, true]) {
+    const f = fixture({ twoLevel }), schemas = new SchemaSet()
+    for (const id of ['workbench', 'overview']) {
+      const panel = f.panels.get(id)!, target = id === 'workbench' ? scope : {}
+      const model = subscribe(panel.data, target)
+      await vi.waitFor(() => expect(model()).toBeDefined())
+      const view = await panel.view(target, caps)
+      expect(schemas.validate(view, 'view.schema.json')).toEqual([])
+      const result = checkView(view, { data: model() })
+      expect(result).toMatchObject({ ok: true, placeholders: 0, truncated: 0 })
+      expect(result.issues.filter((i: { path: string }) => i.path !== 'view.accent')).toEqual([])
+    }
   }
-})
-
-it('creates a missing leader brief with empty binding preconditions and rejects competing creation', async () => {
-  const f = fixture(), oldBrief = f.briefs.pop()!, panel = f.panels.get('workbench')!
-  const model = subscribe(panel.data, scope)
-  await vi.waitFor(() => expect(model()).toBeDefined())
-  const args = nodes(await panel.view(scope, caps)).find(n => n.type === 'form')!.submit!.args
-  const value = { ...args, shownVersion: model().version, values: { 'data.form.text': 'First plan' } }
-  await panel.actions!.save(scope, { locale: 'en', value })
-  expect(f.fed.saveScopedBrief).toHaveBeenCalledWith({ runId: 'fed', ownerSeatId: 'lead', text: 'First plan',
-    briefId: null, expectedHash: null, expectedBindingRevision: null }, 3)
-  f.briefs.push(oldBrief)
-  await expect(panel.actions!.save(scope, { locale: 'en', value })).resolves.toEqual({ toast: 'Conflict. Copy draft and reopen brief.' })
-  expect(f.fed.saveScopedBrief).toHaveBeenCalledTimes(1)
 })

@@ -4,7 +4,7 @@ import type { ContextMessageNode } from '@deepseek-ai/dsh-client-ui-conversation
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { extractMarkdownPlainText, IconChevronDownOutlineRegular, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react'
-import { foldTurnReports, teamMessage, type Message, type ReportMessage } from './team-report-folding.js'
+import { foldTurnReports, teamMessage, teamMessagePreviewMarkdown, type Message, type ReportMessage } from './team-report-folding.js'
 import { isSilentTeamNotice } from '../../shared/message-taxonomy.js'
 import type { Ui } from '../ui.js'
 
@@ -65,7 +65,7 @@ export function TeamMessageCard({ message, name, time, t, fromParent = false }: 
   const date = new Date(time)
   const title = t('messageFrom').replace('{name}', () => name)
   const status = message.status && Object.hasOwn(statusLabels, message.status) ? statusLabels[message.status] : undefined
-  const markdown = fromParent ? '' : message.parts.flatMap(part => 'text' in part ? [part.text] : []).join('\n')
+  const markdown = fromParent ? '' : teamMessagePreviewMarkdown(message)
   const summary = useMemo(() => fromParent ? '' : extractMarkdownPlainText(markdown, { mode: 'first-line' }), [fromParent, markdown])
   const alert = message.settled && message.status && message.status !== 'completed'
   return <section className="rt-team-trigger" data-turn-trigger data-alert={alert || undefined} data-status={message.status}>

@@ -261,18 +261,7 @@ function Editor({
               prompt !== task.prompt ||
               JSON.stringify(rule) !== JSON.stringify(task.timing) ||
               (!scopeChanged && !!team && reportToParent !== (binding?.reportToParent ?? task.reportToParent ?? false))
-            if (contentChanged) {
-              await call('changeTeamSchedule', {
-                runId,
-                id: task.id,
-                expectedUpdatedAt: task.updatedAt,
-                action: 'update',
-                ...(team && !scopeChanged && { reportToParent }),
-                title,
-                prompt,
-                ...(JSON.stringify(rule) !== JSON.stringify(task.timing) && { timing: rule }),
-              })
-            }
+            let expectedUpdatedAt = task.updatedAt
             if (scopeChanged && binding && ownerSeatId) {
               await call('updateTeamScheduleScope', {
                 runId,
@@ -280,6 +269,22 @@ function Editor({
                 scope,
                 ownerSeatId,
                 reportToParent,
+              })
+              if (contentChanged) {
+                const latest = (await call('teamSchedules', { runId })).find((row) => row.id === task.id)
+                if (latest) expectedUpdatedAt = latest.updatedAt
+              }
+            }
+            if (contentChanged) {
+              await call('changeTeamSchedule', {
+                runId,
+                id: task.id,
+                expectedUpdatedAt,
+                action: 'update',
+                ...(team && !scopeChanged && { reportToParent }),
+                title,
+                prompt,
+                ...(JSON.stringify(rule) !== JSON.stringify(task.timing) && { timing: rule }),
               })
             }
           } else {

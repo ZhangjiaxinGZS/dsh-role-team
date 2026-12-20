@@ -15,6 +15,7 @@ import type { Input } from '../../shared/runtime.js'
 import { readToolRegistry, registerSeatTool } from '../isolation/index.js'
 import { scheduleTiming, timingFields, toolTiming } from '../team-runtime/schedules.js'
 import { isBarrierEdge, type ActiveDelegation, type FederationSettlement, type StragglerCheckpoint } from './settlement.js'
+import { QUIESCENCE_WINDOW_MS, sameQuiescence, waitForStability, type QuiescenceSnapshot } from './quiescence.js'
 import type { FederationStore } from './store.js'
 import { mayManageTask, type TeamTaskStore } from './tasks.js'
 import type { ScopedBriefStore } from './briefs.js'
@@ -22,12 +23,6 @@ import { isBufferedReport, messageIntent, rejectUpwardNotice, ReportNotReady, ro
 import { isDescendantOf, projectNeighborhood } from './topology.js'
 
 type ScheduleEdit = Omit<Input<'changeTeamSchedule'>, 'runId' | 'expectedUpdatedAt'> & { expectedUpdatedAt?: string | null }
-
-type QuiescenceSnapshot = {
-  direct: readonly ActiveDelegation[]
-  edgeIds: ReadonlySet<string>
-  versions: ReadonlyMap<string, number | null>
-}
 
 export interface FederatedToolServices {
   topology: Pick<FederationStore, 'read' | 'transact'>
@@ -130,13 +125,14 @@ function resolveAddress(value: string, candidates: readonly Pick<FederatedSeat, 
 type ToolState = { leaderSeatId: string; seats: FederatedSeat[]; self: FederatedSeat }
 const scheduleTool = (name: string) => /^schedule[_-]/.test(name)
 
-function isWakingInboxMessage({ source }: UserMessage, hasOpenDelegations: boolean): boolean {
+function isWakingInboxMessage({ source }: UserMessage, hasOpenDelegations: boolean, mode: WaitMode = 'barrier'): boolean {
   if (isDirectNoticeSource(source)) return false
   if (source.kind !== 'agent-message' || !('deliveryKind' in source)) return true
   if (source.deliveryKind === 'direct' && 'relation' in source && source.relation === 'sibling') return false
   const directReport = source.deliveryKind === 'direct' && 'relation' in source && source.relation === 'parent'
     && 'intent' in source && source.intent === 'report'
   if (source.deliveryKind !== 'settlement' && !directReport) return true
+  if (mode !== 'all' && 'independent' in source && source.independent === true) return true
   if (!hasOpenDelegations && (!('deliveryMode' in source) || source.deliveryMode !== 'inject')) return true
   return ('intent' in source && source.intent === 'question') ||
     ('urgent' in source && source.urgent === true) ||
@@ -149,27 +145,15 @@ type WaitResult = {
   timedOut: false
   allSettled: boolean
   activeDelegations: string[]
-  reason: 'all_settled' | 'barrier_settled' | 'partial_settled' | 'straggler_checkpoint' | 'input_arrived' | 'delegations_idle'
+  reason: 'all_settled' | 'barrier_settled' | 'partial_settled' | 'straggler_checkpoint' | 'input_arrived' | 'queued_input_waiting' | 'delegations_idle'
   idleDelegations?: string[]
+  guidance?: string
 }
 
-const QUIESCENCE_WINDOW_MS = 200
-function waitForStability(signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return Promise.resolve(false)
-  return new Promise(resolve => {
-    const cancel = () => { clearTimeout(timer); resolve(false) }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', cancel)
-      resolve(true)
-    }, QUIESCENCE_WINDOW_MS)
-    signal.addEventListener('abort', cancel, { once: true })
-  })
-}
-
-function sameQuiescence(a: QuiescenceSnapshot, b: QuiescenceSnapshot) {
-  return a.edgeIds.size === b.edgeIds.size && [...a.edgeIds].every(id => b.edgeIds.has(id)) &&
-    a.versions.size === b.versions.size && [...a.versions].every(([id, seq]) => b.versions.get(id) === seq)
-}
+const QUEUED_INPUT_GUIDANCE = {
+  zh: '有排队的下一轮用户消息或定时提醒正在等待。请直接结束本轮让宿主投递，不要在结束本轮前再次调用 wait_agent。',
+  en: 'Queued next-turn input (such as a user message or scheduled reminder) is waiting. End this turn so the host can deliver it; do not call wait_agent again before ending the turn.',
+} as const
 
 function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServices, parent: RootBinding,
   hasNativeSubagents: (signal: AbortSignal) => Promise<boolean>, seen: Set<MessageId>, signal: AbortSignal,
@@ -219,11 +203,18 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
         if (!seats.has(toSeatId)) seats.set(toSeatId, toDisplayName)
       }
       const activeDelegations = [...seats.values()]
-      resolve({ active, result: { timedOut: false, allSettled: !active.length && !question, activeDelegations, reason,
-        ...(reason === 'delegations_idle' ? { idleDelegations: activeDelegations } : {}) } })
+      resolve({ active, result: { timedOut: false, allSettled: !active.length && !question && reason !== 'queued_input_waiting', activeDelegations, reason,
+        ...(reason === 'delegations_idle' ? { idleDelegations: activeDelegations } : {}),
+        ...(reason === 'queued_input_waiting' ? { guidance: QUEUED_INPUT_GUIDANCE[services.locale ?? 'en'] } : {}) } })
     })
-    const wakingInputs = (hasOpenDelegations: boolean) => [...(agent.inbox?.nextStep ?? []), ...inserted.values()]
-      .filter(message => !seen.has(message.id) && isWakingInboxMessage(message, hasOpenDelegations || fanIn !== undefined))
+    const isInNextTurn = (id: MessageId) => (agent.inbox?.nextTurn ?? []).some(message => message.id === id)
+    const wakingStepInputs = (hasOpenDelegations: boolean) =>
+      [...(agent.inbox?.nextStep ?? []), ...[...inserted.values()].filter(message => !isInNextTurn(message.id))]
+        .filter(message => !seen.has(message.id) && isWakingInboxMessage(message, hasOpenDelegations || fanIn !== undefined, mode))
+    // nextTurn messages are invisible to the current turn until turn/end; never mark them seen in this turn.
+    const wakingNextTurnInputs = (hasOpenDelegations: boolean) =>
+      (agent.inbox?.nextTurn ?? [])
+        .filter(message => isWakingInboxMessage(message, hasOpenDelegations || fanIn !== undefined, mode))
     const unreadBuffered = () => [...(agent.inbox?.nextStep ?? []), ...inserted.values()]
       .filter(message => !seen.has(message.id) && isBufferedReport(message))
     const hasOpenTarget = (active: readonly ActiveDelegation[]) =>
@@ -235,9 +226,11 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
       const watch = (id: string) => { if (!check.signal.aborted) watched.add(id) }
       void (async () => {
         const first = await quiescence.snapshot(parent, check.signal, watch)
-        if (!first?.direct.length || wakingInputs(true).length || !await waitForStability(check.signal)) return
+        if (!first?.direct.length || wakingStepInputs(true).length || wakingNextTurnInputs(true).length ||
+          !await waitForStability(check.signal, QUIESCENCE_WINDOW_MS)) return
         const second = await quiescence.snapshot(parent, check.signal, watch)
-        if (!check.signal.aborted && second?.direct.length && sameQuiescence(first, second) && !wakingInputs(true).length)
+        if (!check.signal.aborted && second?.direct.length && sameQuiescence(first, second) &&
+          !wakingStepInputs(true).length && !wakingNextTurnInputs(true).length)
           complete('delegations_idle', second.direct)
       })().catch(() => { /* An unavailable snapshot cannot establish idleness. */ })
         .finally(() => { if (candidate === check) candidate = undefined })
@@ -259,9 +252,10 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
       }
       knownOpenIds = currentIds
       let openTarget = hasOpenTarget(active)
-      let waking = wakingInputs(active.length > 0)
+      let waking = wakingStepInputs(active.length > 0)
+      let queued = wakingNextTurnInputs(active.length > 0)
       let anyReports = mode === 'any' ? unreadBuffered() : []
-      if (!waking.length && (!openTarget || (mode === 'any' && partialSettled)) && !fanIn && services.waitForDeliveries) {
+      if (!waking.length && !queued.length && (!openTarget || (mode === 'any' && partialSettled)) && !fanIn && services.waitForDeliveries) {
         // The ledger can reach zero before the final report is put in the inbox.
         await services.waitForDeliveries(agent.id)
         active = await activeOf()
@@ -270,12 +264,13 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
         for (const id of knownOpenIds) if (!latestIds.has(id)) partialSettled = true
         knownOpenIds = latestIds
         openTarget = hasOpenTarget(active)
-        waking = wakingInputs(active.length > 0)
+        waking = wakingStepInputs(active.length > 0)
+        queued = wakingNextTurnInputs(active.length > 0)
         anyReports = mode === 'any' ? unreadBuffered() : []
       }
       const readyForAny = mode === 'any' && (partialSettled || anyReports.length > 0)
-      if (!waking.length && !readyForAny && (openTarget || fanIn?.delivered === false)) return
-      if (!waking.length && readyForAny && fanIn?.delivered === false) return
+      if (!waking.length && !queued.length && !readyForAny && (openTarget || fanIn?.delivered === false)) return
+      if (!waking.length && !queued.length && readyForAny && fanIn?.delivered === false) return
       const hasNative = active.length === 0 && await hasNativeSubagents(signal)
       if (done || revision !== checking) return
       for (const message of waking) seen.add(message.id)
@@ -283,17 +278,18 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
       if (waking.some(({ source }) => source.kind === 'agent-message' && 'intent' in source && source.intent === 'question')) complete('input_arrived', active, true)
       else if (!active.length && !hasNative) complete('all_settled', active)
       else if (waking.length) complete('input_arrived', active)
+      else if (queued.length) complete('queued_input_waiting', active)
       else if (mode === 'barrier' && initialBarrier && !active.some(isBarrierEdge)) complete('barrier_settled', active)
       else if (readyForAny) complete('partial_settled', active)
     }
     const offInbox = scope.on('agent/inbox/inserted', ({ agent: recipient, message }) => {
       if (recipient !== agent || done || seen.has(message.id)) return
       if (isDirectNoticeSource(message.source)) return
-      // Buffered settlements are still available in nextStep. Keep other live
-      // insertions too, including user messages queued for a later turn.
-      if (isWakingInboxMessage(message, true) || (mode === 'any' && isBufferedReport(message))) {
+      // Buffered settlements are still available in nextStep. Keep other live nextStep
+      // insertions too; nextTurn messages are read directly from agent.inbox.nextTurn without marking seen.
+      if (isWakingInboxMessage(message, true, mode) || (mode === 'any' && isBufferedReport(message))) {
         invalidate()
-        inserted.set(message.id, message)
+        if (!isInNextTurn(message.id)) inserted.set(message.id, message)
       }
       void refresh().catch(fail)
     })

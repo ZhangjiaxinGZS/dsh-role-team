@@ -138,7 +138,7 @@ export function feeds(ctx: Context, runtime: TeamRuntime) {
           publish(fitWorkbench({
             title: clip(team.run.title, 80), directory: clip(basename(team.run.workspaceCwd), 60),
             status: team.run.status === 'active' ? t('活跃', 'Active') : t('已归档', 'Archived'),
-            ...members(runtime, team, activity, locale), ...overview(runtime, locale),
+            ...members(runtime, team, activity, locale, scope.sessionId), ...overview(runtime, locale),
             ...(tasks?.rows ?? { taskNote: unavailable, pending: [], in_progress: [], completed: [] }),
             taskSummary: tasks ? t(`${tasks.activeCount} 项活跃任务`, `${tasks.activeCount} active tasks`) : unavailable,
             text: clip(text, 2000), version: brief === undefined ? 'unavailable' : brief.version, form: { text: long ? '' : text },

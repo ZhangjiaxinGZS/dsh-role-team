@@ -664,4 +664,48 @@ describe('Federated zero-click hot role & memory evolution (full host integratio
     expect(upgradeNotices(sessionId)).toHaveLength(2)
     expect(noticeText(upgradeNotices(sessionId)[1])).toContain('Overflow retry rule.')
   })
+
+  it('defers <role-upgrade-delta> arriving mid-turn (step > 1) and delivers it cleanly at the next turn boundary (step === 1)', async () => {
+    const team = await createTeam('zh')
+    const sessionId = team.seats[0].currentSessionId
+    const baseRev = team.generations[0].adoptedRoleRev
+
+    // Turn 1 has 2 steps: step 1 triggers a tool call, and while Turn 1 is mid-flight
+    // (before step 2 runs), a new role revision is published.
+    let stepCalls = 0
+    const original = model.stream.bind(model)
+    let latestRev: number | null = baseRev
+    const spy = vi.spyOn(model, 'stream').mockImplementation(async function* (request): AsyncIterable<StreamChunk> {
+      if (request.sessionId === sessionId && request.purpose === undefined) {
+        stepCalls++
+        if (stepCalls === 1) {
+          // Publish a role update while the seat is mid-turn (between step 1 and step 2).
+          const pub = await saveRole('Rule 1: Always check logs.\nRule 2: Mid-turn deferred rule.\nRule 3: Cite line numbers.')
+          latestRev = pub.publishedRevision
+        }
+      }
+      yield* original(request)
+    })
+
+    try {
+      await runTurn(sessionId, 'Turn 1 multi-step', [
+        { name: 'skill', args: { name: roleExperienceSkillName('mem-small') } },
+      ])
+    } finally {
+      spy.mockRestore()
+    }
+
+    // Both step 1 and step 2 executed in Turn 1, yet NO <role-upgrade-delta> was injected mid-turn!
+    expect(stepCalls).toBe(2)
+    expect(upgradeNotices(sessionId)).toHaveLength(0)
+    const step2Req = lastAgentRequest(sessionId)
+    expect(step2Req.messages.some(m => m.source?.kind === 'team-role-upgrade')).toBe(false)
+
+    // Turn 2 starts at step === 1 -> deferred upgrade delivers cleanly at the turn boundary!
+    await runTurn(sessionId, 'Turn 2 after mid-turn edit')
+    const notices = upgradeNotices(sessionId)
+    expect(notices).toHaveLength(1)
+    expect(notices[0].data.source.kind === 'team-role-upgrade' && notices[0].data.source.revision).toBe(latestRev)
+    expect(noticeText(notices[0])).toContain('Mid-turn deferred rule.')
+  })
 })

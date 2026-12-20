@@ -117,7 +117,7 @@ function legacyIntent(receipt: DeliveryReceipt): MessageIntent {
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'team-fan-in-ready': { kind: 'team-fan-in-ready'; form: 'notice'; reason?: 'reconcile' | 'straggler' }
+    'team-fan-in-ready': { kind: 'team-fan-in-ready'; form: 'notice'; reason?: 'reconcile' | 'straggler' | 'quiescence' }
   }
 }
 
@@ -208,6 +208,11 @@ export class FederationTransport {
     this.shouldBufferReport = check
   }
 
+  private independentReportCheck?: (from: RootBinding, parent: RootBinding) => Promise<boolean>
+  setIndependentReportCheck(check: (from: RootBinding, parent: RootBinding) => Promise<boolean>) {
+    this.independentReportCheck = check
+  }
+
   setReportGuard(guard: (from: RootBinding) => Promise<boolean>) { this.canReport = guard }
 
   hasPendingChildren(sessionId: string) {
@@ -242,9 +247,33 @@ export class FederationTransport {
         ? (locale === 'zh'
           ? '部分直属下属已完工并空闲，其余委派仍在运行。请先查看已缓冲的汇报，按需验收或派发新任务，也可继续等待剩余结果。'
           : 'Some direct reports have finished and are idle while other delegations are still running. Review the buffered reports to verify or assign new work, or continue waiting.')
-        : 'The remaining delegation changed. Review the buffered reports.'
+        : (locale === 'zh'
+          ? '其余委派状态已变更，请查看已缓冲的汇报。'
+          : 'The remaining delegation changed. Review the buffered reports.')
       recipient.enqueue('followup', createUserMessage({
         source: { kind: 'team-fan-in-ready', form: 'notice', ...(reason === 'straggler' ? { reason } : {}) },
+        content: [{ type: 'text', text }],
+      }))
+      return recipient.flush()
+    })
+  }
+
+  async wakeIdleQuiescence(
+    target: RootBinding,
+    isStillQuiescent: (inParentQueue: boolean) => Promise<boolean>,
+    idleSeats: readonly string[],
+    locale?: 'zh' | 'en',
+  ): Promise<boolean> {
+    if (!(await isStillQuiescent(false))) return false
+    const recipient = await this.host.resolveAgent(target.sessionId)
+    return queueByKey(this.targetQueues, target.sessionId, async () => {
+      if (recipient.isRunning?.() || !(await isStillQuiescent(true))) return false
+      const names = idleSeats.join(locale === 'en' ? ', ' : '、')
+      const text = locale === 'en'
+        ? `Open delegations remain, but all listed direct reports are idle with no in-flight activity: ${names}. Check for blockers, pending decisions, or unclosed work.`
+        : `检测到仍有未结委派，但以下直属下属均已空闲且无进行中的活动：${names}。请核实是否存在阻塞、待确认事项或遗漏收尾。`
+      recipient.enqueue('followup', createUserMessage({
+        source: { kind: 'team-fan-in-ready', form: 'notice', reason: 'quiescence' },
         content: [{ type: 'text', text }],
       }))
       return recipient.flush()
@@ -326,7 +355,7 @@ export class FederationTransport {
           const route = initial[i]
           const intent = m.intent ?? defaultIntent(route.relation, kind)
           const scopes = intent === 'assign' || intent === 'handoff' ? messageScopes(m.scopes) : undefined
-          const independent = (intent === 'assign' || intent === 'handoff') && m.independent === true ? true : undefined
+          const independent = (kind === 'settlement' || intent === 'assign' || intent === 'handoff') && m.independent === true ? true : undefined
           const expected = receipt.parse({ ...route, from: m.from, turn: m.turn, senderSeq: m.senderSeq,
             requestedMode: m.mode, textHash: federationDigest(m.text), deliveryId: m.deliveryId, kind, status: 'unconfirmed',
             intent, ...(scopes && { scopes }), ...(independent && { independent }), urgent: m.urgent })
@@ -366,6 +395,7 @@ export class FederationTransport {
       // Check only fresh upward finals, outside the receipts lock, immediately before the splice.
       const report = fresh.find(r => r.kind === 'direct' && r.relation === 'parent' && r.intent === 'report')
       const buffered = report && await this.shouldBufferReport?.(report.from, report.to)
+      const directIndependent = !buffered && report ? await this.independentReportCheck?.(report.from, report.to) : false
       // Reconcile accepted retries above. Never leave a reservation for a rejected fresh notice.
       const idle = fresh.find(r => r.kind === 'direct' && r.intent === 'notice' && !agent.isRunning?.())
       const rejected = idle ?? (report && this.canReport &&
@@ -389,11 +419,13 @@ export class FederationTransport {
         const mode = r !== waking ? 'inject' : r.requestedMode === 'wake'
           ? (agent.isRunning?.() && r.relation !== 'sibling' ? 'steer' : 'followup') : r.requestedMode
         const urgent = r.intent === undefined ? m.urgent : r.urgent
+        const independentSource = r.independent === true || (r === report && directIndependent === true)
         const source = { kind: 'agent-message', form: 'relay', senderSessionId: SessionId(r.from.sessionId),
           senderSeatId: r.from.seatId, senderName: current.senderName, senderGeneration: r.from.generation,
           deliveryId: r.deliveryId, topologyRevision: r.topologyRevision, turn: r.turn,
           deliveryKind: kind, federationKey: key(r), relation: r.relation, intent: r.intent ?? legacyIntent(r),
           deliveryMode: mode, ...(r.scopes?.length && { scopes: r.scopes }), ...(urgent ? { urgent: true } : {}),
+          ...(independentSource ? { independent: true } : {}),
           causality: m.causality ?? (kind === 'settlement' || r.relation === 'parent' ? 'report' :
             r.relation === 'child' ? 'delegation' : 'peer') } as const
         const text = kind === 'direct' ? directMessageText(m, r.relation, current.senderName, source.intent, r.scopes) : m.text

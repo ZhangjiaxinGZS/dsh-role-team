@@ -16,6 +16,17 @@ export const mime = {
 } as const
 export type Destination = { kind: 'parent'; id: string } | { kind: 'tray' | 'leader' }
 export const children = (tree: Tree, id: string) => tree.seats.filter((s) => s.parentSeatId === id)
+export function middleManagerMissingDuty(
+  tree: Tree,
+  seat: Pick<InitialOrgSeat, 'seatId' | 'parentSeatId' | 'roleId'>,
+  roles: readonly { id: string; summary?: string }[],
+): boolean {
+  if (seat.seatId === tree.leader || seat.parentSeatId === null) return false
+  if (!children(tree, seat.seatId).length) return false
+  if (!seat.roleId) return true
+  const role = roles.find((r) => r.id === seat.roleId)
+  return !role?.summary?.trim()
+}
 export function orderSeatsInTree<T extends { seatId: string; parentSeatId: string | null }>(
   seats: readonly T[],
   leaderSeatId?: string | null,

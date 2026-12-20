@@ -453,6 +453,13 @@ export default class RoleTeamService extends TypertRemoteService implements Role
     return runtime.renameTeam(request)
   }
 
+  @Remote async interruptTeam(request: Input<'interruptTeam'>) {
+    const { runId } = runtimeMethods.interruptTeam[0].parse(request)
+    const runtime = await this.readyRuntime()
+    if (this.federated?.hasRun(runId)) return this.federationCall(runId, fed => fed.interruptTeam(runId))
+    return runtime.interruptTeam(runId)
+  }
+
   @Remote async teamSchedules({ runId }: Input<'teamSchedules'>) {
     const runtime = await this.readyRuntime()
     if (this.federated?.hasRun(runId)) return this.federationCall(runId, fed => fed.schedules(runId))

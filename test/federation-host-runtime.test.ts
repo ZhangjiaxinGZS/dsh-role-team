@@ -937,8 +937,16 @@ it('relays a real agent-message and settles only to each direct parent', async (
   const t = await org(),
     from = t.seats.find((s) => s.seatId === 'worker')!,
     peer = t.seats.find((s) => s.seatId === 'sibling')!
-  model.nextTool = { name: 'send_message', args: { agent: 'sibling', message: 'check artifact' } }
-  await prompt(from.currentSessionId, 'delegate')
+  const manager = t.seats.find((s) => s.seatId === 'manager')!
+  model.script = async (request) => {
+    if (request.sessionId === from.currentSessionId && !request.messages.some(m => m.role === 'tool')) {
+      return { calls: [{ name: 'send_message', args: { agent: 'sibling', message: 'check artifact' } }] }
+    }
+    return { text: 'ok' }
+  }
+  const managerAgent = (await ctx.sessionController.resolveAgent(manager.currentSessionId as SessionId))
+  if ('error' in managerAgent) throw managerAgent.error
+  expect((await hostTool(managerAgent.agent, hostMessage('Worker', 'delegate', 'assign'))).isError).toBeFalsy()
   const received = (id: string) =>
     ctx.agents
       .get(id as SessionId)!
@@ -950,7 +958,6 @@ it('relays a real agent-message and settles only to each direct parent', async (
       expect.objectContaining({ kind: 'agent-message', senderSeatId: 'worker' }),
     ),
   )
-  const manager = t.seats.find((s) => s.seatId === 'manager')!
   await vi.waitFor(() =>
     expect(received(manager.currentSessionId)).toContainEqual(
       expect.objectContaining({ kind: 'agent-message', deliveryKind: 'settlement' }),
@@ -1011,7 +1018,8 @@ it.each([
     }
     return { text: 'Manager finalized the turn' }
   }
-  await prompt(manager.id, 'Report and follow through on the fixture.')
+  expect((await hostTool(leader, invoke('send_message', { agent: 'Manager', message: 'Report and follow through on the fixture.', intent: 'assign' }))).isError).toBeFalsy()
+  await manager.whenIdle()
   await settlement.flush()
   await leader.whenIdle()
   const results = manager.session.ownEvents().filter(event => event.type === 'tool/result')
@@ -1765,10 +1773,18 @@ it.each(['human followup', 'child question'] as const)('keeps a real wait open f
       source: { kind: 'user' }, content: [{ type: 'text', text: 'I have a follow-up question.' }],
     }))
     else releaseDelegate.resolve()
-    await vi.waitFor(() => expect(hostWaitResults(a)).toEqual([{
-      reason: 'input_arrived', allSettled: false, activeDelegations: ['Delegate'], timedOut: false,
-      directReportsLoad: [{ seat: 'Delegate', status: 'running', openDelegations: 1, unreadBufferedReports: 0 }],
-    }]))
+    await vi.waitFor(() => expect(hostWaitResults(a)).toEqual([
+      interrupt === 'human followup'
+        ? {
+            reason: 'queued_input_waiting', allSettled: false, activeDelegations: ['Delegate'], timedOut: false,
+            guidance: 'Queued next-turn input (such as a user message or scheduled reminder) is waiting. End this turn so the host can deliver it; do not call wait_agent again before ending the turn.',
+            directReportsLoad: [{ seat: 'Delegate', status: 'running', openDelegations: 1, unreadBufferedReports: 0 }],
+          }
+        : {
+            reason: 'input_arrived', allSettled: false, activeDelegations: ['Delegate'], timedOut: false,
+            directReportsLoad: [{ seat: 'Delegate', status: 'running', openDelegations: 1, unreadBufferedReports: 0 }],
+          },
+    ]))
     if (interrupt === 'human followup') expect(delegate.status).toBe('running')
     await run
   } finally {
@@ -2125,12 +2141,9 @@ it.each(['before journal', 'before journal with read retry', 'before send', 'unc
     const logs = join(folder, 'logs'), snapshot = join(folder, 'snapshot')
     try {
       model.reply = 'DONE-W'
-      if (point === 'unconfirmed splice' || point === 'after disposal') await prompt(child.id, 'Finish work')
-      else {
-        const assigned = await hostTool(chief, hostMessage('Operator A', 'Finish work', 'assign'))
-        expect(assigned.isError).toBeFalsy()
-        await child.whenIdle()
-      }
+      const assigned = await hostTool(chief, hostMessage('Operator A', 'Finish work', 'assign'))
+      expect(assigned.isError).toBeFalsy()
+      await child.whenIdle()
       await settlement.flush()
       expect(outbound).toHaveBeenCalledTimes(beforeJournal ? 0 : 1)
       expect(chief.inbox.nextTurn).toHaveLength(point.startsWith('before') ? 0 : 1)

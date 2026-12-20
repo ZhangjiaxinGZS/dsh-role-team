@@ -5,14 +5,15 @@ import { z } from 'zod'
 import { BRIEF_UNIT_LIMIT, countBriefUnits } from '../../shared/brief-length.js'
 import { hash } from '../../shared/index.js'
 import type { TeamRuntime } from '../team-runtime/index.js'
-import { available, empty, list, memberPage, mobileBrief, scopedTeam, webBriefNote, type Team } from './state.js'
+import { available, empty, list, memberPage, mentionInsert, mentionableSeats, mobileBrief, scopedTeam, webBriefNote, type Team } from './state.js'
 import { directoryKey, directoryTeams, directoryView, webButton } from './directory.js'
 import { feeds } from './feeds.js'
 import { bind, clip, info, words, type Action, type Caps, type Model, type Scope } from './protocol.js'
 
 const target = z.object({ seatId: z.string(), generation: z.int().nonnegative() })
-const save = z.object({ runId: z.string().min(1).optional(), expectedHash: hash.nullable(),
-  topologyRevision: z.int().nonnegative().optional(), ownerSeatId: z.string().optional(), briefId: z.string().nullable().optional(),
+const save = z.object({ runId: z.string().min(1).optional(), target: z.literal('charter').optional(), expectedHash: hash.nullable(),
+  expectedRevision: z.int().positive().nullable().optional(), topologyRevision: z.int().nonnegative().optional(),
+  ownerSeatId: z.string().optional(), briefId: z.string().nullable().optional(),
   expectedBindingRevision: z.int().positive().nullable().optional(), shownVersion: z.union([hash, z.literal('empty')]), values: z.record(z.string(), z.string()) })
 const stack = (children: Model[], v = 1) => ({ v, type: 'stack', children })
 const section = (label: string, key: string) => [info(label), list(key)]
@@ -25,11 +26,6 @@ export function attachDshGo(host: Context, runtime: TeamRuntime) {
 function registerDshGo(ctx: Context, runtime: TeamRuntime) {
   const data = feeds(ctx, runtime)
   const roster = (scope: Scope) => scopedTeam(runtime, scope)
-  const current = (scope: Scope, seatId: string, generation: number) => {
-    const team = roster(scope)
-    return team?.run.status === 'active' ? team.seats.find(s =>
-      available(s) && s.seatId === seatId && s.currentGeneration === generation) : undefined
-  }
   type PanelId = 'workbench' | 'overview'
   function actionTeam(panel: PanelId, scope: Scope, runId?: string) {
     const local = panel === 'workbench' ? roster(scope) : undefined
@@ -155,12 +151,12 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
     if (team.run.status !== 'active' || !components?.includes('form') || !components.includes('textField')) return children
     const base = await mobileBrief(runtime, team).catch(() => undefined)
     if (!base || base.webOnly) return children
-    const { text, args, version } = base
-    if (Array.from(text).length > 2000 || countBriefUnits(text) > BRIEF_UNIT_LIMIT ||
+    const { text, args, version, unitLimit } = base
+    if (Array.from(text).length > 2000 || countBriefUnits(text) > unitLimit ||
       size({ ...args, shownVersion: version, values: { 'data.form.text': text } }) > 4096)
       return [...children, info(t('此简报超出手机编辑上限，请使用网页版。', 'This brief exceeds mobile editing limits. Edit it on the web.'))]
-    children.push(info(t('限 1000 字/词、2000 个字符及 4 KiB 提交大小。如有冲突，复制草稿后重新打开简报。',
-      'Up to 1,000 words/CJK units, 2,000 characters and 4 KiB per submission. On conflict, copy your draft and reopen.')),
+    children.push(info(t(`限 ${unitLimit} 字/词、2000 个字符及 4 KiB 提交大小。如有冲突，复制草稿后重新打开简报。`,
+      `Up to ${unitLimit.toLocaleString('en-US')} words/CJK units, 2,000 characters and 4 KiB per submission. On conflict, copy your draft and reopen.`)),
       {
         type: 'form', submit: { id: 'save', args: { ...args, shownVersion: bind('version') } }, submitLabel: t('保存', 'Save'),
         children: [{ type: 'textField', label: t('编辑简报', 'Edit brief'), bind: 'data.form.text', maxLength: 2000, multiline: true, maxLines: 8 }]
@@ -193,14 +189,16 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
       const brief = await mobileBrief(runtime, team)
       if (brief.webOnly) return { toast: t('未保存。请复制草稿后在网页工作台编辑。', 'Copy draft. Use the web workbench.') }
       const currentTeam = actionTeam(panel, scope, input.data.runId)
-      const { ownerSeatId, topologyRevision, briefId, expectedBindingRevision, expectedHash, shownVersion } = input.data
+      const { target: saveTarget, topologyRevision, expectedHash, expectedRevision, shownVersion } = input.data
       if (!currentTeam || currentTeam.run.status !== 'active' || currentTeam.run.runId !== team.run.runId ||
         currentTeam.topologyRevision !== topologyRevision || team.topologyRevision !== topologyRevision ||
-        ownerSeatId !== team.run.leaderSeatId || !('briefId' in brief.args) || brief.args.briefId !== briefId ||
-        brief.args.expectedBindingRevision !== expectedBindingRevision || brief.args.expectedHash !== expectedHash || brief.version !== shownVersion)
+        saveTarget !== 'charter' || !('expectedRevision' in brief.args) ||
+        brief.args.expectedHash !== expectedHash || brief.args.expectedRevision !== (expectedRevision ?? null) ||
+        brief.version !== shownVersion)
         return conflict
-      result = await runtime.federation!.saveScopedBrief({ runId: team.run.runId, ownerSeatId, briefId,
-        expectedBindingRevision, expectedHash, text }, topologyRevision)
+      if (countBriefUnits(text) > brief.unitLimit)
+        return { toast: t(`超出总纲 ${brief.unitLimit} 字/词上限，未保存。`, `Exceeds ${brief.unitLimit}-unit charter limit.`) }
+      result = await runtime.federation!.saveTeamCharter({ runId: team.run.runId, text, expectedHash })
     } else {
       result = await runtime.briefs.save(team.run.runId, text, input.data.expectedHash, 'user')
     }
@@ -235,8 +233,17 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
     actions: {
       mention(scope, { value, locale }) {
         const args = target.safeParse(value)
-        const seat = args.success && current(scope, args.data.seatId, args.data.generation)
-        return seat ? { insert: '@' + seat.displayName + ' ' } : { toast: empty(locale) }
+        const team = roster(scope)
+        if (!args.success || !team || team.run.status !== 'active') return { toast: empty(locale) }
+        const candidates = mentionableSeats(team, scope.sessionId)
+        const seat = candidates.find(s => s.seatId === args.data.seatId && s.currentGeneration === args.data.generation)
+        if (!seat) {
+          const exists = team.seats.some(s => available(s) && s.seatId === args.data.seatId && s.currentGeneration === args.data.generation)
+          return { toast: exists
+            ? words(locale)('仅可提及直属上级、同级或直属下属。', 'Outside this seat’s neighborhood.')
+            : empty(locale) }
+        }
+        return { insert: mentionInsert(team, seat, candidates, scope.sessionId) }
       },
       'open-web': openWeb,
       save: saveBrief('workbench'),

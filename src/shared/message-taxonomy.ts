@@ -13,6 +13,8 @@ export const TEAM_CONTEXT_NOTICES = {
   'team-role-upgrade': { visibleInChat: false },
   'team-delegation-state': { visibleInChat: false },
   'team-delivery-boundary': { visibleInChat: false },
+  'team-fan-in-ready': { visibleInChat: false },
+  'team-retry-reminder': { visibleInChat: false },
   'team-task-reminder': { visibleInChat: true },
   'team-scoped-brief-reminder': { visibleInChat: true },
 } as const

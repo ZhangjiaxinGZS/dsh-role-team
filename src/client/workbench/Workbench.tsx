@@ -34,6 +34,7 @@ import {
   MoreMenu,
   Modal,
   Notice,
+  StopTeamModal,
   useAction,
   useLoad,
   CopyButton,
@@ -43,12 +44,96 @@ import {
   type Run,
 } from '../ui.js'
 import { TeamSetup, type RoleChoice } from '../team-setup/TeamSetup.js'
-import { LiveMemberTree } from '../org-tree/LiveMemberTree.js'
+import { LiveMemberTree, scrollActivePillIntoView } from '../org-tree/LiveMemberTree.js'
 import { OrgTreeEditor } from '../org-tree/OrgTreeEditor.js'
 import { orderSeatsInTree } from '../org-tree/model.js'
 import { SessionPane, sessionTarget, useRetainedSession } from './SessionPane.js'
 
 const SINGLE_COLUMN_CACHE_SIZE = 5
+
+function TeamListRow({
+  run,
+  mobile,
+  selected,
+  selectedRow,
+  onSelect,
+  onRename,
+  onCopy,
+  onStop,
+  onConfirm,
+}: {
+  run: Run
+  mobile: boolean
+  selected: boolean
+  selectedRow: React.RefObject<HTMLButtonElement>
+  onSelect(): void
+  onRename(): void
+  onCopy(): void
+  onStop(): void
+  onConfirm(method: 'archiveTeam' | 'deleteTeam'): void
+}) {
+  const { t } = useUi()
+  const method = run.status === 'active' ? 'archiveTeam' : 'deleteTeam'
+  const sessionIds =
+    run.status === 'active'
+      ? run.memberSessionIds?.length
+        ? run.memberSessionIds
+        : run.rootSessionId
+          ? [run.rootSessionId]
+          : []
+      : []
+  const status = useActivity(sessionIds, run.rootSessionId, true)
+  const running = run.status === 'active' && (status === 'seatWorking' || status === 'seatApproval')
+  const label = <ActivityLabel title={run.title} ids={run.memberSessionIds ?? []} leader={run.rootSessionId} />
+  return (
+    <MoreMenu
+      name={run.title}
+      actions={{
+        renameTeam: onRename,
+        copyTeamLineup: onCopy,
+        ...(running ? { stopTeam: onStop } : {}),
+        [method]: () => onConfirm(method),
+      }}
+    >
+      {mobile ? (
+        <button className="rt-mobile-team-card" onClick={onSelect}>
+          {label}
+          <small>
+            {[
+              t(run.status === 'active' ? 'active' : 'archive'),
+              t('members') + ' · ' + (run.memberCount ?? run.memberSessionIds?.length ?? '—'),
+              run.workspaceCwd?.split(/[\\/]/).filter(Boolean).at(-1),
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </small>
+          <IconChevronRightOutlineRegular size={16} />
+        </button>
+      ) : (
+        <HoverCard
+          openDelayMs={350}
+          anchor={
+            <button
+              ref={selected ? selectedRow : undefined}
+              className="rt-team-select"
+              title={run.title}
+              aria-current={selected ? 'page' : undefined}
+              onClick={onSelect}
+            >
+              {label}
+            </button>
+          }
+          content={<TeamPreview run={run} />}
+        />
+      )}
+      {!mobile && run.memberCount !== undefined && (
+        <small title={t('members')} className="rt-member-count">
+          {run.memberCount}
+        </small>
+      )}
+    </MoreMenu>
+  )
+}
 
 export function Workbench({
   roles, mobile = false, onLibrary,
@@ -69,6 +154,7 @@ export function Workbench({
     [setup, setSetup] = useState(false)
   const [collapsed, setCollapsed] = useState(false),
     [confirm, setConfirm] = useState<{ run: Run; method: 'archiveTeam' | 'deleteTeam' }>(),
+    [stopConfirm, setStopConfirm] = useState<Run>(),
     [archiveMenuOpen, setArchiveMenuOpen] = useState(false),
     [batchArchiveMode, setBatchArchiveMode] = useState(false),
     [batchSelected, setBatchSelected] = useState<string[]>([]),
@@ -141,33 +227,27 @@ export function Workbench({
     </button>
   )
   const listSize = usePaneWidths('teams.list')
-  const teamRow = (r: (typeof list)[number]) => {
-    const method = r.status === 'active' ? 'archiveTeam' : 'deleteTeam'
-    const select = () => {
-      setRestoreNotice('')
-      setSelected(r.runId)
-      if (mobile) setScreen('team')
-    }
-    const label = <ActivityLabel title={r.title} ids={r.memberSessionIds ?? []} leader={r.rootSessionId} />
-    return (
-      <MoreMenu key={r.runId} name={r.title} actions={{
-        renameTeam: () => setRenaming(r),
-        copyTeamLineup: () => startCopy(r),
-        [method]: () => { action.clear(); setConfirm({ run: r, method }) },
-      }}>
-        {mobile ? <button className="rt-mobile-team-card" onClick={select}>
-          {label}
-          <small>{[t(r.status === 'active' ? 'active' : 'archive'), t('members') + ' · ' + (r.memberCount ?? r.memberSessionIds?.length ?? '—'),
-            r.workspaceCwd?.split(/[\\/]/).filter(Boolean).at(-1)].filter(Boolean).join(' · ')}</small>
-          <IconChevronRightOutlineRegular size={16} />
-        </button> : <HoverCard openDelayMs={350} anchor={<button ref={id === r.runId ? selectedRow : undefined} className="rt-team-select" title={r.title}
-          aria-current={id === r.runId ? 'page' : undefined} onClick={select}>
-          {label}
-        </button>} content={<TeamPreview run={r} />} />}
-        {!mobile && r.memberCount !== undefined && <small title={t('members')} className="rt-member-count">{r.memberCount}</small>}
-      </MoreMenu>
-    )
-  }
+  const teamRow = (r: (typeof list)[number]) => (
+    <TeamListRow
+      key={r.runId}
+      run={r}
+      mobile={mobile}
+      selected={id === r.runId}
+      selectedRow={selectedRow}
+      onSelect={() => {
+        setRestoreNotice('')
+        setSelected(r.runId)
+        if (mobile) setScreen('team')
+      }}
+      onRename={() => setRenaming(r)}
+      onCopy={() => startCopy(r)}
+      onStop={() => setStopConfirm(r)}
+      onConfirm={(method) => {
+        action.clear()
+        setConfirm({ run: r, method })
+      }}
+    />
+  )
   return (
     <section className="rt-work">
       {(mobile ? listScreen : !collapsed) && (
@@ -368,6 +448,14 @@ export function Workbench({
             </button>
           </footer>
         </Modal>
+      )}
+      {stopConfirm && (
+        <StopTeamModal
+          runId={stopConfirm.runId}
+          teamName={stopConfirm.title}
+          close={() => setStopConfirm(undefined)}
+          onStopped={() => runs.refresh()}
+        />
       )}
       {confirm && (
         <Modal title={t(confirm.method)} close={() => setConfirm(undefined)} locked={action.busy}>
@@ -750,7 +838,7 @@ function TeamBoard({ run, roles, toggle, mobile, onBack, onLibrary, onMembersCha
           <IconSettingsOutlineRegular size={16} />
         </button>
       </header>}
-      <MemberBar onOpenEditor={() => setOrgEdit(true)} onOpenBrief={openPanel} runId={id} roles={roles} forceOpenTick={forceOpenTick}
+      <MemberBar onOpenEditor={() => setOrgEdit(true)} onOpenBrief={openPanel} runId={id} teamTitle={run.title} roles={roles} forceOpenTick={forceOpenTick}
         onChanged={() => { team.refresh(); onMembersChanged() }} federated={federated} onInterrupt={(seat, turn) => { void interrupt.run(async () => {
         await call('interruptFederatedSeat', { runId: id, seatId: seat.seatId, expectedGeneration: seat.currentGeneration, expectedTurn: turn })
       }) }} mobile={mobile ? { onBack, onLibrary, modelTrigger, onPanel: event => openPanel(undefined, event.detail === 0),
@@ -783,6 +871,7 @@ function TeamBoard({ run, roles, toggle, mobile, onBack, onLibrary, onMembersCha
       {reset && <SeatResetModal seat={reset} close={() => setReset(undefined)} done={() => {
         setReset(undefined)
         team.refresh()
+        onMembersChanged()
       }} />}
       {remove && <SeatRemoveModal runId={data.run.runId} seat={remove} close={() => setRemove(undefined)} done={() => {
         const removed = remove
@@ -872,9 +961,9 @@ function TeamBoard({ run, roles, toggle, mobile, onBack, onLibrary, onMembersCha
     </>
   )
 }
-function MemberBar({ onOpenEditor, onOpenBrief, runId, roles, forceOpenTick, onChanged, federated, onInterrupt, mobile, seats, active, target, selected, pickSeat, canCoach, hasRole, canReset, canRemove, onCoach, onRename, onPromote, onReset, onRemove }: {
+function MemberBar({ onOpenEditor, onOpenBrief, runId, teamTitle, roles, forceOpenTick, onChanged, federated, onInterrupt, mobile, seats, active, target, selected, pickSeat, canCoach, hasRole, canReset, canRemove, onCoach, onRename, onPromote, onReset, onRemove }: {
   onOpenBrief(target: BriefDestination): void
-  runId: string; roles: RoleChoice[]; forceOpenTick: number; onChanged(): void; onOpenEditor(): void
+  runId: string; teamTitle?: string; roles: RoleChoice[]; forceOpenTick: number; onChanged(): void; onOpenEditor(): void
   federated: boolean
   onInterrupt(seat: Seat, turn: number): void
   mobile?: {
@@ -963,6 +1052,24 @@ function MemberBar({ onOpenEditor, onOpenBrief, runId, roles, forceOpenTick, onC
   useLayoutEffect(() => {
     if (mobile || federated) return
     const strip = chips.current!, content = track.current!, bar = row.current!
+    let hovered = false
+    let interacting = false
+    let settleTimer: number | undefined
+    const clearSettle = () => {
+      window.clearTimeout(settleTimer)
+      settleTimer = undefined
+    }
+    const recenter = (behavior?: ScrollBehavior) => {
+      clearSettle()
+      scrollActivePillIntoView(strip, '.rt-chip[aria-pressed="true"]', behavior)
+    }
+    const scheduleSettle = (delay = 350) => {
+      clearSettle()
+      settleTimer = window.setTimeout(() => {
+        settleTimer = undefined
+        if (!hovered && !interacting) recenter()
+      }, delay)
+    }
     const edges = () => {
       strip.toggleAttribute('data-before', strip.scrollLeft > 1)
       strip.toggleAttribute('data-after', strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1)
@@ -973,28 +1080,86 @@ function MemberBar({ onOpenEditor, onOpenBrief, runId, roles, forceOpenTick, onC
       setOverflow(exceeds)
       if (!exceeds) showPicker(false)
       edges()
+      if (!hovered && !interacting) recenter()
     }
     const wheel = (event: WheelEvent) => {
       if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY) return
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1
       const before = strip.scrollLeft
       strip.scrollLeft += event.deltaY * unit
-      if (strip.scrollLeft !== before) event.preventDefault()
+      if (strip.scrollLeft !== before) {
+        event.preventDefault()
+        if (!hovered && !interacting) scheduleSettle()
+      }
+    }
+    const onScroll = () => {
+      edges()
+      if (!hovered && !interacting) scheduleSettle()
+    }
+    const onScrollEnd = () => {
+      if (!hovered && !interacting) recenter()
+    }
+    const onMouseEnter = () => {
+      hovered = true
+      clearSettle()
+    }
+    const onMouseLeave = () => {
+      hovered = false
+      if (!interacting) recenter()
+    }
+    const onTouchStart = () => {
+      interacting = true
+      hovered = false
+      clearSettle()
+    }
+    const onTouchEnd = () => {
+      interacting = false
+      if (!hovered) scheduleSettle()
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      interacting = true
+      if (event.pointerType && event.pointerType !== 'mouse') hovered = false
+      clearSettle()
+    }
+    const onPointerEnd = () => {
+      if (!interacting) return
+      interacting = false
+      if (!hovered) scheduleSettle()
     }
     measure()
     const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(measure)
     for (const element of [bar, strip, content]) observer?.observe(element)
-    strip.addEventListener('scroll', edges)
+    strip.addEventListener('scroll', onScroll)
+    strip.addEventListener('scrollend', onScrollEnd, { passive: true })
     strip.addEventListener('wheel', wheel, { passive: false })
+    strip.addEventListener('mouseenter', onMouseEnter)
+    strip.addEventListener('mouseleave', onMouseLeave)
+    strip.addEventListener('touchstart', onTouchStart, { passive: true })
+    strip.addEventListener('touchend', onTouchEnd, { passive: true })
+    strip.addEventListener('touchcancel', onTouchEnd, { passive: true })
+    strip.addEventListener('pointerdown', onPointerDown, { passive: true })
+    window.addEventListener('pointerup', onPointerEnd, { passive: true })
+    window.addEventListener('pointercancel', onPointerEnd, { passive: true })
     return () => {
       observer?.disconnect()
-      strip.removeEventListener('scroll', edges)
+      strip.removeEventListener('scroll', onScroll)
+      strip.removeEventListener('scrollend', onScrollEnd)
       strip.removeEventListener('wheel', wheel)
+      strip.removeEventListener('mouseenter', onMouseEnter)
+      strip.removeEventListener('mouseleave', onMouseLeave)
+      strip.removeEventListener('touchstart', onTouchStart)
+      strip.removeEventListener('touchend', onTouchEnd)
+      strip.removeEventListener('touchcancel', onTouchEnd)
+      strip.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('pointerup', onPointerEnd)
+      window.removeEventListener('pointercancel', onPointerEnd)
+      clearSettle()
     }
   }, [hasMenu, !!mobile, federated])
   useLayoutEffect(() => {
-    track.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
-  }, [target, overflow, hasMenu])
+    if (mobile || federated) return
+    scrollActivePillIntoView(chips.current, '.rt-chip[aria-pressed="true"]')
+  }, [target, overflow, hasMenu, mobile, federated])
   function select(id: string) {
     showPicker(false)
     setSeatMenuSeatId(undefined)
@@ -1006,7 +1171,7 @@ function MemberBar({ onOpenEditor, onOpenBrief, runId, roles, forceOpenTick, onC
     setSeatMenuSeatId(undefined)
     setContextMenu({ seatId: seat.seatId, point: { x: e.clientX, y: e.clientY }, trigger: e.currentTarget })
   }
-  const tree = federated && <LiveMemberTree runId={runId} seats={seats} active={active} target={target}
+  const tree = federated && <LiveMemberTree runId={runId} teamTitle={teamTitle} seats={seats} active={active} target={target}
     selected={selected} roles={roles} mobile={!!mobile} forceOpenTick={forceOpenTick}
     select={select} onOpenEditor={onOpenEditor} onOpenBrief={target => { showPicker(false); onOpenBrief(target) }} openContext={openContext} onChanged={onChanged}
     renderSeatLabel={(seat, badge) => <SeatLabel seat={seat} active={active} showUnread treeBadge={badge} />} />
@@ -1160,6 +1325,7 @@ const MemberColumn = memo(function MemberColumn({
           target={target}
           defaultPreview={!parked && (single || s.seatId === team.run.leaderSeatId)}
           leaderSessionId={federated ? undefined : team.run.rootSessionId}
+          followsLeaderPermission={federated && s.seatId !== team.run.leaderSeatId}
           workspaceCwd={team.run.workspaceCwd}
           onSelection={refresh}
           readOnly={readOnly}
