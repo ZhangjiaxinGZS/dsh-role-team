@@ -1892,3 +1892,53 @@ it('opens the role timer destination selector at its chip and stages the new own
   expect(select.isConnected).toBe(false)
   fireEvent.click(button(l.liveTreeDraftCancel))
 })
+
+it('defaults create mode agentMode to standard without blank dash and keeps hashed modal close buttons unstyled', async () => {
+  const css = readFileSync('src/client/org-tree/org-tree.css', 'utf8')
+  expect(css).toContain(':not([class*="_close"])')
+  expect(css).not.toContain(':not([class^="_close"])')
+  const uiCss = readFileSync('src/client/ui.css', 'utf8')
+  expect(uiCss).toContain('[class*="_close"]')
+
+  const onCreated = vi.fn()
+  const call = vi.fn(async (method: string, _input?: any) => {
+    if (method === 'createFederatedTeam') return team()
+    throw Error(method)
+  })
+  const ui = {
+    language: 'zh',
+    t: (k: keyof typeof l) => l[k],
+    call,
+    presets: {
+      list: vi.fn(async () => [
+        { id: 'role-team', label: '角色团队', isDefault: true },
+        { id: 'standard', label: '标准模式', isDefault: false },
+        { id: 'minimal', label: '极简模式', isDefault: false },
+      ]),
+      select: vi.fn(),
+    },
+  } as unknown as Ui
+
+  render(
+    <Client.Provider value={ui}>
+      <OrgTreeEditor
+        mode="create"
+        initialTitle="Demo"
+        initialWorkspaceCwd="/project"
+        initialSeats={[{ seatId: 'lead', parentSeatId: null, roleId: 'build', displayName: 'Lead' }]}
+        initialLeaderSeatId="lead"
+        roles={[{ id: 'build', name: 'Engineer', revision: 1 }]}
+        onClose={vi.fn()}
+        onCreated={onCreated}
+      />
+    </Client.Provider>,
+  )
+
+  const modeSelect = screen.getByLabelText(l.agentMode) as HTMLSelectElement
+  await waitFor(() => expect(modeSelect.value).toBe('standard'))
+  expect(Array.from(modeSelect.options, (o) => o.textContent)).toEqual(['角色团队', '标准模式', '极简模式'])
+
+  fireEvent.click(button(l.create))
+  await waitFor(() => expect(onCreated).toHaveBeenCalledOnce())
+  expect(call.mock.calls[0][1]).toMatchObject({ agentPreset: 'standard' })
+})

@@ -57,7 +57,7 @@
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 1px;
 }
-:where(.rt-app, .rt-settings, .rt-modal-content) :where(button):not(:where(.rt-transcript *)) {
+:where(.rt-app, .rt-settings, .rt-modal-content) :where(button):not(:where(.rt-transcript *, [class*="_close"])) {
   min-height: 28px;
   padding: 3px 10px;
   background: transparent;
@@ -67,10 +67,10 @@
   white-space: nowrap;
 }
 :where(.rt-app, .rt-settings, .rt-modal-content)
-  :where(button:hover:not(:disabled)):not(:where(.rt-transcript *)) {
+  :where(button:hover:not(:disabled)):not(:where(.rt-transcript *, [class*="_close"])) {
   background: var(--dsw-alias-interactive-bg-hover);
 }
-:where(.rt-app, .rt-settings, .rt-modal-content) :where(button:disabled):not(:where(.rt-transcript *)) {
+:where(.rt-app, .rt-settings, .rt-modal-content) :where(button:disabled):not(:where(.rt-transcript *, [class*="_close"])) {
   opacity: 0.4;
   cursor: default;
 }
@@ -1275,7 +1275,7 @@ button.rt-task-owner { min-height: 22px; padding: 1px 6px; font-size: 12px; colo
     border-radius: 16px 16px 0 0;
   }
   .rt-modal-content { min-width: 0; overflow-wrap: anywhere; overscroll-behavior: contain; }
-  .rt-modal-content :is(button, select, input:not([type=checkbox], [type=radio], [type=range])) { min-height: 42px; }
+  .rt-modal-content :is(button:not([class*="_close"]), select, input:not([type=checkbox], [type=radio], [type=range])) { min-height: 42px; }
   .rt-mobile-seats { display: grid; gap: 4px; }
   .rt-mobile-seats button {
     display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 48px; text-align: start;

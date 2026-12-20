@@ -39,7 +39,7 @@
 .rt-org-fields > label, .rt-org-path-field { min-width: 0; display: grid; gap: 4px; }
 .rt-org-toolbar > label { display: inline-flex; align-items: center; gap: 8px; }
 .rt-org-editor button:not(:where(.rt-create-tree .rt-live-row button)):not(.rt-org-name):not(.rt-primary):not(.rt-role-item):not(.rt-role-temporary),
-.rt-modal button:not(:where(.rt-live-draft > button, .rt-create-tree .rt-live-row button)):not(.rt-primary):not([class^="_close"]):not(.rt-role-item):not(.rt-role-temporary) {
+.rt-modal button:not(:where(.rt-live-draft > button, .rt-create-tree .rt-live-row button)):not(.rt-primary):not([class*="_close"]):not([class*="_header"] > button):not(.rt-role-item):not(.rt-role-temporary) {
   padding: 5px 11px;
   border-radius: 7px;
   border: 1px solid var(--dsw-alias-border-l3, #d8dce3);
@@ -48,7 +48,7 @@
   cursor: pointer;
 }
 .rt-org-editor button:not(:where(.rt-create-tree .rt-live-row button)):not(.rt-org-name):not(.rt-primary):not(.rt-role-item):not(.rt-role-temporary):hover:not(:disabled),
-.rt-modal button:not(:where(.rt-live-draft > button, .rt-create-tree .rt-live-row button)):not(.rt-primary):not([class^="_close"]):not(.rt-role-item):not(.rt-role-temporary):hover:not(:disabled) {
+.rt-modal button:not(:where(.rt-live-draft > button, .rt-create-tree .rt-live-row button)):not(.rt-primary):not([class*="_close"]):not([class*="_header"] > button):not(.rt-role-item):not(.rt-role-temporary):hover:not(:disabled) {
   background: var(--dsw-alias-bg-layer-2, #f3f5f8);
 }
 .rt-org-tree, .rt-org-tree ul { list-style: none; margin: 0; padding: 0; }

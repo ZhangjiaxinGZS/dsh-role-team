@@ -102,7 +102,14 @@ function Editor(props: EditorProps) {
   const [title, setTitle] = useState(create ? (props.initialTitle ?? '') : '')
   const [cwd, setCwd] = useState(create ? (props.initialWorkspaceCwd ?? '') : '')
   const [preset, setPreset] = useState(create ? (props.initialPreset ?? '') : '')
+  const [presetTouched, setPresetTouched] = useState(false)
   const catalog = useLoad('presets', async () => (create && presets ? presets.list() : []))
+  const defaultPreset =
+    catalog.data?.find((p) => p.id === 'standard' && !p.broken)?.id ??
+    catalog.data?.find((p) => p.isDefault && !p.broken)?.id ??
+    catalog.data?.find((p) => !p.broken)?.id ??
+    ''
+  const resolvedPreset = presetTouched ? preset : preset || defaultPreset
   const scheduleTitle = (id: string) => base?.schedules.find((row) => row.scheduleId === id)?.title || id
   const [live, setLive] = useState(base)
   const [expired, setExpired] = useState(false)
@@ -735,7 +742,7 @@ function Editor(props: EditorProps) {
         title: title.trim(),
         workspaceCwd: cwd.trim(),
         locale: language,
-        agentPreset: preset || undefined,
+        agentPreset: resolvedPreset || undefined,
         ...(props.initialLeaderPolicy && { leaderPolicy: props.initialLeaderPolicy }),
         leaderSeatId: tree.leader,
         seats,
@@ -830,9 +837,17 @@ function Editor(props: EditorProps) {
 
               <label>
                 {t('agentMode')}
-                <select value={preset} onChange={(e) => setPreset(e.target.value)}>
-                  <option value="">—</option>
-                  {preset && !catalog.data?.some((p) => p.id === preset) && <option>{preset}</option>}
+                <select
+                  value={resolvedPreset}
+                  onChange={(e) => {
+                    setPreset(e.target.value)
+                    setPresetTouched(true)
+                  }}
+                >
+                  {!catalog.data?.length && !resolvedPreset && <option value="">—</option>}
+                  {resolvedPreset && !catalog.data?.some((p) => p.id === resolvedPreset) && (
+                    <option value={resolvedPreset}>{resolvedPreset}</option>
+                  )}
                   {catalog.data?.map((p) => (
                     <option key={p.id} value={p.id} disabled={!!p.broken}>
                       {p.label}
