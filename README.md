@@ -1,86 +1,98 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/icon.svg" alt="dsh-role-team" width="48" height="48" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/icon.svg" alt="dsh-role-team" width="52" height="52" />
   <h1>dsh-role-team</h1>
-  <p><strong>Federated multi-root agent organizations and human-gated Markdown memory, embedded natively in DeepSeek Harness.</strong></p>
+  <p><strong>Turn AI into a compounding local team of specialists: plain-text Markdown role memory &amp; a federated multi-root runtime, embedded natively in DeepSeek Harness.</strong></p>
   <p>
     <strong>English</strong> ·
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/blob/main/README.zh-CN.md">简体中文</a> ·
-    <a href="#design-philosophy">Philosophy</a> ·
-    <a href="#architecture--7-core-runtime-mechanisms">Architecture</a> ·
+    <a href="#why-dsh-role-team">Why</a> ·
+    <a href="#local-first-markdown-roles--human-gated-memory">Roles &amp; Memory</a> ·
+    <a href="#federated-multi-root-runtime--live-workbench">Workbench</a> ·
+    <a href="#under-the-hood-architecture--7-core-runtime-mechanisms">Architecture</a> ·
     <a href="#benchmarks--honest-scope">Benchmarks</a> ·
     <a href="#architectural-comparison">Comparison</a> ·
-    <a href="#quick-start--upgrade">Quick Start</a> ·
-    <a href="#deep-dives-formal-theory--docs">Docs</a> ·
-    <span>v0.7.0-rc.1</span>
+    <a href="#quick-start--upgrade">Quick Start</a>
   </p>
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff" alt="npm version" /></a>
     <img src="https://img.shields.io/badge/DSH-0.3.x-4D6BFE?style=flat-square" alt="DeepSeek Harness compatibility" />
+    <img src="https://img.shields.io/badge/tests-1%2C223%20passing-10b981?style=flat-square" alt="1,223 passing unit tests" />
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="MIT License" /></a>
     <a href="https://dshfind.com/en/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=en" alt="Listed on dshfind" /></a>
   </p>
 </div>
 
-<br />
-
-**`dsh-role-team`** is a local-first multi-agent runtime and role-governance plugin for **DeepSeek Harness (`0.3.x`)**. It runs every specialist in an isolated native root session, enforces strict 1-hop organizational boundaries in a host-managed control plane, and compiles human-reviewed domain lessons into Git-friendly Markdown—zero parallel runtimes, zero vector databases, zero silent memory drift.
+> **Start with a counterintuitive benchmark** (scratch-rebuilding the 25-module, 851-test **Jinja** library, same model, 50-minute cap):
+> - **1 trained solo agent**: timed out halfway at **`493/851`**
+> - **13 flat agents (2 layers)**: spammed `115` peer messages and finished in **31.0 min**
+> - **13 layered agents (3 departments)**: cut peer chatter by **85%** (`17` messages) and passed **`851/851` in 19.9 min** — using **23.5% fewer raw tokens than solo**
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/workbench.png" alt="dsh-role-team multi-column federated workbench" width="100%" />
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/workbench.png" alt="dsh-role-team multi-column federated workbench with live org tree and team panels" width="100%" />
 </p>
 
----
-
-## Design Philosophy
-
-1. **Compounding institutional memory & cognitive independence—not single-prompt alchemy**
-   Stuffing every skill and trajectory into one window triggers quadratic `½T²` reread cost, tool/rule attention dilution (cf. RAG-MCP `13.6%`), and self-confirmation bias. Isolating specialists lets verified standards compound across projects while physically separating implementers from reviewers.
-2. **Local plain-text Markdown + human Diff gate—deliberately zero vector DB**
-   Every role lives under `~/.dsh-role-team/roles/` as three plain files: `role.md` (pinned static identity prefix), `memories/*.md` (scenario-triggered cards loaded on demand), and `snapshots/` (10-version rollback). Execution turns **never** silently mutate long-term memory—humans decide *what* survives; the model drafts clean line-by-line diffs.
-3. **Federated multi-root runtime (`federated-roots-v1`)**
-   Organizational topology is strictly decoupled from session lifecycle. Each seat executes in a peer-equal native DSH root session with full MCP/tool access: inspect all columns live, `@mention` any seat, mix reasoning and fast coding models per role, drag-reparent or hand off leadership mid-flight, interrupt or rotate a single seat without tearing down the team, and promote ad-hoc temporary seats in place.
-
-```text
-~/.dsh-role-team/roles/<role-id>/
-├── role.md            # Pinned static prefix: role contract, boundaries, default model & effort
-├── memories/*.md      # Scenario-triggered cards: lightweight catalog only, loaded on demand via skill
-└── snapshots/         # Automatic read-only snapshots: human-approved diffs with 10-version rollback
+```sh
+# Install into DeepSeek Harness (0.3.x) in 10 seconds — zero parallel runtimes, zero vector DBs
+dsh plugin add dsh-role-team@0.7.0-rc.1
 ```
 
----
-
-## Architecture & 7 Core Runtime Mechanisms
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/architecture.png" alt="dsh-role-team federated multi-root runtime architecture" width="100%" />
-</p>
-
-1. **1-Hop Department Encapsulation** — `P(v) = {duty, canDelegate}`
-   Descendant titles and skills never bubble upward. Superiors route solely on a direct manager's outward contract plus a 1-bit delegation fact—preventing cross-department misrouting at 3–4 layers and cutting root leader peak context **9×–18×**.
-2. **Optimistic Shared-Workspace Concurrency (Tri-State Scope Ledger)** — `{Unknown ≠ Unowned, Claimed, Released}`
-   Write-scope claims ride inline on delegation and brief paths with deadlock-free soft overlap alerts. Four failure modes (disconnect, error, seat rotation, dismissal) auto-release scopes and escalate immediately. No Git worktree lock-in—works identically for codebases and non-code approval SOPs.
-3. **Decoupled Fan-In & Scale-Aware Straggler Guard** — `W(k, d₁) = clamp(min(180s/k, 2×d₁), 30s, 180s)`
-   Standard barrier edges settle in a single merged wakeup; explicit independent edges (`independent: true`) bypass the barrier directly (**75%** faster fast-batch delivery). Unexpected stragglers trigger one scale-adaptive early wake with backoff. Dispatch receipts include direct-report workload inline for **0 roster polling**.
-4. **Turn & Causal Isolation + Delivery Honesty** — `sibling → followup · vertical → steer`
-   Peer questions and handoffs targeting a busy seat queue to the next turn (`followup`); only vertical control flow interrupts mid-turn (`steer`). When undelivered closing text is extended, the host issues an honest delivery-boundary notice instead of concatenating superseded drafts—dropping swallowed closing reports from **18 → 0**.
-5. **Static Prefix Pinning + 1-Hop Two-Level Briefs** — `Vis(Charter) = L1 ∪ L2 · Vis(Brief) = 1-hop`
-   Team Charter is visible strictly to `L1+L2`; Group Briefs propagate strictly 1 hop (`manager + direct reports`). Persist-before-dispatch eliminates read races, and append-only suffix sync holds KV cache hit rates at **93%–94%** across 8 consecutive brief rewrites.
-6. **Control-Plane Compaction Immunity + Dual-Track Card Recovery** — `SeatState = ControlPlane ⊕ WorkingMemory`
-   Org topology, open edges, and write scopes persist outside model context and rebuild losslessly after compaction. Evicted experience cards recover via two tracks: in-turn small cards re-inject inline; cross-turn or oversized cards emit explicit re-read cues, preventing compaction loops.
-7. **Same-Generation Prefix Immutability + Zero-Click Live Role Evolution** — `P₀(g) ≡ const + Δ(tail)`
-   The initial static prefix `P₀` remains byte-identical (`0`-byte mutation) for the entire session generation, anchored by a static delegation clause resolving default `system > user` precedence. Saving updated role or memory Markdown on disk auto-injects exact tail diffs on the next turn—red-lining stale same-name cards, inlining `≤3K` updates, forcing full re-reads on `14KB` cards, and replaying cleanly from `P₀` after `/compact`.
+> Web/Desktop profile flags, Mainland China mirror, isolated local build, and lossless `0.6.x` migration are in [Quick Start & Upgrade](#quick-start--upgrade).
 
 ---
 
-## Live Workbench & Role Library
+## Why `dsh-role-team`
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/org-tree.png" alt="Visual multi-layer organization tree editor with live reparenting" width="100%" />
-</p>
+Multi-agent engineering is not magic that makes a model smarter on a single isolated question. Given the same SOP, one strong model can score just as high on a single self-contained problem.
 
-- **Visual Org-Tree & Multi-Column Control**: Switch seamlessly from flat squads to 3- or 4-layer department trees with drag-and-drop reparenting, leader handoff, undo, shared task boards, team schedules, desktop/web multi-column views, and mobile layout (`dshGo v1`).
-- **Conversational Role Coaching & Promotion**: Teach domain standards in 1-on-1 chat with line-by-line diff review, title-confirmed card deletion, 10-version snapshots, per-role default models, and mid-project **Temp** seats promotable in place. Need ready-to-adapt templates? Start with the [5-Role Starter Pack & Walkthrough](examples/starter-roles/README.md).
+We engineered `dsh-role-team` to solve **three physical walls** that single-window prompting and conventional subagent trees inevitably hit in serious, long-running work:
+
+1. **Quadratic reread tax & self-anchoring in one window** — Over `T` turns, re-reading prior history grows roughly as `½T²`. Stuffing dozens of rules dilutes attention ([RAG-MCP](https://arxiv.org/abs/2505.03275) measured tool-selection accuracy collapsing to **13.6%**). Worse, an agent that just defended a design in-thread is anchored by its own prior tokens; asking it to "now be a ruthless reviewer" rarely produces a real veto. True review requires an **isolated specialist that never saw the pitch**.
+2. **Silent memory poisoning in auto-managed vector DBs** — Background auto-extractors cannot separate permanent engineering invariants from one-off migration workarounds. In blind cross-project poisoning tests, auto-extracted workarounds dropped both tested model tiers to **0/6**.
+3. **Lifecycle lock-in & `O(N²)` chatter in subagent trees** — Parent-bound subagent trees destroy every child when the parent resets, forbid mid-flight org edits, and block direct human intervention. Flattening a dozen peers on a coupled codebase creates `N(N-1)/2` peer channels that devolve into message storms and file overwrites.
+
+---
+
+## Local-First Markdown Roles & Human-Gated Memory
+
+`dsh-role-team` **deliberately rejects black-box vector databases** and forbids silent background memory writes during execution. Every specialist lives on disk under `~/.dsh-role-team/roles/` as plain Markdown files you can version in Git and edit in VS Code or Obsidian:
+
+```text
+~/.dsh-role-team/roles/red-team-reviewer/
+├── role.md            # Pinned static prefix: contract, explicit non-goals, default model & effort
+├── memories/          # Scenario-triggered cards: lightweight catalog only, loaded on demand via skill
+│   ├── ev-and-cognitive-biases.md
+│   └── staged-gates-and-red-flags.md
+└── snapshots/         # Automatic read-only snapshots: 10-version rollback & auto-fallback on syntax error
+```
+
+Here is what an actual role contract and an on-demand memory card look like (from the bundled [5-Role Starter Pack](examples/starter-roles/README.md)):
+
+```markdown
+<!-- role.md: define both what the role owns AND what it must never touch -->
+---
+id: red-team-reviewer
+name: Red-Team Reviewer
+summary: Adversarial feasibility gatekeeper with formal NO-GO veto power backed by first-hand evidence.
+---
+You are the team's Red-Team Reviewer. Challenge fragile assumptions with worst-case stress tests.
+Never edit production code directly — reject or condition proposals with verifiable acceptance thresholds.
+```
+
+```markdown
+<!-- memories/mvp-scope-and-veto.md: only the `when` trigger sits in the catalog; body loads via `skill` on match -->
+---
+id: mvp-scope-and-veto
+title: Minimal viable alternatives after engineering veto & baseline QA
+when: Reviewing data-driven MVP scope, exercising an engineering veto, or defining release gates
+scope: role_long_term
+---
+1. Work backward from the user's decision: veto the unsupported claim, not the entire problem...
+2. Separate local unit checks from live-environment verification and report both honestly...
+```
+
+- **On-demand recall, zero bloat tax**: In a 400-card benchmark, specialists loaded only **12.7%** of cards on average, cutting prompt memory cost by **80%–83%**.
+- **Humans decide *what* survives; the model drafts the Diff**: Execution turns never silently mutate long-term memory. After a task, coach the role 1-on-1 in plain language ("keep the idempotency rule; drop today's migration workaround"), review a crisp **line-by-line Diff**, and approve. On the same memory-poisoning suite, compliance jumped from **0/6 → 6/6**.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/role-library.png" alt="Plain-text Markdown role library and 1-on-1 coaching diff review" width="100%" />
@@ -88,43 +100,161 @@
 
 ---
 
+## Federated Multi-Root Runtime & Live Workbench
+
+`dsh-role-team` runs on a **federated multi-root architecture (`federated-roots-v1`)** that strictly decouples **organizational topology** from **session lifecycle**:
+
+```text
+Parent-Bound Subagent Tree                    Federated Multi-Root (federated-roots-v1)
+──────────────────────────                    ──────────────────────────────────────────
+  [Root Leader Session]                       Org Graph (hot-editable):  L1 ──► L2 ──► L3
+     ├── subagent A  (dies if root resets)                                │      │      │
+     └── subagent B  (no mid-flight reparent) Host Native Root Sessions: [S1]   [S2]   [S3]
+                                              (peer-equal, native MCP, live @mention, rotate 1 seat)
+```
+
+Every seat executes as a peer-equal native DeepSeek Harness root session—zero parallel runtimes, full native MCP tools and permission controls. That single decoupling unlocks **6 practical workbench workflows**:
+
+- **Multi-column live view & direct `@mention`** — Watch every seat in parallel columns and step into any seat's stream (`queue` or `steer`) without relaying through the leader.
+- **Mix models & reasoning effort per role** — Pair frontier reasoning models on architects/reviewers with fast coding models on implementers.
+- **Mid-flight drag-reparenting, leader handoff & undo** — Split a department or promote a new leader in the live org tree without losing a single token of accumulated context.
+- **Surgical single-seat interrupt** — Pause and redirect one off-track specialist while siblings keep shipping (**>1/3 faster** and **~50% cheaper** than restarting the team).
+- **One-click logical seat rotation** — Archive a noisy seat's history and boot a clean next generation seeded only with its long-term role memory, handoff notes, and active delegations.
+- **Ad-hoc Temp seats promoted in place** — Spin up a temporary specialist mid-project without polluting your role library; click **Promote to Role** if it earns reuse (cross-project compliance **`0/9 → 9/9`**).
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/org-tree.png" alt="Visual multi-layer organization tree editor with live reparenting and team panels" width="100%" />
+</p>
+
+---
+
+## Under the Hood: Architecture & 7 Core Runtime Mechanisms
+
+In `dsh-role-team`, 13 concurrent agents do **not** coordinate through unstructured chat. All delegation, write-scope accounting, fan-in settlement, brief propagation, compaction recovery, and live role upgrades are governed by a **host-persisted control-plane state machine** inside DeepSeek Harness.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ZhangjiaxinGZS/dsh-role-team/main/docs/assets/en/architecture.png" alt="dsh-role-team federated multi-root runtime architecture embedded natively in DeepSeek Harness" width="100%" />
+</p>
+
+Models interact with a minimal surface of structured host primitives while the runtime enforces every invariant underneath:
+
+```ts
+// 1. Primary delegation & handoff path: inline write scopes (soft overlap alerts) + decoupled edges
+send_message({
+  agent: "backend-lead",
+  intent: "assign",                     // assign | handoff | question | report | notice
+  scopes: ["src/payments/ledger.ts"],   // optional; works for file paths, page slugs, tickets, or SOP IDs
+  independent: true,                    // optional; bypasses current batch barrier for long-running work
+  message: "Refactor idempotent payment ledger and add edge-case tests"
+})
+
+// 2. Fan-in wait: default `barrier` settles standard edges without blocking on independent edges
+wait_agent({ mode: "barrier" })         // barrier | any | all
+
+// 3. Two-level briefs with optimistic hash guards & manager self-claimed scopes
+update_team_charter({ text, expectedHash })
+update_scoped_brief({ text, ownScopes: ["src/payments/index.ts"], expectedHash })
+```
+
+Each of the 7 mechanisms below was engineered from real failure modes surfaced during multi-model stress runs (see all 10 formal equations and data verdicts in [`docs/FEDERATION-COLLABORATION-THEORY.md`](docs/FEDERATION-COLLABORATION-THEORY.md)):
+
+### 1. 1-Hop Department Encapsulation (`canDelegate` 1-Bit Wall)
+- **Failure mode**: At 3–4 layers, multiple departments (Finance, Ops, Core Eng) may each employ a "Developer". Bubbling descendant titles up to the root leader causes cross-department misrouting and re-inflates top-level context.
+- **Mechanism**: The host strictly caps visibility at 1 hop—projecting direct reports plus a single bit (`canDelegate: boolean`) indicating whether a report manages a subtree, never descendant titles, headcount, or statuses. A department's outward contract belongs exclusively to its manager's `role.md`.
+- **Verified effect**: Eliminated cross-department misrouting on 4-layer Jinja (**`851/851`**) and cut root leader peak context **9×–18×** (`38.4k` vs `696.4k`).
+
+### 2. Optimistic Shared-Workspace Concurrency (Tri-State Scope Ledger)
+- **Failure mode**: Standalone task boards had **0/6** model adoption (models follow the shortest tool path); global file locks deadlock fleets; Git worktrees break outside pure coding (docs, spreadsheets, enterprise approvals).
+- **Mechanism**: Scope semantics are **tri-state** (`Unknown ≠ Unowned`, `Claimed`, `Released`). Optional `scopes` ride inline on `send_message` and `update_scoped_brief(ownScopes)`, and are symmetrically rendered to recipients. Overlaps trigger non-blocking soft warnings (`scopeConflicts` / `subtreeScopeConflicts`, never leaking hidden grandchildren). Four crash modes—**stream disconnect, runtime error, seat rotation, and dismissal**—auto-release scopes and alert the manager (honestly never auto-reverting partial disk writes).
+- **Verified effect**: Cookiecutter cross-seat conflicts dropped **`6 → 0`**; **4/4** non-code enterprise approval SOPs ran with zero unauthorized writes and **-22%** wall time.
+
+### 3. Decoupled Fan-In, Zero-Polling & Scale-Aware Straggler Guard
+- **Failure mode**: Unstructured reporting wakes managers repeatedly (up to `76` duplicate deliveries), while rigid all-or-nothing barriers let one 2-minute task stall two 25-second siblings.
+- **Mechanism**: Standard barrier edges buffer silently until `openDelegations = dispatched - settled` hits 0, waking the manager once. Known long tasks set `independent: true` to bypass `wait_agent(mode: "barrier")`. For unexpected stragglers (or weaker models that omit `independent`), the host runs a single-shot **scale-aware straggler guard**:
+  ```text
+  W(k, d₁) = clamp( min(180s / k, 2 × d₁), 30s, 180s )
+  ```
+  where `k` is the count of buffered fast completions (more waiting seats → earlier release) and `d₁` is the first fast completion's elapsed time (scaling naturally to task magnitude, clamped between `30s` and `180s`), waking **once** and backing off immediately. Every dispatch/brief/wait receipt embeds direct-report workload inline, cutting roster polling to **0**.
+- **Verified effect**: Fast-batch delivery dropped **`134.69s → 33.72s` (-75.0%)**; an untagged `115s` slow task woke once at **`49.10s`** (`-40ms` error); **0** false wakes across 4-layer 13-seat Cookiecutter.
+
+### 4. Turn Causal Isolation & Delivery-Boundary Honesty
+- **Failure mode**: With end-of-turn auto-delivery, a peer pinging "is staging ready?" right after a worker drafts a 3,000-word report turns the closing output into `"OK"`—swallowing **18** reports in pre-isolation logs. Naively concatenating all prior drafts corrupts manager-canceled rewrites.
+- **Mechanism**: Sibling questions/handoffs targeting a busy seat queue to the next turn (`followup`); only vertical control flow interrupts mid-turn (`steer`). Whenever undelivered closing text is extended, the host injects an explicit **delivery-boundary notice** so the model carries forward valid findings cleanly.
+- **Verified effect**: Swallowed closing reports dropped **`18 → 0`**.
+
+### 5. Static Prefix Pinning + 1-Hop Two-Level Briefs
+- **Failure mode**: Rewriting the system prompt on every requirement change invalidates the entire KV prefix cache (`10×` uncached input spike), while broadcasting global updates to all 13 seats floods leaf specialists.
+- **Mechanism**: Brief structure scales with depth—none for solo, Team Charter only for 2-layer squads, and strict 1-hop separation at 3–4 layers (**Team Charter** visible only to `L1+L2`; **Group Brief** visible only to `manager + direct reports`). Persist-before-dispatch eliminates read races, and every update appends as a lightweight tail delta.
+- **Verified effect**: Across **8 consecutive brief rewrites**, real KV cache hit rate held at **93.3%–94.1%** (vs 85%–88% mutating prefixes), cutting uncached input cost by **40%–60%**.
+
+### 6. Control-Plane Compaction Immunity + Dual-Track Card Recovery
+- **Failure mode**: Context compaction drifts org state and creates a "false memory blind spot" where summaries say "consulted payment rules earlier" while the exact clauses are gone—yet blindly re-injecting every historical card triggers compaction loops.
+- **Mechanism**: `SeatState = ControlPlane (host-persisted, rebuilt losslessly) ⊕ WorkingMemory (compactable)`. Evicted `role-exp-*` cards recover on **two tracks**: **in-turn small cards (`≤1,500` chars)** re-inject verbatim; **cross-turn or oversized cards** emit lightweight re-read cues naming which cards were shadowed until reloaded via `skill`.
+- **Verified effect**: **0 tokens** overhead when uncompacted; lossless SOP survival without compaction thrashing.
+
+### 7. Same-Generation Prefix Immutability + Zero-Click Live Role Evolution
+- **Failure mode**: Editing a role mid-flight shouldn't force manual refreshes across 8 seats or wipe out cached prefixes—nor leave stale same-name cards shadowing updated rules or losing to default `system > user` instruction hierarchy.
+- **Mechanism**: The initial static prefix `P₀` stays **0-byte mutated** for the entire generation, anchored by a tiny static delegation clause granting host `<role-upgrade-delta>` notices override precedence. Saving updated `role.md` or `memories/*.md` on disk auto-appends exact hash-diffed tail notices on the next turn—red-lining stale same-name cards, inlining `≤3K` updates, forcing `skill` reloads on oversized (`14KB`) cards, emitting **0 noise** on untouched seats, and replaying cleanly from `P₀` after `/compact` or `CONTEXT_WINDOW_EXCEEDED` retries.
+- **Verified effect**: Live Codex upgrade compliance jumped **`0/4 → 4/4`** with **0** stale rule carryover, **`83.4%–94.4%`** cache hit, `14KB` tail rule hit via a 2nd `skill` read, and **`4/4`** post-`/compact` survival.
+
+---
+
 ## Benchmarks & Honest Scope
 
-All numbers below come from isolated-host runs with deterministic external graders and independent re-judging (`0` cherry-picking), backed by **1,223 / 1,223** passing automated unit tests. Full raw ledgers and failure breakdowns live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+All numbers below come from isolated-host runs with deterministic external graders and independent re-judging (`0` cherry-picking), backed by **1,223 / 1,223** passing automated tests. Raw ledgers, failure breakdowns, and reproduction scripts live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
-| Suite / Mechanism | Configuration | Verified Result | Key Engineering Telemetry |
+### A. Multi-Layer Topology Scaling
+
+| Benchmark | Topology & Model | Pass Rate | Wall Time | Key Telemetry |
+|---|---|---:|---:|---|
+| **Commit0 Jinja** *(851 tests)* | Trained Solo (Codex) | `493/851` | `50.0 min` *(cap)* | Hit single-window quadratic reread wall |
+| **Commit0 Jinja** *(851 tests)* | 2-Layer Flat 13-Seat (Codex) | `851/851` | `31.0 min` | `115` peer messages (flat chatter storm) |
+| **Commit0 Jinja** *(851 tests)* | **3-Layer 13-Seat (Codex)** | **`851/851`** | **`19.9 min`** | **-85% peer chatter** (`17` msgs), **-23.5% raw tokens** vs solo |
+| **Commit0 Jinja** *(851 tests)* | **4-Layer 13-Seat (DeepSeek)** | **`851/851`** | `32.4 min` | Root leader peak **`38.4k`** vs solo `696.4k` (**1/18** load) |
+| **Commit0 Cookiecutter** *(367 tests)* | **4-Layer 13-Seat (Codex)** | **`367/367`** | **`6.61 min`** | **`93.6%`** cache hit, **`0`** write conflicts, **`0`** false wakes |
+| **Multi-Repo SWE** *(12 independent)* | **2-Layer 13-Seat (Codex)** | Matched solo | **`7.1 min`** | **3.6× faster** than solo (`25.7m`), **-36%–52%** weighted cost |
+
+### B. Runtime Mechanisms & Governance Verification
+
+| Mechanism Under Test | Baseline | With `dsh-role-team` | Verified Delta |
 |---|---|---|---|
-| **Commit0 Jinja** *(851 tests)* | 3-layer 13-seat (Codex) | **851/851** in **19.9m** | Peer chatter **-85%** (`17` vs `115`); **-23.5%** raw tokens vs trained solo (`493/851` at 50m cap) |
-| **Commit0 Jinja** *(851 tests)* | 4-layer 13-seat (DeepSeek) | **851/851** in **32.4m** | Root leader peak context **`38.4k`** vs solo `696.4k` (**1/18** load) |
-| **Commit0 Cookiecutter** *(367 tests)* | 4-layer 13-seat (Codex) | **367/367** in **6.61m** | Prefix cache **`93.6%`**, `0` cross-seat conflicts, `0` false straggler wakes |
-| **Decoupled Fan-In & Straggler Guard** | Explicit `independent` / unknown slow | **`134.69s → 33.72s`** (**-75.0%**) | Fast-seat wait `107.2s → 0.03s`; unknown 115s slow task wakes once at **`49.10s`** (`-40ms` error, `0` nagging) |
-| **Zero-Click Role Evolution** | Live Codex upgrade + `/compact` | **`0/4 → 4/4`** compliance | `0` stale rule carryover; **`83.4%–94.4%`** cache hit; `14KB` tail rule hit via 2nd `skill` read; post-`/compact` **`4/4`** |
-| **Memory Governance & Caching** | Diff gate · 400 cards · 8 briefs · SOPs | **`6/6`** vs auto **`0/6`** | 400-card on-demand recall saves **`80%–83%`**; 8 brief rewrites **`93.3%–94.1%`** cache; cross-project reuse **`0/9 → 9/9`**; 4/4 non-code SOPs zero unauthorized writes (**-22%** time) |
+| **Decoupled Fan-In (`independent: true`)** | `134.69s` *(stalled by slow seat)* | **`33.72s`** | **-75.0%** fast-batch time (`107.2s → 0.03s` buffer wait) |
+| **Adaptive Straggler Guard *(untagged 115s slow)*** | Waits full `115s` | **`49.10s`** single wake | `-40ms` vs formula, **`0`** repeat nags, **`0`** false wakes at scale |
+| **Zero-Click Role Evolution + `/compact`** | `0/4` new compliance | **`4/4`** *(Turn 3 & post-compact)* | **`0`** stale carryover, **`83.4%–94.4%`** cache, `14KB` tail reload |
+| **Human Diff Gate vs Auto-Memory** | `0/6` *(poisoned cross-project)* | **`6/6`** | Zero silent disk mutation; 10-version rollback |
+| **400-Card On-Demand `skill` Recall** | Full prompt load | **`12.7%`** avg loaded | **80%–83%** prompt token savings |
+| **8 Consecutive Brief Rewrites** | `85%–88%` *(prefix rewrite)* | **`93.3%–94.1%`** | **40%–60%** lower uncached input cost |
+| **Non-Code Approval SOPs & Seat Promotion** | Solo / blank temp seat | **`4/4`** zero breaches / **`9/9`** | **-22%** wall time; promoted seat reuse **`0/9 → 9/9`** |
 
-**Honest Scope — pick the lightest structure that fits:**
-- **Single-file edits, isolated bugs, or static lookups → Stay solo** (faster and cheaper; on 1M-window models without compaction, solo also uses fewer weighted tokens).
-- **Independent parallel batches → 2-layer squad** (up to **3.6× faster** with minimal routing overhead).
-- **Coupled multi-module engineering → 3-layer org** (best throughput-to-coordination ratio; crushes flat peer storms).
-- **Extreme root-leader relief or deep domain partitioning → 4-layer org** (keeps top-level context minimal and scales cleanly across departments).
+### Honest Scope — When to Use Layers (and When NOT to)
+
+There is no universal topology (forcing 3 layers onto 12 independent tasks slowed execution by ~40%). Pick the lightest structure that fits:
+
+| Workload Profile | Recommended Setup | Rationale |
+|---|---|---|
+| Single-file edits, isolated bugs, static lookups | **1 trained role** | Faster and cheaper; on 1M-window models without compaction, solo also uses fewer weighted tokens |
+| Independent parallel batches *(coupling `κ ≈ 0`)* | **2-layer squad** | Up to **3.6× faster** with zero unnecessary middle-management review tax |
+| Coupled multi-module engineering *(10+ seats)* | **3-layer federation** | Best throughput-to-coordination ratio; crushes `O(N²)` peer chatter |
+| Extreme root-leader relief or deep domain split | **4-layer federation** | Keeps top-level context minimal (**1/18**) while leaf specialists run conflict-free |
 
 ---
 
 ## Architectural Comparison
 
-| Dimension | Single Agent + Skills | Claude Code Agent Teams | Cursor / Gas Town (Worktree) | LangGraph / CrewAI | **`dsh-role-team`** |
+| Dimension | Single Agent + Skills | Claude Code Agent Teams | Cursor / Gas Town | LangGraph / CrewAI | **`dsh-role-team`** |
 |---|---|---|---|---|---|
-| **Runtime substrate** | Single thread | Coupled parent/teammate | Separate git worktrees | External Python graph | **Native peer-equal DSH root sessions** |
-| **Concurrency guard** | None (serial) | Manual coordination | Hard git branch/worktree split | Custom state locks | **Tri-state ledger + soft overlap alerts** |
-| **Non-code SOPs** | ✓ | △ | ✗ *(bound to Git)* | ✓ *(code-defined)* | **✓ Unified code & non-code workflows** |
-| **Memory governance** | Manual rules files | Manual / session-local | Manual rules files | Silent vector DB auto-write | **Local Markdown + human Diff gate (10 rev)** |
-| **Live role evolution** | Restart or break cache | Restart / manual edit | Restart / manual edit | Redeploy graph | **Zero-click tail delta (0-byte prefix drift)** |
-| **Effective org depth** | 1 | 2 *(flat)* | 2 *(flat worktrees)* | Arbitrary *(hand-coded)* | **1 to 4+ layers (1-hop encapsulated)** |
+| **Runtime substrate** | Single thread | Coupled 2-layer processes | Isolated git worktrees | External Python graph | **Native peer-equal DSH root sessions** |
+| **Concurrency guard** | None (serial) | Shared list + `.lock` files | Hard git branch split | Custom state locks | **Tri-state scope ledger + soft alerts** |
+| **Non-code workflows** | High *(window-limited)* | Medium | Low *(bound to Git)* | High *(code-defined)* | **High** *(code, docs, spreadsheets, approval SOPs)* |
+| **Memory governance** | Manual rules files | Static project docs | Repo / external scripts | Silent vector DB auto-write | **Local Markdown + human Diff gate (10 rev)** |
+| **Live role evolution** | Restart or break cache | Restart / reopen session | Rebuild worker instance | Redeploy graph | **Immutable `P₀` + zero-click tail delta + compact replay** |
+| **Effective org depth** | 1 | 2 *(flat)* | Flat worker fleet | Hard-coded graph | **Visual 1–4+ layers (1-hop encapsulated, live drag)** |
 
 ---
 
 ## Quick Start & Upgrade
 
-Requires **DeepSeek Harness `0.3.x`** (`^0.3.0-0`, verified across `0.3.0-rc.2`–`0.3.0-rc.4`) and Node.js `^24.22.3 || >=26.13.1`. On DSH `0.2.2-rc.5`, stay on [`v0.5.4`](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4).
+- **Requirements**: **DeepSeek Harness `0.3.x`** (`^0.3.0-0`, verified across `0.3.0-rc.2`–`0.3.0-rc.4`) and Node.js `^24.22.3 || >=26.13.1`. On DSH `0.2.2-rc.5`, stay on [`v0.5.4`](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4).
 
 ```sh
 # Install into your active DSH profile
@@ -139,7 +269,7 @@ npm_config_registry=https://registry.npmmirror.com dsh plugin add dsh-role-team@
 ```
 
 <details>
-<summary>Build and run from a local checkout (isolated loopback profile)</summary>
+<summary>Build and test from a local checkout (isolated loopback profile, zero touch to ~/.dsh)</summary>
 
 ```sh
 npm ci
@@ -154,19 +284,21 @@ npm run build
 
 </details>
 
-- **Lossless `0.6.x` coexistence & 1-click migration**: Existing `0.6.x` teams continue opening alongside federated multi-layer teams with zero forced migration. Open any team menu and click **Copy team lineup** to clone your formal hierarchy and per-role models into a fresh federated draft.
-- **Starter roles**: Ready-to-customize Markdown templates live in [`examples/starter-roles/README.md`](examples/starter-roles/README.md).
+- **Starter Roles**: Ready-to-adapt Markdown role templates & 10-minute coaching walkthrough live in [`examples/starter-roles/README.md`](examples/starter-roles/README.md).
+- **Lossless `0.6.x` Coexistence & 1-Click Migration**: Existing `0.6.x` subagent teams keep opening alongside federated teams with zero forced migration. Open any legacy team menu and click **Copy team lineup** to clone your formal hierarchy, strategy, and per-role models into a fresh federated draft.
 
 ---
 
 ## Deep Dives, Formal Theory & Docs
 
-- **Engineering Deep-Dive Series (ZH)**: [Part 1 — Roles, Plain-Text Memory & Layered Organizations](docs/articles/01-roles-memory-and-layers.zh-CN.md) · [Part 2 — Runtime Mechanisms Under the Hood](docs/articles/02-runtime-mechanisms-under-the-hood.zh-CN.md)
-- **Formal Theory & Laws**: [10 Equations of Multi-Layer Federation](docs/FEDERATION-COLLABORATION-THEORY.md) · [Federation Iron Laws](docs/FEDERATION-IRON-LAWS.md)
-- **Architecture & Internals**: [Architecture Design](docs/DESIGN.md) · [Temporary Seats Design](docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md) · [Host Runtime & RPC API](docs/HOST-API.md)
-- **Benchmarks & Reproduction**: [Full Benchmark Ledger](docs/BENCHMARKS.md) · [Evaluation Protocol](docs/EVALUATION.md) · [Reproduction Guide](benchmarks/README.md) · [Changelog](CHANGELOG.md)
-- **Documentation & Community**: [简体中文 README](https://github.com/ZhangjiaxinGZS/dsh-role-team/blob/main/README.zh-CN.md) · [Discussions](https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions) · [Issues](https://github.com/ZhangjiaxinGZS/dsh-role-team/issues)
+| Track | Documents | What You'll Find |
+|---|---|---|
+| **Engineering Deep-Dives (ZH)** | [Part 1 — Roles, Plain-Text Memory & Layered Orgs](docs/articles/01-roles-memory-and-layers.zh-CN.md)<br />[Part 2 — Runtime Mechanisms Under the Hood](docs/articles/02-runtime-mechanisms-under-the-hood.zh-CN.md) | Best conceptual entry point: failure-driven causal walkthroughs with 17 minimalist diagrams |
+| **Formal Theory & Laws** | [10 Equations of Multi-Layer Federation](docs/FEDERATION-COLLABORATION-THEORY.md) · [5 Federation Iron Laws](docs/FEDERATION-IRON-LAWS.md) | Formal cost, Amdahl, optimal depth, 1-hop encapsulation, straggler & hot-evolution models + edge-case matrix |
+| **Architecture & APIs** | [Architecture Design](docs/DESIGN.md) · [Temporary Seats](docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md) · [Host Runtime & RPC API](docs/HOST-API.md) | Cordis plugin hooks, persisted tables, control-plane tool contracts & bidirectional RPC specs |
+| **Benchmarks & Repro** | [Full Benchmark Ledger](docs/BENCHMARKS.md) · [Evaluation Protocol](docs/EVALUATION.md) · [Reproduction Guide](benchmarks/README.md) | Complete raw timings, token ledgers, cache rates, failure samples & runnable harnesses |
+| **Starter & Community** | [5-Role Starter Pack](examples/starter-roles/README.md) · [Changelog](CHANGELOG.md) · [简体中文 README](https://github.com/ZhangjiaxinGZS/dsh-role-team/blob/main/README.zh-CN.md) | Ready-to-clone role templates, release history; join [Discussions](https://github.com/ZhangjiaxinGZS/dsh-role-team/discussions) or open [Issues](https://github.com/ZhangjiaxinGZS/dsh-role-team/issues) |
 
-**Release cadence**: Non-blocking fixes batch on `main` for scheduled releases; critical regressions ship immediately. Bug-fix PRs are always welcome—open an Issue or Discussion before large structural changes.
+**Release cadence & contributions**: Non-blocking fixes batch on `main` for scheduled releases; critical regressions ship immediately. Bug-fix PRs are always welcome—please open an Issue or Discussion before large structural changes.
 
 [MIT License](LICENSE) © 2026 ZhangjiaxinGZS · *Independent community plugin built for DeepSeek Harness; not officially endorsed by DeepSeek.*
