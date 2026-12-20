@@ -804,6 +804,9 @@ it('only deletes archived team indexes and resumes interrupted deletion without 
   expect(service.index.generations.list().map(g => g.seatId)).toEqual([b.run.leaderSeatId])
   expect(await service.getTeam({ runId: b.run.runId })).toEqual(remaining)
   expect(await service.readDocument({ roleId })).toEqual(file)
+  expect(await ctx.sessionPersistence.stat(a.run.rootSessionId as SessionId)).toBeUndefined()
+  expect(await ctx.sessionPersistence.stat(child.currentSessionId as SessionId)).toBeUndefined()
+  expect(await ctx.sessionPersistence.stat(b.run.rootSessionId as SessionId)).toBeDefined()
 })
 it('archives a child, transfers open tasks, preserves audit history and serializes resets', async () => {
   const a = await newTeam('A')

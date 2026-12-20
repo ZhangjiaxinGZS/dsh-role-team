@@ -3532,3 +3532,63 @@ it('handles sibling notice tail-inject, fromSiblingOnly silent turn, mixed sibli
   }
   expect(boundaryCount(sup)).toBe(0)
 })
+
+it('deleteTeam permanently purges all federated native sessions and old reset generations from DSH without touching sibling teams', async () => {
+  const discard = await service.createFederatedTeam({
+    operationId: 'purge-discard', workspaceCwd: cwd, title: 'Discard Fed', locale: 'en', leaderSeatId: 'lead',
+    seats: [
+      { seatId: 'lead', displayName: 'Lead', roleId, parentSeatId: null },
+      { seatId: 'worker', displayName: 'Worker', roleId, parentSeatId: 'lead' },
+    ],
+  })
+  const keep = await service.createFederatedTeam({
+    operationId: 'purge-keep', workspaceCwd: cwd, title: 'Keep Fed', locale: 'en', leaderSeatId: 'keep-lead',
+    seats: [{ seatId: 'keep-lead', displayName: 'Keep Lead', roleId, parentSeatId: null }],
+  })
+  const runId = discard.run.runId
+  const leadSid = discard.seats.find(s => s.seatId === 'lead')!.currentSessionId as SessionId
+  const workerGen1 = discard.seats.find(s => s.seatId === 'worker')!.currentSessionId as SessionId
+  const keepSid = keep.seats[0]!.currentSessionId as SessionId
+
+  await service.resetSeat({ seatId: 'worker', generation: 1, handoff: 'gen2' })
+  const afterReset = await service.getFederatedTeam({ runId })
+  const workerGen2 = afterReset.seats.find(s => s.seatId === 'worker')!.currentSessionId as SessionId
+  expect(workerGen2).not.toBe(workerGen1)
+
+  // Materialize every session on disk before archiving & deleting
+  await ctx.sessionPersistence.flush()
+  for (const sid of [leadSid, workerGen1, workerGen2, keepSid]) {
+    expect(await ctx.sessionPersistence.stat(sid)).toBeDefined()
+  }
+
+  const removedEvents: string[] = []
+  const offRemoved = ctx.on('api-session/removed', (sid) => { removedEvents.push(String(sid)) })
+  try {
+    await service.archiveTeam({ runId })
+    await expect(service.deleteTeam({ runId })).resolves.toBe(true)
+  } finally {
+    offRemoved()
+  }
+
+  for (const sid of [leadSid, workerGen1, workerGen2]) {
+    expect(await ctx.sessionPersistence.stat(sid)).toBeUndefined()
+    expect(removedEvents).toContain(sid)
+  }
+  const listedIds = (await ctx.sessionPersistence.list()).map(s => s.header.id)
+  expect(listedIds).not.toContain(leadSid)
+  expect(listedIds).not.toContain(workerGen1)
+  expect(listedIds).not.toContain(workerGen2)
+  expect(listedIds).toContain(keepSid)
+
+  const ws = await ctx.workspaceRegistry.resolveByPath(cwd)
+  expect(ws?.sessionIds).not.toContain(leadSid)
+  expect(ws?.sessionIds).toContain(keepSid)
+
+  // Clean restart must succeed with zero persistence errors and keep sibling intact
+  await ctx.fiber.dispose()
+  await boot()
+  expect(await ctx.sessionPersistence.stat(leadSid)).toBeUndefined()
+  expect(await ctx.sessionPersistence.stat(workerGen1)).toBeUndefined()
+  expect(await ctx.sessionPersistence.stat(workerGen2)).toBeUndefined()
+  expect(await ctx.sessionPersistence.stat(keepSid)).toBeDefined()
+})

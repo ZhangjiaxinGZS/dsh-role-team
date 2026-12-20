@@ -738,15 +738,16 @@ export class TeamRuntime {
       if (run.status === 'archived')
         await this.index.runs.update(runId, (r) => ({ ...r, status: 'deleting' }))
       // Registry membership survives archival. Use the stored identity even if the directory is gone.
-      const root = run.rootSessionId as SessionId
-      for (const workspace of this.native.ctx.workspaceRegistry.list()) {
-        if (workspace.path === run.workspaceCwd || workspace.sessionIds.includes(root))
-          await workspace.detachSession(root)
-      }
-      // Keep seat ownership until every generation has been removed. Recovery
-      // can repeat these deletes after a failure at any table boundary.
       const seats = this.index.seats.list().filter((s) => s.runId === runId)
       const ids = new Set(seats.map((s) => s.seatId))
+      const sessionIds = new Set<string>([run.rootSessionId])
+      for (const seat of seats) sessionIds.add(seat.currentSessionId)
+      for (const g of this.index.generations.list()) {
+        if (ids.has(g.seatId)) sessionIds.add(g.sessionId)
+      }
+      await this.native.purgeSessions(sessionIds, run.workspaceCwd)
+      // Keep seat ownership until every generation has been removed. Recovery
+      // can repeat these deletes after a failure at any table boundary.
       for (const g of this.index.generations.list()) {
         if (ids.has(g.seatId)) await this.index.generations.delete(generationKey(g.seatId, g.generation))
       }

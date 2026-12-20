@@ -1585,7 +1585,13 @@ export class FederationRuntime implements FederatedRuntimeView {
     return this.ordered(id, async () => {
       const d = this.meta(id)
       if (d.meta.status !== 'archived') throw new Error('Only archived teams can be deleted')
-      for (const g of d.generations) await this.detach(g.sessionId)
+      const ids = new Set<string>(d.generations.map((g) => g.sessionId))
+      try {
+        for (const s of this.store.read(id).seats) ids.add(s.currentSessionId)
+      } catch {
+        // Metadata generations still cover recorded sessions when topology is absent.
+      }
+      await this.team.native.purgeSessions(ids)
       await this.metadata.edit(id, (doc) => {
         doc.deleted = true
       })

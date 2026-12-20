@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { rm } from 'node:fs/promises'
+import { basename, dirname } from 'node:path'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -253,6 +255,94 @@ export class NativeTeam {
   async archiveIfIdle(id: string) {
     if (this.isArchived(id)) return
     await this.ctx.workspaceRegistry.archiveSession(id as SessionId)
+  }
+  async purgeSessions(ids: Iterable<string>, workspaceCwd?: string) {
+    const queue = [...new Set([...ids].filter((id) => typeof id === 'string' && id.length > 0))]
+    const all = new Set<string>(queue)
+    const subagents = this.ctx.get('subagents')
+    if (subagents?.listDescendants) {
+      for (const id of queue) {
+        try {
+          const descendants = await subagents.listDescendants(id as SessionId)
+          for (const entry of descendants) {
+            if (entry?.id) all.add(String(entry.id))
+          }
+        } catch {
+          // Cold, missing, or non-root sessions have no resolvable subagent tree.
+        }
+      }
+    }
+    for (const id of all) {
+      const sid = id as SessionId
+      for (const workspace of this.ctx.workspaceRegistry.list()) {
+        if ((workspaceCwd && workspace.path === workspaceCwd) || workspace.sessionIds.includes(sid)) {
+          try {
+            await workspace.detachSession(sid)
+          } catch (error) {
+            this.ctx.logger.warn(`Could not detach session ${id} from workspace ${workspace.path}: ${String(error)}`)
+          }
+        }
+      }
+      const liveAgent = this.ctx.agents.get(sid)
+      const sessionStore = this.ctx.get('sessions') as
+        | { get?(id: SessionId): unknown; flush?(session: unknown): Promise<boolean> }
+        | undefined
+      const liveSession = liveAgent?.session ?? sessionStore?.get?.(sid)
+      if (liveAgent) {
+        try {
+          await this.archive(id)
+        } catch (error) {
+          this.ctx.logger.warn(`Could not archive live session ${id} during team deletion: ${String(error)}`)
+        }
+      } else if (!this.isArchived(id)) {
+        try {
+          await this.ctx.workspaceRegistry.archiveSession(sid)
+        } catch {
+          // Session may already be absent from persistence.
+        }
+      }
+      if (liveSession && sessionStore?.flush) {
+        try {
+          await sessionStore.flush(liveSession)
+        } catch (error) {
+          this.ctx.logger.warn(`Could not flush session ${id} before deletion: ${String(error)}`)
+        }
+      }
+      let removedFromDisk = false
+      const persistence = this.ctx.get('sessionPersistence')
+      if (persistence?.stat) {
+        try {
+          const stored = await persistence.stat(sid)
+          const loc = stored?.location as { kind?: string; path?: string } | undefined
+          if (
+            loc?.kind === 'jsonl' &&
+            typeof loc.path === 'string' &&
+            stored?.header?.id === sid &&
+            /^session\.v\d+\.jsonl(?:\.zstd)?$/.test(basename(loc.path))
+          ) {
+            const dir = dirname(loc.path)
+            if (dir && dir !== dirname(dir) && basename(dir).length > 0) {
+              await rm(dir, { recursive: true, force: true })
+              removedFromDisk = true
+            }
+          }
+        } catch (error) {
+          this.ctx.logger.warn(`Could not delete persisted session directory for ${id}: ${String(error)}`)
+        }
+      }
+      try {
+        this.ctx.emit('api-session/removed', sid)
+      } catch {
+        // Ignore when no session-controller frontend listener is mounted.
+      }
+      if (removedFromDisk && !liveAgent && !liveSession && this.isArchived(id)) {
+        try {
+          await this.ctx.workspaceRegistry.unarchiveSession(sid)
+        } catch {
+          // Best-effort archive-list cleanup for permanently erased cold sessions.
+        }
+      }
+    }
   }
   async unfinishedTasks(rootId: string, sessionId: string) {
     const teams = this.ctx.get('agentTeams')
