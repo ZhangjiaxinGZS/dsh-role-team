@@ -1,0 +1,283 @@
+// @vitest-environment jsdom
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import type { SessionListState, SessionSearchResultItem, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionStatus, SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import {
+  buildTeamFoldingSnapshot,
+  projectSearchResults,
+  projectSessionList,
+  projectSessionStatuses,
+  registerSidebarTeamFolding,
+} from '../src/client/sidebar-folding.js'
+import type { Run, Ui } from '../src/client/ui.js'
+
+afterEach(() => cleanup())
+
+function sid(value: string): SessionId {
+  return value as SessionId
+}
+
+function summary(id: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    id: sid(id),
+    title: id,
+    running: false,
+    blank: false,
+    updatedAt: 1000,
+    retainedBy: {},
+    ...overrides,
+  } as SessionSummary
+}
+
+function teamRun(overrides: Partial<Run> = {}): Run {
+  return {
+    runId: 'run-1',
+    title: 'mistletoe photo booth1',
+    workspaceCwd: '/work/mistletoe',
+    rootSessionId: 'rt-root-leader',
+    leaderSeatId: 'seat-leader',
+    status: 'active',
+    locale: 'zh',
+    createdAt: '2026-12-20T12:00:00Z',
+    updatedAt: '2026-12-20T12:00:00Z',
+    engine: 'federated-roots-v1',
+    memberCount: 3,
+    memberSessionIds: ['rt-root-leader', 'rt-root-coder', 'rt-root-ui'],
+    hiddenSessionIds: ['rt-root-coder', 'rt-root-ui', 'rt-root-leader-gen1'],
+    ...overrides,
+  }
+}
+
+describe('sidebar team folding projections', () => {
+  it('folds non-leader seats and old generations out of list.ids while rolling up activity onto the leader', () => {
+    const index = buildTeamFoldingSnapshot([teamRun()])
+    const list: SessionListState = {
+      phase: 'ready',
+      ids: [
+        sid('rt-root-leader'),
+        sid('rt-root-coder'),
+        sid('rt-root-ui'),
+        sid('rt-root-leader-gen1'),
+        sid('ordinary-chat'),
+      ],
+      byId: {
+        [sid('rt-root-leader')]: summary('rt-root-leader', { updatedAt: 1000, running: false }),
+        [sid('rt-root-coder')]: summary('rt-root-coder', { updatedAt: 5000, running: true }),
+        [sid('rt-root-ui')]: summary('rt-root-ui', { updatedAt: 3000, running: false }),
+        [sid('rt-root-leader-gen1')]: summary('rt-root-leader-gen1', { updatedAt: 500, running: false }),
+        [sid('ordinary-chat')]: summary('ordinary-chat', { updatedAt: 2000, running: false }),
+      },
+      projectionsBySession: {},
+    }
+
+    const projected = projectSessionList(list, index)
+    expect(projected.ids).toEqual([sid('rt-root-leader'), sid('ordinary-chat')])
+    expect(projected.byId[sid('rt-root-leader')].updatedAt).toBe(5000)
+    expect(projected.byId[sid('rt-root-leader')].running).toBe(true)
+    expect(projected.byId[sid('rt-root-coder')].origin).toBe('side')
+    expect(projected.byId[sid('rt-root-coder')].parentId).toBe(sid('rt-root-leader'))
+    expect(projected.byId[sid('rt-root-leader-gen1')].origin).toBe('side')
+    expect(projected.byId[sid('ordinary-chat')]).toBe(list.byId[sid('ordinary-chat')])
+
+    // Referentially stable for useSyncExternalStore when inputs are unchanged.
+    expect(projectSessionList(list, index)).toBe(projected)
+  })
+
+  it('rolls up member running, approval priority, and unread state onto the single team leader row', () => {
+    const index = buildTeamFoldingSnapshot([teamRun()])
+    const statuses: SessionStatusSnapshot = new Map<SessionId, SessionStatus>([
+      [sid('rt-root-leader'), { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+      [sid('rt-root-coder'), { running: true, pendingInteraction: { sessionId: sid('rt-root-coder'), key: 'q1', kind: 'question' }, completionUnread: false, completionFailed: false }],
+      [sid('rt-root-ui'), { running: false, pendingInteraction: { sessionId: sid('rt-root-ui'), key: 'a1', kind: 'approval' }, completionUnread: true, completionFailed: true }],
+    ])
+
+    const projected = projectSessionStatuses(statuses, index)
+    const leader = projected.get(sid('rt-root-leader'))
+    expect(leader?.running).toBe(true)
+    expect(leader?.pendingInteraction?.kind).toBe('approval')
+    expect(leader?.completionUnread).toBe(true)
+    expect(leader?.completionFailed).toBe(true)
+    expect(projectSessionStatuses(statuses, index)).toBe(projected)
+  })
+
+  it('updates visibility seamlessly after leader transfer (换帅)', () => {
+    const afterSwap = buildTeamFoldingSnapshot([
+      teamRun({
+        rootSessionId: 'rt-root-coder',
+        memberSessionIds: ['rt-root-coder', 'rt-root-leader', 'rt-root-ui'],
+        hiddenSessionIds: ['rt-root-leader', 'rt-root-ui', 'rt-root-leader-gen1'],
+      }),
+    ])
+    expect(afterSwap.hiddenToLeader.has(sid('rt-root-coder'))).toBe(false)
+    expect(afterSwap.hiddenToLeader.get(sid('rt-root-leader'))).toBe(sid('rt-root-coder'))
+    expect(afterSwap.hiddenToLeader.get(sid('rt-root-ui'))).toBe(sid('rt-root-coder'))
+  })
+
+  it('remaps and deduplicates sidebar search hits from non-leader seats onto the leader row', () => {
+    const index = buildTeamFoldingSnapshot([teamRun()])
+    const hits = [
+      { sessionId: sid('rt-root-coder'), snippet: 'coder hit' },
+      { sessionId: sid('rt-root-ui'), snippet: 'ui hit' },
+      { sessionId: sid('ordinary-chat'), snippet: 'ordinary hit' },
+    ] as unknown as SessionSearchResultItem[]
+
+    const projected = projectSearchResults(hits, index)
+    expect(projected.map((h) => h.sessionId)).toEqual([sid('rt-root-leader'), sid('ordinary-chat')])
+  })
+})
+
+describe('registerSidebarTeamFolding slot shadowing', () => {
+  it('shadows sidebar.workspaces at priority -1, folds non-leader rows, mirrors child slots, and restores on dispose', async () => {
+    const listState: SessionListState = {
+      phase: 'ready',
+      ids: [sid('rt-root-leader'), sid('rt-root-coder'), sid('rt-root-ui'), sid('ordinary-chat')],
+      byId: {
+        [sid('rt-root-leader')]: summary('rt-root-leader', { updatedAt: 1000 }),
+        [sid('rt-root-coder')]: summary('rt-root-coder', { updatedAt: 9000, running: true }),
+        [sid('rt-root-ui')]: summary('rt-root-ui', { updatedAt: 2000 }),
+        [sid('ordinary-chat')]: summary('ordinary-chat', { updatedAt: 1500 }),
+      },
+      projectionsBySession: {},
+    }
+    const statusMap: SessionStatusSnapshot = new Map([
+      [sid('rt-root-leader'), { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+      [sid('rt-root-coder'), { running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+    ])
+
+    type Entry = {
+      name: string
+      options: { name: string; priority?: number; id?: string; order?: number }
+      component: React.ComponentType<any>
+      locale?: string
+      store?: object
+      inject?: () => Record<string, unknown>
+      children?: Record<string, unknown>
+    }
+    const entriesBySlot = new Map<string, Entry[]>()
+    const slotSubs = new Map<string, Set<() => void>>()
+    const notifySlot = (name: string) => {
+      for (const fn of [...(slotSubs.get(name) ?? [])]) fn()
+    }
+    const slots = {
+      entries(name: string) {
+        return [...(entriesBySlot.get(name) ?? [])].sort((a, b) => (a.options.priority ?? 0) - (b.options.priority ?? 0))
+      },
+      entriesOfSlot(name: string) {
+        const list = slots.entries(name)
+        return name === 'sidebar.workspaces' || name.endsWith('directoryFlow') ? list.slice(0, 1) : list
+      },
+      subscribe(name: string, fn: () => void) {
+        const set = slotSubs.get(name) ?? new Set()
+        slotSubs.set(name, set)
+        set.add(fn)
+        return () => { set.delete(fn) }
+      },
+      inject(_name: string, setup: () => (() => void) | void) {
+        return setup() ?? (() => {})
+      },
+      register(options: Entry['options'] & { locale?: string; store?: object; inject?: () => Record<string, unknown>; children?: Record<string, unknown> }, component: Entry['component']) {
+        const list = entriesBySlot.get(options.name) ?? []
+        const entry: Entry = {
+          name: options.name,
+          options,
+          component,
+          locale: options.locale,
+          store: options.store,
+          inject: options.inject,
+          children: options.children,
+        }
+        list.push(entry)
+        entriesBySlot.set(options.name, list)
+        notifySlot(options.name)
+        return () => {
+          const cur = entriesBySlot.get(options.name)
+          if (!cur) return
+          const idx = cur.indexOf(entry)
+          if (idx >= 0) cur.splice(idx, 1)
+          notifySlot(options.name)
+        }
+      },
+    }
+
+    const store = { getSnapshot: () => ({}), subscribe: () => () => {}, actions: {} }
+    function NativeWorkspaceBrowser(props: any) {
+      const visible = props.useSessions((s: SessionListState) => s)
+      const statuses = props.useSessionStatus((s: SessionStatusSnapshot) => s)
+      return (
+        <div>
+          <div data-testid="dir-flow">{props.renderSlot('sidebar.workspaces.directoryFlow', {})}</div>
+          <ul>
+            {visible.ids.map((id: SessionId) => (
+              <li key={id} data-testid={'row-' + id} data-running={String(Boolean(statuses.get(id)?.running))}>
+                {id}
+                {props.renderSlot('sidebar.session.row.trailing', { sessionId: id })}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )
+    }
+
+    // Native priority-0 workspace browser + child slot contributors.
+    slots.register({ name: 'sidebar.workspaces', locale: 'workspace', store, inject: () => ({}) }, NativeWorkspaceBrowser)
+    slots.register({ name: 'sidebar.workspaces.directoryFlow' }, () => <span>native-picker</span>)
+    slots.register({ name: 'sidebar.session.row.trailing', id: 'team-badge' }, ({ sessionId }: { sessionId: string }) =>
+      sessionId.startsWith('rt-root-') ? <span>team-icon</span> : null)
+
+    const ctx = new Context()
+    const cleanups: (() => void)[] = []
+    const fakeCtx = Object.assign(Object.create(ctx), {
+      slots,
+      sessions: {
+        list: {
+          getSnapshot: () => listState,
+          subscribe: () => () => {},
+        },
+      },
+      effect: (fn: () => (() => void) | void) => {
+        const stop = fn()
+        if (stop) cleanups.push(stop)
+      },
+    })
+
+    const call = vi.fn(async (method: string) => {
+      if (method === 'listTeams') return [teamRun()]
+      return []
+    }) as unknown as Ui['call']
+
+    registerSidebarTeamFolding(fakeCtx, call)
+
+    const winning = slots.entriesOfSlot('sidebar.workspaces')[0]
+    expect(winning.options.priority).toBe(-1)
+    expect(winning.component).not.toBe(NativeWorkspaceBrowser)
+    expect(winning.store).toBe(store)
+    expect(winning.locale).toBe('workspace')
+
+    const renderSlot = (key: string, owner: any) =>
+      slots.entriesOfSlot(key).map((e, i) => <e.component key={i} {...owner} />)
+
+    const Winner = winning.component
+    render(
+      <Winner
+        useSessions={(sel: any) => sel(listState)}
+        useSessionStatus={(sel: any) => sel(statusMap)}
+        searchSessions={async () => ({ items: [], hasMore: false })}
+        renderSlot={renderSlot}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('row-rt-root-coder')).toBeNull()
+      expect(screen.queryByTestId('row-rt-root-ui')).toBeNull()
+    })
+    expect(screen.getByTestId('row-rt-root-leader').getAttribute('data-running')).toBe('true')
+    expect(screen.getByTestId('row-rt-root-leader').textContent).toContain('team-icon')
+    expect(screen.getByTestId('row-ordinary-chat')).toBeTruthy()
+    expect(screen.getByTestId('dir-flow').textContent).toBe('native-picker')
+
+    for (const stop of cleanups) stop()
+  })
+})

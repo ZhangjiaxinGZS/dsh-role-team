@@ -152,16 +152,36 @@ it('loads the manifest-selected Host and renderer artifacts and disposes their r
             'shell.overlay': { kind: 'list', scope: 'root' },
             main: { kind: 'keyed', scope: 'root' },
             'sidebar.panellist': { kind: 'list', scope: 'root' },
+            'sidebar.workspaces': { kind: 'single', scope: 'root', inject: {} as never },
             'settings.section': { kind: 'list', scope: 'root' },
             'conversation.session.header': { kind: 'single', scope: 'session' },
           },
         },
         (
           _props: import('@deepseek-ai/dsh-client-ui-slots').PropsRenderSlots<
-            'main' | 'sidebar.panellist' | 'settings.section' | 'conversation.session.header'
+            'main' | 'sidebar.panellist' | 'sidebar.workspaces' | 'settings.section' | 'conversation.session.header'
           >,
         ) => null,
       )
+      const wsStore = { getSnapshot: () => ({}), subscribe: () => () => {}, actions: {} }
+      const NativeWs = () => null
+      clientCtx.slots.register(
+        {
+          name: 'sidebar.workspaces',
+          locale: 'workspace',
+          store: wsStore as never,
+          inject: () => ({}),
+          children: {
+            'sidebar.workspaces.directoryFlow': { kind: 'single', scope: 'root' },
+            'sidebar.workspaces.session.row.action': { kind: 'list', scope: 'root' },
+            'sidebar.session.row.leading': { kind: 'list', scope: 'root', inline: true },
+            'sidebar.session.row.trailing': { kind: 'list', scope: 'root', inline: true },
+            'sidebar.session.row.hover': { kind: 'list', scope: 'root' },
+          },
+        } as never,
+        NativeWs as never,
+      )
+      clientCtx.slots.register({ name: 'sidebar.workspaces.directoryFlow' } as never, (() => null) as never)
       const clientFiber = await clientCtx.plugin(plugin)
       expect(clientCtx.slots.entriesOfSlot('main')).toHaveLength(0)
       clientCtx.provide('remote.roleTeam', {} as never)
@@ -177,6 +197,14 @@ it('loads the manifest-selected Host and renderer artifacts and disposes their r
       )
       for (const key of ['main', 'sidebar.panellist', 'roleTeam.chat'] as const)
         await vi.waitFor(() => expect(clientCtx.slots.entriesOfSlot(key)).toHaveLength(1))
+      // Real SlotRegistry verification: priority -1 wrapper shadows sidebar.workspaces and mirrors its child slots.
+      await vi.waitFor(() => {
+        const ws = clientCtx.slots.entriesOfSlot('sidebar.workspaces')[0]
+        expect(ws?.options.priority).toBe(-1)
+        expect(ws?.store).toBe(wsStore)
+      })
+      await vi.waitFor(() => expect(clientCtx.slots.entriesOfSlot('roleTeam.ws.directoryFlow')).toHaveLength(1))
+      await vi.waitFor(() => expect(clientCtx.slots.entriesOfSlot('roleTeam.ws.rowTrailing')).toHaveLength(1))
       expect(clientCtx.slots.entriesOfSlot('roleTeam.chat')[0]?.store).toBe(headerStore)
       expect(clientCtx.slots.entriesOfSlot('settings.section')).toHaveLength(0)
       const settingsOwner = await clientCtx.plugin({
@@ -197,6 +225,7 @@ it('loads the manifest-selected Host and renderer artifacts and disposes their r
       ])
       await clientFiber.dispose()
       expect(clientCtx.slots.entriesOfSlot('main')).toHaveLength(0)
+      expect(clientCtx.slots.entriesOfSlot('sidebar.workspaces')[0]?.component).toBe(NativeWs)
     } finally {
     updateFetch.mockRestore()
       await clientCtx.fiber.dispose()

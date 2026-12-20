@@ -300,23 +300,56 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   @Remote async listTeams(request: Input<'listTeams'>) {
     const fed = await this.readyFederation()
     const extra = fed.listTeams().map(t => {
+      const legacy = fed.legacyRun(t)
       const ids = t.seats.filter(s => s.status === 'active').map(s => s.currentSessionId)
-      return {...fed.legacyRun(t), engine:'federated-roots-v1' as const,...(request.includeMemberCounts && {
-        memberCount:ids.length, memberSessionIds:t.meta.status==='active'?ids:undefined,
-      })}
+      const hidden = request.includeMemberCounts
+        ? [...new Set([
+            ...t.seats.map(s => s.currentSessionId),
+            ...t.generations.map(g => g.sessionId),
+          ])].filter(sid => sid !== legacy.rootSessionId)
+        : undefined
+      return {
+        ...legacy,
+        engine: 'federated-roots-v1' as const,
+        ...(request.includeMemberCounts && {
+          memberCount: ids.length,
+          memberSessionIds: t.meta.status === 'active' ? ids : undefined,
+          ...(hidden?.length ? { hiddenSessionIds: hidden } : {}),
+        }),
+      }
     })
-    const runs = this.index.runs.list().map(run=>({...run,engine:'native-tree-v1' as const}))
-    if (!request.includeMemberCounts) return [...runs,...extra]
+    const runs = this.index.runs.list().map(run => ({ ...run, engine: 'native-tree-v1' as const }))
+    if (!request.includeMemberCounts) return [...runs, ...extra]
     const archived = new Set(runs.filter(run => run.status === 'archived').map(run => run.runId))
     const members = new Map<string, string[]>()
+    const hiddenByRun = new Map<string, Set<string>>()
+    const seatToRun = new Map<string, string>()
     for (const seat of this.index.seats.list()) {
+      seatToRun.set(seat.seatId, seat.runId)
+      const hidden = hiddenByRun.get(seat.runId) ?? new Set<string>()
+      hidden.add(seat.currentSessionId)
+      hiddenByRun.set(seat.runId, hidden)
       if (seat.status === 'archived' && !archived.has(seat.runId)) continue
       const ids = members.get(seat.runId) ?? []
       ids.push(seat.currentSessionId)
       members.set(seat.runId, ids)
     }
-    return [...extra,...runs.map(run => ({ ...run, memberCount: members.get(run.runId)?.length ?? 0,
-      memberSessionIds: run.status === 'active' ? members.get(run.runId) : undefined }))]
+    for (const gen of this.index.generations.list()) {
+      const runId = seatToRun.get(gen.seatId)
+      if (!runId) continue
+      const hidden = hiddenByRun.get(runId) ?? new Set<string>()
+      hidden.add(gen.sessionId)
+      hiddenByRun.set(runId, hidden)
+    }
+    return [...extra, ...runs.map(run => {
+      const hidden = [...(hiddenByRun.get(run.runId) ?? [])].filter(sid => sid !== run.rootSessionId)
+      return {
+        ...run,
+        memberCount: members.get(run.runId)?.length ?? 0,
+        memberSessionIds: run.status === 'active' ? members.get(run.runId) : undefined,
+        ...(hidden.length ? { hiddenSessionIds: hidden } : {}),
+      }
+    })]
   }
 
   @Remote async trainingReviewTeams({ sessionId }: Input<'trainingReviewTeams'>) {

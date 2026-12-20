@@ -25,7 +25,12 @@ import type en from '../../locales/en-US.json'
 
 export type Labels = keyof typeof en.ui
 export type Seat = IndexRecord<'team_seats'>
-export type Run = IndexRecord<'team_runs'> & { engine?: 'native-tree-v1' | 'federated-roots-v1'; memberCount?: number; memberSessionIds?: string[] }
+export type Run = IndexRecord<'team_runs'> & {
+  engine?: 'native-tree-v1' | 'federated-roots-v1'
+  memberCount?: number
+  memberSessionIds?: string[]
+  hiddenSessionIds?: string[]
+}
 export type Training = IndexRecord<'training_sessions'>
 export type Team = { engine?: 'native-tree-v1' | 'federated-roots-v1'; run: Run; seats: Seat[]; formalSessionIds?: string[]; capabilities?: { schedules: boolean } }
 export type FederatedTeamDetail = Awaited<ReturnType<RoleTeamRpc['getFederatedTeam']>>

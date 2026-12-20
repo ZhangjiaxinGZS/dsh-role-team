@@ -42,6 +42,7 @@ import { registerTeamFileMentions } from './workbench/TeamFileMentions.js'
 import { registerTeamTrigger } from './workbench/TeamTrigger.js'
 import { registerTeamReportTail } from './workbench/TeamReportTail.js'
 import { registerPreviewWorkspace } from './preview.js'
+import { registerSidebarTeamFolding, TEAM_MUTATION_METHODS } from './sidebar-folding.js'
 import { IconUsersOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { App, LibrarySettings } from './App.js'
 import { ChildControls, ChildPermission, SessionChat, SessionPreset, type MemberPickerBinding } from './workbench/SessionPane.js'
@@ -88,6 +89,7 @@ function mount(ctx: Context) {
     ctx.get('remote.session') as import('@deepseek-ai/dsh-typert-protocol').TypertRemoteNamespaceMap['session']
   const sharedSessions = new WorkspaceSessions()
   ctx.effect(() => () => sharedSessions.clear())
+  let refreshSidebarFolding = () => {}
   const shared: Ui = {
     sessions: sharedSessions,
     cache: new Map<string, unknown>(),
@@ -136,7 +138,9 @@ function mount(ctx: Context) {
         method === 'createFederatedTeam' || method === 'createTeam' || method === 'createTraining' || method === 'openTraining'
           ? [{ ...Object(args[0]), locale: ctx.locale.getLocale().active === 'zh' ? 'zh' : 'en' }]
           : args
-      return unwrap(await Reflect.apply(ctx.remote.roleTeam[method], ctx.remote.roleTeam, input), t)
+      const result = unwrap(await Reflect.apply(ctx.remote.roleTeam[method], ctx.remote.roleTeam, input), t)
+      if (TEAM_MUTATION_METHODS.has(method)) refreshSidebarFolding()
+      return result
     }) as Ui['call'],
     SessionProvider: ({ children }) => children,
     chat: () => null,
@@ -233,6 +237,7 @@ function mount(ctx: Context) {
     return runs.find(run => (run.status === 'active' || run.status === 'archived') &&
       (run.rootSessionId === id || run.memberSessionIds?.includes(id)))?.runId
   })
+  refreshSidebarFolding = registerSidebarTeamFolding(ctx, shared.call)
   // Share the host's per-session view store and selection action. The host owns its header outlet.
   ctx.slots.inject('roleTeam.chat', () => {
     const slot = 'conversation.session.header'

@@ -70,7 +70,12 @@ export const runtimeMethods = {
   ],
   listTeams: [
     z.strictObject({ includeMemberCounts: z.boolean().optional() }),
-    z.array(indexRecords.team_runs.extend({ engine: z.enum(['native-tree-v1','federated-roots-v1']).optional(), memberCount: z.int().nonnegative().optional(), memberSessionIds: z.array(id).optional() })),
+    z.array(indexRecords.team_runs.extend({
+      engine: z.enum(['native-tree-v1', 'federated-roots-v1']).optional(),
+      memberCount: z.int().nonnegative().optional(),
+      memberSessionIds: z.array(id).optional(),
+      hiddenSessionIds: z.array(id).optional(),
+    })),
   ],
   teamSchedules: [run, z.array(scheduleRow)],
   createTeamSchedule: [scheduleDraft.extend({ runId: id, scope: scheduleScope.optional(), ownerSeatId: id.optional() }), scheduleRow],
