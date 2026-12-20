@@ -69,6 +69,9 @@ export function Workbench({
     [setup, setSetup] = useState(false)
   const [collapsed, setCollapsed] = useState(false),
     [confirm, setConfirm] = useState<{ run: Run; method: 'archiveTeam' | 'deleteTeam' }>(),
+    [batchArchiveMode, setBatchArchiveMode] = useState(false),
+    [batchSelected, setBatchSelected] = useState<string[]>([]),
+    [batchConfirm, setBatchConfirm] = useState(false),
     [renaming, setRenaming] = useState<Run>(),
     [copying, setCopying] = useState<{ run: Run; team?: Team; loading: boolean; error: string }>(),
     [restoreNotice, setRestoreNotice] = useState('')
@@ -96,7 +99,16 @@ export function Workbench({
   const impact = useLoad(archiveId, () => archiveId ? call('teamArchiveImpact', { runId: archiveId }) : Promise.resolve(0), archiveId ? 2500 : 0)
   const action = useAction()
   const list = runs.data ?? [],
-    active = list.filter((r) => r.status === 'active')
+    active = list.filter((r) => r.status === 'active'),
+    archivedRuns = list.filter((r) => r.status === 'archived')
+  const validBatchSelected = batchSelected.filter((runId) => archivedRuns.some((r) => r.runId === runId))
+  useEffect(() => {
+    if (!archivedRuns.length && batchArchiveMode) {
+      setBatchArchiveMode(false)
+      setBatchSelected([])
+      setBatchConfirm(false)
+    }
+  }, [archivedRuns.length, batchArchiveMode])
   const archive = useRef<HTMLDetailsElement>(null)
   useEffect(() => onWorkspaceTeamOpen(runId => {
     setCollapsed(false)
@@ -173,13 +185,90 @@ export function Workbench({
           {mobile && <Notice>{runs.error || restoreNotice}</Notice>}
           {mobile && !active.length && <p>{t(runs.data ? 'emptyTeams' : 'loading')}</p>}
           {active.map(teamRow)}
-          {list.some((r) => r.status === 'archived') && (
-            <details ref={archive} open={list.some(r => r.runId === selected && r.status === 'archived') || undefined}>
+          {archivedRuns.length > 0 && (
+            <details
+              ref={archive}
+              className="rt-archived-section"
+              open={batchArchiveMode || list.some(r => r.runId === selected && r.status === 'archived') || undefined}
+            >
               <summary>
                 <IconChevronRightOutlineRegular size={14} />
                 {t('archive')}
               </summary>
-              {list.filter((r) => r.status === 'archived').map(teamRow)}
+              <div className="rt-archive-batch-bar">
+                {!batchArchiveMode ? (
+                  <>
+                    <small className="rt-archived-summary-count">{archivedRuns.length}</small>
+                    <button
+                      type="button"
+                      className="rt-archive-batch-trigger"
+                      onClick={() => {
+                        setBatchSelected([])
+                        setBatchArchiveMode(true)
+                      }}
+                    >
+                      {t('batchDelete')}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchSelected(
+                          validBatchSelected.length === archivedRuns.length
+                            ? []
+                            : archivedRuns.map((r) => r.runId),
+                        )
+                      }
+                    >
+                      {t(validBatchSelected.length === archivedRuns.length ? 'deselectAll' : 'selectAll')}
+                    </button>
+                    <button
+                      type="button"
+                      className="rt-destructive"
+                      disabled={!validBatchSelected.length || action.busy}
+                      onClick={() => {
+                        action.clear()
+                        setBatchConfirm(true)
+                      }}
+                    >
+                      {t('deleteSelected').replace('{n}', String(validBatchSelected.length))}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={action.busy}
+                      onClick={() => {
+                        setBatchArchiveMode(false)
+                        setBatchSelected([])
+                      }}
+                    >
+                      {t('cancel')}
+                    </button>
+                  </>
+                )}
+              </div>
+              {archivedRuns.map((r) => {
+                if (!batchArchiveMode) {
+                  return (
+                    <div key={r.runId} className="rt-archived-item">
+                      {teamRow(r)}
+                    </div>
+                  )
+                }
+                const checked = validBatchSelected.includes(r.runId)
+                const toggleCheck = () =>
+                  setBatchSelected((prev) =>
+                    prev.includes(r.runId) ? prev.filter((x) => x !== r.runId) : [...prev, r.runId],
+                  )
+                return (
+                  <label key={r.runId} className="rt-list-row rt-archived-item rt-archived-check-row">
+                    <input type="checkbox" checked={checked} onChange={toggleCheck} />
+                    <span className="rt-archived-check-title" title={r.title}>{r.title}</span>
+                    {r.memberCount !== undefined && <small className="rt-member-count">{r.memberCount}</small>}
+                  </label>
+                )
+              })}
             </details>
           )}
         </aside>
@@ -212,6 +301,47 @@ export function Workbench({
         )}
       </div>}
       {renaming && <TeamNameForm run={renaming} refresh={runs.refresh} close={() => setRenaming(undefined)} />}
+      {batchConfirm && (
+        <Modal
+          title={t('batchDeleteConfirmTitle').replace('{n}', String(validBatchSelected.length))}
+          close={() => setBatchConfirm(false)}
+          locked={action.busy}
+        >
+          <p>{t('batchDeleteConfirmHint').replace('{n}', String(validBatchSelected.length))}</p>
+          <ul className="rt-archive-batch-preview">
+            {archivedRuns
+              .filter((r) => validBatchSelected.includes(r.runId))
+              .map((r) => <li key={r.runId}>{r.title}</li>)}
+          </ul>
+          <Notice>{action.error}</Notice>
+          <footer>
+            <button data-modal-autofocus disabled={action.busy} onClick={() => setBatchConfirm(false)}>
+              {t('cancel')}
+            </button>
+            <button
+              className="rt-destructive"
+              disabled={action.busy || !validBatchSelected.length}
+              onClick={() =>
+                action.run(async () => {
+                  const targets = [...validBatchSelected]
+                  for (const runId of targets) {
+                    await call('deleteTeam', { runId })
+                  }
+                  if (id && targets.includes(id)) {
+                    setSelected(active[0]?.runId ?? '')
+                  }
+                  setBatchConfirm(false)
+                  setBatchArchiveMode(false)
+                  setBatchSelected([])
+                  runs.refresh()
+                })
+              }
+            >
+              {t('deleteSelected').replace('{n}', String(validBatchSelected.length))}
+            </button>
+          </footer>
+        </Modal>
+      )}
       {confirm && (
         <Modal title={t(confirm.method)} close={() => setConfirm(undefined)} locked={action.busy}>
           <p>{confirm.run.title} · {t(confirm.method === 'deleteTeam' ? 'deleteTeamHint' : 'archiveTeamHint')}</p>

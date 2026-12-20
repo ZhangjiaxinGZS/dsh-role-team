@@ -659,6 +659,8 @@ describe('live member tree', () => {
     expect(css).toMatch(/\.rt-live-bar\[data-open=true\] \.rt-live-strip:hover \.rt-live-pill\s*\{\s*opacity:\s*0\.85;/)
     expect(css).toMatch(/\.rt-live-pill\[data-linked-hover=true\]/)
     expect(css).toMatch(/\.rt-live-row\[data-linked-hover=true\]/)
+    expect(css).toMatch(/\.rt-live-name\s*\{[^}]*flex:\s*0 0 auto;/)
+    expect(css).toMatch(/\.rt-live-chip-wrap\s*\{[^}]*flex:\s*0 1 auto;/)
   })
 
   it('links hover and active selection bidirectionally between the top strip and the member tree', async () => {

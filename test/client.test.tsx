@@ -2220,7 +2220,7 @@ it('shows schedule status and cadence, expands only overflowing prompts and conf
     const toggle = active.getByRole('button', { name: en.ui.timerExpandPrompt })
     const paragraph = document.getElementById(toggle.getAttribute('aria-controls')!)!
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
-    expect(getComputedStyle(paragraph).getPropertyValue('-webkit-line-clamp')).toBe('3')
+    expect(getComputedStyle(paragraph).getPropertyValue('-webkit-line-clamp')).toBe('2')
     fireEvent.click(toggle)
     expect(active.getByRole('button', { name: en.ui.timerCollapsePrompt }).getAttribute('aria-expanded')).toBe('true')
     expect(paragraph.textContent).toBe(prompt)

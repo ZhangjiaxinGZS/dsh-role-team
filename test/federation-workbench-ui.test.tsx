@@ -559,23 +559,58 @@ it('opens the tagged manager brief from schedules and guards a draft when the ch
   expect(screen.getByRole('tab', { name: en.ui.charterTab, selected: true })).toBeTruthy()
 })
 
-it('opens the desktop member tree directly from schedules', async () => {
+it('omits the schedule drag hint and move button while keeping the compact schedule card', async () => {
   const f = fixture()
   f.mount(<Workbench roles={roles} />)
-  const nav = within(await screen.findByRole('navigation', { name: en.ui.members }))
-  expect(nav.queryByText('Dev', { selector: '.rt-live-list .rt-seat-name' })).toBeNull()
+  await screen.findByRole('navigation', { name: en.ui.members })
   fireEvent.click(screen.getByRole('button', { name: en.ui.teamPanel }))
   fireEvent.click(screen.getByRole('tab', { name: new RegExp(en.ui.schedulesTab) }))
-  fireEvent.click(await screen.findByRole('button', { name: en.ui.scheduleMoveInOrgTree }))
-  expect(await nav.findByText('Dev', { selector: '.rt-live-list .rt-seat-name' })).toBeTruthy()
-  const trigger = nav.getByRole('button', { name: en.ui.members, expanded: true })
-  fireEvent.click(trigger)
-  expect(trigger.getAttribute('aria-expanded')).toBe('true')
-  fireEvent.keyDown(trigger, { key: 'Escape' })
-  expect(trigger.getAttribute('aria-expanded')).toBe('false')
-  fireEvent.click(screen.getByRole('button', { name: en.ui.scheduleMoveInOrgTree }))
-  expect(await nav.findByRole('list', { name: en.ui.members })).toBeTruthy()
-  expect(screen.queryByRole('dialog', { name: en.ui.orgTreeTitle })).toBeNull()
+  await screen.findByText('Daily')
+  expect(screen.queryByText(en.ui.scheduleDragTreeHint)).toBeNull()
+  expect(screen.queryByRole('button', { name: en.ui.scheduleMoveInOrgTree })).toBeNull()
+})
+
+it('dims archived teams and supports batch deleting selected archived teams', async () => {
+  const f = fixture()
+  const archivedA = {
+    ...f.team.run, runId: 'arch-a', title: 'Archived Alpha', status: 'archived' as const,
+    rootSessionId: 'rt-root-arch-a', memberCount: 4, memberSessionIds: undefined,
+  }
+  const archivedB = {
+    ...f.team.run, runId: 'arch-b', title: 'Archived Beta', status: 'archived' as const,
+    rootSessionId: 'rt-root-arch-b', memberCount: 3, memberSessionIds: undefined,
+  }
+  let runs = [f.team.run, archivedA, archivedB]
+  const deleted: string[] = []
+  const origCall = f.ui.call
+  f.ui.call = vi.fn(async (method: string, ...args: any[]) => {
+    if (method === 'listTeams') return runs
+    if (method === 'deleteTeam') {
+      const runId = args[0].runId as string
+      deleted.push(runId)
+      runs = runs.filter(r => r.runId !== runId)
+      return true
+    }
+    return (origCall as any)(method, ...args)
+  }) as unknown as Ui['call']
+  f.mount(<Workbench roles={roles} />)
+  const archivedSection = await waitFor(() => {
+    const el = document.querySelector<HTMLDetailsElement>('.rt-archived-section')
+    expect(el).toBeTruthy()
+    return el!
+  })
+  expect(archivedSection.querySelectorAll('.rt-archived-item')).toHaveLength(2)
+  fireEvent.click(within(archivedSection).getByText(en.ui.archive))
+  fireEvent.click(within(archivedSection).getByRole('button', { name: en.ui.batchDelete }))
+  expect(archivedSection.open).toBe(true)
+  fireEvent.click(within(archivedSection).getByRole('button', { name: en.ui.selectAll }))
+  fireEvent.click(within(archivedSection).getByRole('button', { name: en.ui.deleteSelected.replace('{n}', '2') }))
+  const dialog = await screen.findByRole('dialog')
+  expect(within(dialog).getByText('Archived Alpha')).toBeTruthy()
+  expect(within(dialog).getByText('Archived Beta')).toBeTruthy()
+  fireEvent.click(within(dialog).getByRole('button', { name: en.ui.deleteSelected.replace('{n}', '2') }))
+  await waitFor(() => expect(deleted).toEqual(['arch-a', 'arch-b']))
+  await waitFor(() => expect(document.querySelector('.rt-archived-section')).toBeNull())
 })
 
 it('preserves sibling and unreachable seat order and stops at cycles', () => {

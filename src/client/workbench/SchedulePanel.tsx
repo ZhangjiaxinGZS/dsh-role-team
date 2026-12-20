@@ -198,35 +198,22 @@ function ScopeFields({ scope, ownerSeatId, team, disabled, changeScope, changeOw
   </fieldset>
 }
 
-function ExistingScope({ binding, team, editable, locked, refresh }: {
-  binding: FederatedTeamDetail['schedules'][number]; team: FederatedTeamDetail; editable: boolean
-  locked: ReturnType<typeof useAction>; refresh(): void
+function OwnerSummary({ binding, team }: {
+  binding: FederatedTeamDetail['schedules'][number]; team: FederatedTeamDetail
 }) {
-  const { call, t } = useUi()
+  const { t } = useUi()
   const savedScope = binding.scope ?? 'seat'
-  const [chosenScope, setScope] = useState<ScheduleScope>()
-  const scope = chosenScope ?? savedScope
-  const [owner, setOwner] = useState(binding.ownerSeatId)
-  const target = scope === 'team' ? team.run.leaderSeatId : owner
-  const [report, setReport] = useState(binding.reportToParent ?? false)
-  const eligible = canReport(team.seats, team.run.leaderSeatId, target)
-  const moving = (chosenScope !== undefined && chosenScope !== binding.scope) || target !== binding.ownerSeatId
   const name = team.seats.find(s => s.seatId === binding.ownerSeatId)?.displayName ?? binding.ownerSeatId
-  return <>
-    <p className="rt-timer-owner">{t(savedScope === 'team' ? 'scheduleScopeTeam' : 'scheduleScopeSeat')}
-      {' · '}{savedScope === 'team' && t('orgTreeLeaderBadge') + ' · '}{name}</p>
-    {binding.reportToParent && canReport(team.seats, team.run.leaderSeatId, binding.ownerSeatId) &&
-      <small className="rt-report-badge">{t('scheduleReporting')}</small>}
-    {editable && <>
-      <ScopeFields scope={scope} ownerSeatId={owner} team={team} disabled={locked.busy} changeScope={setScope} changeOwner={setOwner}/>
-      {moving && eligible && <ReportOption checked={report} change={setReport} disabled={locked.busy} />}
-      {moving && <button type="button" disabled={locked.busy || !team.seats.some(s => s.seatId === target && s.status === 'active')}
-        onClick={() => void locked.run(async () => {
-          await call('updateTeamScheduleScope', { runId: team.run.runId, scheduleId: binding.scheduleId, scope, ownerSeatId: target, reportToParent: eligible && report })
-          refresh()
-        })}>{t('save')}</button>}
-    </>}
-  </>
+  const reporting = binding.reportToParent && canReport(team.seats, team.run.leaderSeatId, binding.ownerSeatId)
+  return (
+    <div className="rt-timer-owner-row">
+      <span className="rt-timer-owner">
+        {t(savedScope === 'team' ? 'scheduleScopeTeam' : 'scheduleScopeSeat')}
+        {' · '}{savedScope === 'team' && t('orgTreeLeaderBadge') + ' · '}{name}
+      </span>
+      {reporting && <small className="rt-report-badge">{t('scheduleReporting')}</small>}
+    </div>
+  )
 }
 
 function Editor({
@@ -246,15 +233,17 @@ function Editor({
   const [title, setTitle] = useState(task?.title ?? ''),
     [prompt, setPrompt] = useState(task?.prompt ?? '')
   const [rule, setRule] = useState(task?.timing ?? defaultRule('after'))
-  const [manualScope, setManualScope] = useState<ScheduleScope>()
-  const [owner, setOwner] = useState<string>()
-  const scope = manualScope ?? (team ? inferScheduleScope({ title, prompt }) : 'team')
   const binding = task && team?.schedules.find(s => s.scheduleId === task.id)
-  const ownerSeatId = task ? binding?.ownerSeatId : scope === 'seat' && owner ? owner : team?.run.leaderSeatId
+  const savedScope: ScheduleScope | undefined = binding ? (binding.scope ?? 'seat') : undefined
+  const [manualScope, setManualScope] = useState<ScheduleScope | undefined>(savedScope)
+  const [owner, setOwner] = useState<string | undefined>(binding?.ownerSeatId)
+  const scope = manualScope ?? (team ? inferScheduleScope({ title, prompt }) : 'team')
+  const ownerSeatId = scope === 'seat' ? (owner ?? binding?.ownerSeatId ?? team?.run.leaderSeatId) : team?.run.leaderSeatId
   const [report, setReport] = useState(binding?.reportToParent ?? task?.reportToParent ?? false)
   const eligible = !!team && canReport(team.seats, team.run.leaderSeatId, ownerSeatId)
   const reportToParent = eligible && report
   const invalidOwner = team && !team.seats.some(s => s.seatId === ownerSeatId && s.status === 'active')
+  const editableScope = !!team && (!task || (!!binding && task.status !== 'ended'))
   const kinds: Timing['kind'][] = ['after', 'at', 'daily', 'weekly', 'cron']
   if (!kinds.includes(rule.kind)) kinds.push(rule.kind)
   return (
@@ -263,18 +252,39 @@ function Editor({
       onSubmit={(e) => {
         e.preventDefault()
         void locked.run(async () => {
-          if (task)
-            await call('changeTeamSchedule', {
-              runId,
-              id: task.id,
-              expectedUpdatedAt: task.updatedAt,
-              action: 'update',
-              ...(team && { reportToParent }),
-              title,
-              prompt,
-              ...(JSON.stringify(rule) !== JSON.stringify(task.timing) && { timing: rule }),
-            })
-          else await call('createTeamSchedule', { runId, title, prompt, timing: rule, ...(team && { scope, ownerSeatId, reportToParent }) })
+          if (task) {
+            const scopeChanged = !!binding && task.status !== 'ended' && (
+              scope !== (binding.scope ?? 'seat') || ownerSeatId !== binding.ownerSeatId
+            )
+            const contentChanged =
+              title !== task.title ||
+              prompt !== task.prompt ||
+              JSON.stringify(rule) !== JSON.stringify(task.timing) ||
+              (!scopeChanged && !!team && reportToParent !== (binding?.reportToParent ?? task.reportToParent ?? false))
+            if (contentChanged) {
+              await call('changeTeamSchedule', {
+                runId,
+                id: task.id,
+                expectedUpdatedAt: task.updatedAt,
+                action: 'update',
+                ...(team && !scopeChanged && { reportToParent }),
+                title,
+                prompt,
+                ...(JSON.stringify(rule) !== JSON.stringify(task.timing) && { timing: rule }),
+              })
+            }
+            if (scopeChanged && binding && ownerSeatId) {
+              await call('updateTeamScheduleScope', {
+                runId,
+                scheduleId: binding.scheduleId,
+                scope,
+                ownerSeatId,
+                reportToParent,
+              })
+            }
+          } else {
+            await call('createTeamSchedule', { runId, title, prompt, timing: rule, ...(team && { scope, ownerSeatId, reportToParent }) })
+          }
           done()
         })
       }}
@@ -306,10 +316,10 @@ function Editor({
           ))}
         </select>
       </label>
-      {team && !task && <>
+      {editableScope && <>
         <ScopeFields scope={scope} ownerSeatId={ownerSeatId ?? ''} team={team} disabled={locked.busy}
           changeScope={setManualScope} changeOwner={id => { setOwner(id); setManualScope('seat') }}/>
-        {!manualScope && <small>{t('scheduleScopeAutoHint')}</small>}
+        {!task && !manualScope && <small>{t('scheduleScopeAutoHint')}</small>}
       </>}
       {eligible && <ReportOption checked={report} change={setReport} disabled={locked.busy} />}
       <TimingFields rule={rule} change={setRule} />
@@ -337,8 +347,8 @@ function SchedulePrompt({ text }: { text: string }) {
   useLayoutEffect(() => {
     const element = paragraph.current!
     const measure = () => {
-      const threeLines = 3 * parseFloat(getComputedStyle(element).lineHeight)
-      const overflow = element.scrollHeight > Math.ceil(threeLines)
+      const twoLines = 2 * parseFloat(getComputedStyle(element).lineHeight)
+      const overflow = element.scrollHeight > Math.ceil(twoLines)
       setLong(overflow)
       if (!overflow) setExpanded(false)
     }
@@ -394,7 +404,7 @@ export function useTeamSchedules(runId: string, available: boolean) {
     () => available ? call('teamSchedules', { runId }) : Promise.resolve([]), available ? 2500 : 0)
 }
 
-export function SchedulePanel({ runId, active, tasks, available = true, federated = false, federation, onOpenOrgTree }: {
+export function SchedulePanel({ runId, active, tasks, available = true, federated = false, federation }: {
   runId: string; active: boolean; tasks: ReturnType<typeof useTeamSchedules>; available?: boolean; federated?: boolean; federation?: FederatedPanelData; onOpenOrgTree?: () => void
 }) {
   const { call, t } = useUi(), action = useAction()
@@ -445,7 +455,7 @@ export function SchedulePanel({ runId, active, tasks, available = true, federate
       ) : (
         <div className="rt-timer-list">
           {active && (
-            <div>
+            <div className="rt-timer-toolbar">
               <button
                 className="rt-primary"
                 disabled={federated && !detail.data}
@@ -456,12 +466,6 @@ export function SchedulePanel({ runId, active, tasks, available = true, federate
               >
                 {t('newTimer')}
               </button>
-            </div>
-          )}
-          {federated && active && onOpenOrgTree && tasks.data?.some(task => task.status !== 'ended' && bindings.has(task.id) && bindings.get(task.id)?.scope !== 'team') && (
-            <div className="rt-timer-tree-link">
-              <small>{t('scheduleDragTreeHint')}</small>
-              <button onClick={onOpenOrgTree}>{t('scheduleMoveInOrgTree')}</button>
             </div>
           )}
           {!tasks.data ? <p>{t('loading')}</p> : !tasks.data.length && <p>{t('emptyTimers')}</p>}
@@ -482,10 +486,8 @@ export function SchedulePanel({ runId, active, tasks, available = true, federate
                   <dd><time dateTime={task.scheduledAt}>{new Date(task.scheduledAt).toLocaleString()}</time></dd>
                 </div>}
               </dl>
-              {federated && (detail.data && binding ? <ExistingScope
-                key={JSON.stringify([binding.scope, binding.ownerSeatId, binding.bindingRevision])}
-                team={detail.data} binding={binding} editable={active && task.status !== 'ended'} locked={action}
-                refresh={() => { tasks.refresh(); detail.refresh() }}/>
+              {federated && (detail.data && binding
+                ? <OwnerSummary team={detail.data} binding={binding} />
                 : <p className="rt-timer-owner">{t(detail.data ? 'unassigned' : 'loading')}</p>)}
               <SchedulePrompt text={task.prompt} />
               {deleting === task.id ? (
