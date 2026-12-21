@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
+import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import {
   Menu,
   Tooltip,
@@ -39,6 +39,7 @@ export type Pane = {
   chatHint?: string
   seat?: Seat
   leaderSessionId?: string
+  followsLeaderPermission?: boolean
   workspaceCwd?: string
   readOnly?: boolean
   onSelection?: () => void
@@ -109,11 +110,37 @@ export function useRetainedSession(target: SessionTarget, draftOwner?: string) {
   }, [id, parent, mode, retain, sessionList, attempt, cache, draftOwner])
   return { reference, error, retry: () => retry((v) => v + 1) }
 }
-function BoundPane({
+function parseFileUrlHref(href: string): { path: string; line?: number } | undefined {
+  if (!/^file:\/\//i.test(href)) return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(href)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'file:') return undefined
+  let path: string
+  try {
+    path = decodeURIComponent(parsed.pathname)
+  } catch {
+    return undefined
+  }
+  if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1)
+  if (!path) return undefined
+  const match = /^#L(\d+)(?:-L(\d+))?$/.exec(parsed.hash)
+  if (!match) return { path }
+  const line = Number(match[1])
+  const end = match[2] === undefined ? line : Number(match[2])
+  if (!Number.isSafeInteger(line) || !Number.isSafeInteger(end) || line < 1 || end < line) return { path }
+  return { path, line }
+}
+
+const BoundPane = memo(function BoundPane({
   target,
   draftOwner,
   seat,
   leaderSessionId,
+  followsLeaderPermission,
   workspaceCwd,
   readOnly = false,
   onSelection,
@@ -139,9 +166,24 @@ function BoundPane({
   const preparePreview = (event: React.SyntheticEvent<HTMLElement>) => {
     const element = event.target
     if (!(element instanceof Element) || !event.currentTarget.contains(element)) return
-    // Host Markdown and tool rows expose contextual URL/file targets as focusable
-    // links or file buttons. Leave composer, trajectory and ordinary controls alone.
-    if (element.closest('a[href], [data-ref-chip="file"], [data-chat-flow] button[tabindex="0"], [data-presented-file] button[title]')) {
+    const anchor = element.closest('a[href]')
+    if (anchor && event.type === 'click') {
+      const mouse = event as React.MouseEvent<HTMLElement>
+      if (mouse.button === 0 && !mouse.metaKey && !mouse.ctrlKey && !mouse.shiftKey && !mouse.altKey) {
+        const localFile = parseFileUrlHref(anchor.getAttribute('href') ?? '')
+        if (localFile && preview?.openFile) {
+          event.preventDefault()
+          event.stopPropagation()
+          preview.openFile(target, localFile.path, localFile.line)
+          return
+        }
+      }
+    }
+    // Host Markdown and tool rows expose contextual URL/file targets as links or
+    // file buttons (MarkdownFileLink renders button.fileMention.fileLink without tabindex).
+    if (element.closest(
+      'a[href], [data-ref-chip="file"], [data-chat-flow] button[tabindex="0"], [data-chat-flow] button[class*="fileLink"], [data-chat-flow] button[class*="fileMention"], [data-presented-file] button[title]',
+    )) {
       preview?.activate(target)
     }
   }
@@ -241,6 +283,7 @@ function BoundPane({
             formalSessionIds,
             seat: readOnly ? undefined : seat,
             leaderSessionId,
+            followsLeaderPermission,
             onSelection,
             toolbarActions,
             chatHint,
@@ -252,7 +295,7 @@ function BoundPane({
       </section>
     </SessionProvider>
   )
-}
+})
 const PaneContext = createContext<{
   formalSessionIds?: readonly string[]
   toolbarActions?: ReactNode
@@ -262,6 +305,7 @@ const PaneContext = createContext<{
   onSelection?: () => void
   seat?: Seat
   leaderSessionId?: string
+  followsLeaderPermission?: boolean
 } | null>(null)
 // Instantiated by the DSH renderer underneath the retained reference, including its scoped interaction hook.
 export function SessionChat(
@@ -280,7 +324,7 @@ export function SessionChat(
     phase: 'active',
     onWorkspaceSelected: async () => {},
   } as const
-  const { reference, seat, readOnly, toolbarActions, chatHint, formalSessionIds } = useContext(PaneContext)!
+  const { reference, seat, leaderSessionId, readOnly, toolbarActions, chatHint, formalSessionIds } = useContext(PaneContext)!
   const tabs = props
     .useConversationViews((views) => views)
     .filter((view) => view.id === 'chat' || view.id === 'trajectory')
@@ -311,7 +355,7 @@ export function SessionChat(
     <div
       className="rt-chat"
       data-read-only={readOnly || undefined}
-      data-child={seat?.parentSeatId ? true : undefined}
+      data-child={seat?.parentSeatId && leaderSessionId ? true : undefined}
     >
       <div className="rt-transcript">
         {(!mobile || hasViews || toolbarActions) && <div className="rt-session-bar">
@@ -412,10 +456,24 @@ type PermissionSlot = PropsRuntime<'conversation.input.left'> &
 
 export function ChildPermission(props: PermissionSlot) {
   const pane = useContext(PaneContext)
-  if (!pane?.seat?.parentSeatId || !pane.leaderSessionId || pane.reference.sessionId !== props.sessionId)
-    return null
+  if (!pane || pane.reference.sessionId !== props.sessionId) return null
+  if (pane.seat?.parentSeatId && pane.leaderSessionId) {
+    return (
+      <LeaderPermission key={pane.leaderSessionId} {...props} leaderSessionId={pane.leaderSessionId} />
+    )
+  }
+  if (pane.followsLeaderPermission && pane.seat) {
+    return <FederatedPermissionHint />
+  }
+  return null
+}
+
+function FederatedPermissionHint() {
+  const { t } = useUi()
   return (
-    <LeaderPermission key={pane.leaderSessionId} {...props} leaderSessionId={pane.leaderSessionId} />
+    <Tooltip label={t('followLeaderHint')} side="top" delayMs={400} portal>
+      <span className="rt-permission-hint">{t('followLeader')}</span>
+    </Tooltip>
   )
 }
 

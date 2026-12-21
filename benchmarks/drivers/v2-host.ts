@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type { PtcDispatchEventData } from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { mkdir, writeFile, realpath } from 'node:fs/promises'
 import { lstatSync } from 'node:fs'
@@ -9,6 +10,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import type { Port, Event } from '../v2/driver.ts'
 import { writable } from '../v2/protocol.ts'
 import { installPrefixBrief } from './prefix-brief.ts'
+import { benchmarkFileTools, benchmarkTeamTools, installBenchmarkToolRestrictions } from './local-host.ts'
 import type {} from '../../src/host/index.ts'
 
 // An event may precede addMember/resetSeat returning the authoritative session ID.
@@ -26,6 +28,43 @@ export class SeatActors {
     return key.startsWith('session:') ? (this.seats.get(key.slice(8)) ?? 'auxiliary') : key
   }
 }
+const briefWrites = new Set(['update_team_brief', 'update_team_charter', 'update_scoped_brief'])
+const deny = (code: string, reason: string) => ({ reason, info: { name: 'BenchmarkPolicy', code } })
+
+export function benchmarkV2Guard(scenario: Parameters<typeof writable>[0], workspace: string,
+  actor: string, name: string, args: unknown) {
+  if (briefWrites.has(name) && (scenario.id === 'C3' || scenario.id === 'C4'))
+    return deny('CONTROLLED_BRIEF', 'The sponsor controls the brief revisions in this ablation.')
+  if (benchmarkTeamTools.has(name)) return
+  if (!benchmarkFileTools.has(name)) return deny('TOOL', 'Benchmark policy denied ambient tool')
+  const path = (args as { file_path?: unknown } | undefined)?.file_path
+  if (typeof path !== 'string' || dirname(resolve(workspace, path)) !== workspace || path.split(/[\\/]/).includes('..'))
+    return deny('PATH', 'Benchmark policy denied path')
+  const dest = resolve(workspace, path)
+  const stat = lstatSync(dest, { throwIfNoEntry: false })
+  if (stat && (!stat.isFile() || stat.nlink !== 1))
+    return deny('LINK', 'Benchmark policy denied file link')
+  if (name !== 'read' && !writable(scenario, actor, basename(dest)))
+    return deny('PROTECTED_WRITE', 'Benchmark policy denied write to a protected file')
+}
+
+function touchesScratchpad(workspace: string, name: string, args: unknown) {
+  const path = args && typeof args === 'object' && Reflect.get(args, 'file_path')
+  return benchmarkFileTools.has(name) && typeof path === 'string' && resolve(workspace, path) === join(workspace, 'scratchpad.md')
+}
+
+// A settled PTC dispatch carries its own arguments. Siblings share a root ID, but their
+// scratchpad and policy outcomes belong to different subcalls, even if they settle out of order.
+export function benchmarkPtcOutcome(workspace: string, actor: string, data: PtcDispatchEventData): Event[] {
+  const events: Event[] = []
+  if (touchesScratchpad(workspace, data.name, data.arguments))
+    events.push({ actor, type: 'scratchpad/result', tool: data.name, target: data.subCallId, text: data.isError ? 'error' : 'ok' })
+  if (data.error?.name === 'BenchmarkPolicy' || (data.isError &&
+    data.content.some(b => b.type === 'text' && /denied|forbidden|权限|拒绝/i.test(b.text))))
+    events.push({ actor, type: 'tool/denied', target: data.subCallId, text: data.error?.code ?? 'HOST_DENIAL' })
+  return events
+}
+
 // Mount only inside the dedicated withLocalHost worker. The outer driver owns
 // boot, denial of ambient tools/paths, the isolated identity and final disposal.
 export function hostPort(ctx: Context, roleStore: string, route: { provider: string; model: string }): Port {
@@ -38,7 +77,6 @@ export function hostPort(ctx: Context, roleStore: string, route: { provider: str
     roles = new SeatActors()
   const pending = new Map<string, string>()
   const scratchpadCalls = new Map<string, string>()
-  const deny = (code: string, reason: string) => ({ reason, info: { name: 'BenchmarkPolicy', code } })
   const abort = () => {
     for (const agent of agents.values()) agent.cancel({ kind: 'hook', reason: 'benchmark trial stopped' })
   }
@@ -126,6 +164,7 @@ export function hostPort(ctx: Context, roleStore: string, route: { provider: str
           },
           { prepend: true },
         )
+      installBenchmarkToolRestrictions(ctx)
       ctx.on('agent/created', ({ agent }) => {
         agents.set(agent.id, agent)
         agent.model.select({ ...route, reasoningEffort: ReasoningEffortId('high') })
@@ -164,42 +203,7 @@ export function hostPort(ctx: Context, roleStore: string, route: { provider: str
       )
       ctx.tools.guard((exec) => {
         if (o.signal.aborted) return 'Trial budget exhausted'
-        if (exec.name === 'update_team_brief' && ['C3', 'C4'].includes(o.job.scenario.id))
-          return 'The sponsor controls the brief revisions in this ablation.'
-        const teamTools = [
-          'send_message',
-          'list_agents',
-          'team_task_create',
-          'team_task_list',
-          'team_task_update',
-          'todo_write',
-          'read_team_brief',
-          'update_team_brief',
-          'remember_experience',
-        ]
-        if (teamTools.includes(exec.name)) return
-        if (!['read', 'edit', 'write'].includes(exec.name))
-          return deny('TOOL', 'Benchmark policy denied ambient tool')
-        const value = (exec.arguments as { file_path?: unknown })?.file_path
-        if (
-          typeof value !== 'string' ||
-          dirname(resolve(o.workspace, value)) !== o.workspace ||
-          value.split(/[\\/]/).includes('..')
-        )
-          return deny('PATH', 'Benchmark policy denied path')
-        const stat = lstatSync(resolve(o.workspace, value), { throwIfNoEntry: false })
-        if (stat && (!stat.isFile() || stat.nlink !== 1))
-          return deny('LINK', 'Benchmark policy denied file link')
-        if (['edit', 'write'].includes(exec.name)) {
-          const file = (exec.arguments as { file_path?: string })?.file_path
-          if (
-            !file ||
-            dirname(resolve(o.workspace, file)) !== o.workspace ||
-            !writable(o.job.scenario, roles.actor(exec.agent?.id ?? ''), basename(file))
-          ) {
-            return deny('PROTECTED_WRITE', 'Benchmark policy denied write to a protected file')
-          }
-        }
+        return benchmarkV2Guard(o.job.scenario, o.workspace, roles.actor(exec.agent?.id ?? ''), exec.name, exec.arguments)
       })
       ctx.on('session/event', (session, event) => {
         const native = (e: Event) => send({ ...e, nativeSeq: event.seq, nativeTime: event.time })
@@ -255,12 +259,8 @@ export function hostPort(ctx: Context, roleStore: string, route: { provider: str
               /* Preserve malformed calls. */
             }
           }
-          if (event.type === 'tool/call' && ['read', 'write', 'edit'].includes(d.name)) {
-            const file = args && typeof args === 'object' && Reflect.get(args, 'file_path')
-            if (typeof file === 'string' && resolve(o.workspace, file) === join(o.workspace, 'scratchpad.md')) {
-              scratchpadCalls.set(session.id + ':' + event.data.callId, d.name)
-            }
-          }
+          if (event.type === 'tool/call' && touchesScratchpad(o.workspace, d.name, args))
+            scratchpadCalls.set(session.id + ':' + event.data.callId, d.name)
           native({
             actor,
             type: event.type,
@@ -272,6 +272,10 @@ export function hostPort(ctx: Context, roleStore: string, route: { provider: str
                 text: String(Reflect.get(args, 'message') ?? ''),
               }),
           })
+        }
+        if (event.type === 'tool/ptc-dispatch') {
+          for (const outcome of benchmarkPtcOutcome(o.workspace, actor, event.data)) native(outcome)
+          // Only the enclosing native result consumes a model-step failure budget.
         }
         if (event.type === 'tool/result') {
           const { message, error, turn, step } = event.data

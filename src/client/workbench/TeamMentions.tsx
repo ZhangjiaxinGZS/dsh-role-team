@@ -47,7 +47,7 @@ export function memberSource(call: Ui['call'], t: Ui['t']): InputTriggerSource {
       if (signal.aborted || drilled || quoted || !teamSession.test(sessionId)) return []
       const team = await call('teamMentionRoster', { sessionId })
       if (!team || signal.aborted || !team.members.length) return []
-      const everyone = t('mentionEveryone')
+      const everyone = team.scope === 'neighborhood' ? t('mentionNeighborhood').replace('{n}', String(team.members.length)) : t('mentionEveryone')
       const names = new Set([everyone])
       const repeated = new Set<string>()
       for (const { name } of team.members) {
@@ -59,10 +59,11 @@ export function memberSource(call: Ui['call'], t: Ui['t']): InputTriggerSource {
         description: [m.leader ? t('leader') : '', m.duty].filter(Boolean).join(' · '),
         seatId: m.seatId, address: m.address,
       }))
+      const recipients = team.scope === 'neighborhood' ? rows.map(r => r.label).join(t('liveTreeNameSeparator')) : ''
       rows.push({ label: everyone, seatId: 'all', address: 'all', description: '' })
       const filter = query.trim().toLowerCase()
       return rows.filter(r => [r.label, r.address, r.description].some(s => s.toLowerCase().includes(filter)))
-        .map(r => ({ name: r.label, section: t('mentionGroup'), description: dutyPreview(r.description), icon: 'session',
+        .map(r => ({ name: r.label, section: t('mentionGroup'), description: r.seatId === 'all' ? recipients : dutyPreview(r.description), icon: 'session',
           value: mention(r.label, team.runId, r.seatId) }))
     },
     onPick({ candidate }) {

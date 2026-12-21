@@ -4,7 +4,41 @@ All notable changes to `dsh-role-team` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0-rc.1] - 2026-12-21
+
+### Added
+- **Federated multi-root team engine (`federated-roots-v1`)**: Every team seat runs as an independent DSH root session with its own model, permission preset, compaction lifecycle, and direct user chat—coexisting cleanly alongside legacy `subagent` teams.
+- **Arbitrary-depth visual org tree & live restructuring**: Added `OrgTreeView` for creating and inspecting flat or multi-layer teams with hot reparenting, leader handoff, seat insertion/removal, undo, empty middle-manager duty hints, and one-click **Copy team lineup** to spin up a federated team from an existing hierarchy.
+- **One-hop department encapsulation & `canDelegate`**: Enforced strict one-hop visibility (each seat only sees its parent, direct reports with a 1-bit `canDelegate: boolean` fact, and same-parent peers). Descendant role titles, sessions, and internal state are never bubbled up to prevent cross-department misrouting; a manager's own role definition declares its department's external interface.
+- **Team Charter + Scoped Briefs**: Split shared team context into a read-only **Team Charter** visible across the team and per-manager **Scoped Briefs** restricted to each manager's direct subtree, delivered through cache-preserving message suffixes.
+- **Decoupled fan-in (`independent` edges & scoped `wait_agent` modes)**: Added optional `independent: true` on `send_message` delegations and `mode: "barrier" | "any" | "all"` (default `"barrier"`) on `wait_agent`, allowing independent long-running delegations to settle on their own track without blocking fast-batch barrier releases (`134.69s → 33.72s`, `−75.0%` fast-batch latency in live A/B verification) and waking immediately whether the supervisor is idle or inside `wait_agent`.
+- **Scale-adaptive straggler early-release guard**: Added a single-shot wave checkpoint (`W(k, d1) = clamp(min(B/k, α·d1), W_min, W_max)`, default `B = 180s`, `α = 2`, `W_min = 30s`, `W_max = 180s`) with restart recovery (`recoverPending`) that wakes a manager once when buffered completions wait behind an unannounced slow sibling, while producing `0` spurious wakes on 4-layer 13-seat Cookiecutter (`367/367`).
+- **In-generation immutable prefix $P_0$ & zero-click role/memory hot evolution**: Kept each seat's initial system prompt $P_0$ byte-identical across its generation (preserving KV prefix cache) with a `+21`-token static delegation clause, turn-boundary (`step === 1`) delta injection (`<role-upgrade-delta>`), `RED LINE` invalidation of updated/deleted same-name cards already read in the session, bounded inline bodies vs. truncated preview + mandatory `skill` re-read for oversized cards (`> 3,000` chars), and automatic delta re-injection after `/compact` or `CONTEXT_WINDOW_EXCEEDED` eviction.
+- **Unified `wait_agent` state machine & host-level `IdleQuiescenceWatchdog`**: Distinguished `nextStep` direct interjections (`input_arrived`) from queued `nextTurn` messages (`queued_input_waiting`, never re-sleeping while unread queued inputs wait), aligned `independent: true` wakeups across waiting and idle supervisors, and moved silent-deadlock detection into a deduplicated host watchdog so exiting `wait_agent` to chat with the user never drops deadlock protection.
+- **Cross-layer human authority & one-click Stop Team (`interruptTeam`)**: Kept mid-turn human interjections (`mixed`) flowing smoothly, stopped idle/paused direct chats with non-leader seats from spamming idle supervisors or prematurely closing open delegations, added explicit single-seat manual-stop attribution (non-urgent, instructing supervisors not to auto-reassign), and added `interruptTeam` with zero ghost wakeups—surfaced conditionally (only while running, with a confirmation modal) inside the expanded member tree header and team list `⋯` menu.
+- **Sidebar team folding, permanent native session purge, and workbench polish**: Folded multi-root member sessions into each team's single workspace leader row in the main DSH sidebar (leader-only unread/failed dots with full-team running/approval rollup), permanently purged all native member sessions and reset generations on single or batch team deletion, added active-seat snap-back on the top member strip, fixed bracketed settlement headers and collapsed direct-message previews, enabled opening Markdown/file links in the right preview pane, aligned DSH Go 2-level Team Charter editing and `@mention` disambiguation, and hardened atomic schedule editing.
+- **Write-scope overlap ledger, `directReportsLoad`, and turn vs. causal thread isolation**: Added optional `scopes` on delegations with soft `externalScopeConflict` / `pending_release` warnings, surfaced live `directReportsLoad` in dispatch receipts, isolated running peer `question`/`handoff` wakes via `followup`, added hidden `team-delivery-boundary` reminders (`visibleInChat: false`), and included running native private subagents in `hasOpenChildren`.
+
+### Changed
+- **Broad DSH `0.3.x` compatibility**: Relaxed `engines.dsh` and all `@deepseek-ai/dsh-*` `peerDependencies` from exact `0.3.0-rc.2` to `"^0.3.0-0"`, upgraded `devDependencies` to DeepSeek Harness `0.3.0-rc.4`, and expanded automated verification to **1,259 / 1,259** passing tests across 36 suites.
+- **Clearer tool & desktop policy contracts**: Clarified `send_message`, `list_agents`, user-priority escalation/cancellation, and desktop blocker handling (distinguishing immutable sandbox walls from user-resolvable blockers).
+
+### Documentation
+- Added `docs/FEDERATION-IRON-LAWS.md`, `docs/FEDERATION-COLLABORATION-THEORY.md` (Formulas 1–10, Decisions 1–11), and updated `docs/DESIGN.md`, `docs/BENCHMARKS.md`, `README.md`, and `README.zh-CN.md`.
+
+## [0.6.0-rc.3] - 2026-12-16
+
+- Team members now check assignments for missing information and hidden assumptions. When a finding affects a teammate, they share the evidence and ask that teammate to verify it.
+- In delegation mode, leaders set goals and acceptance criteria while specialists choose how to investigate and verify their work. Leaders check assumptions and evidence before presenting conclusions.
+
+- 成员接单后主动检查遗漏和隐含前提。发现影响同级工作的情况时，主动交接依据和待核问题，请对方验证并反馈。
+- 委派模式下，队长明确目标和验收标准，专责成员自主选择探索方向、工具和验证步骤。队长在提交结论前核查关键假设和证据，补齐缺口或说明适用边界。
+
+## [0.6.0-rc.2] - 2026-12-15
+
+- Target DeepSeek Harness 0.3.0-rc.2.
+- Allow explicit deletion of a saved experience in coaching. Show the title before manual deletion and return the memory ID when saving a lesson.
+- Record coaching changes in session events so native, PTC and bridged calls share one change card. Recover confirmed changes from older AGY sessions.
 
 ## [0.6.0-rc.3] - 2026-12-16
 
@@ -215,9 +249,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Multi-column and single-column Team Workspace supporting nested subteams (up to depth 8), `@member` mentions, native shared task boards, team-scoped schedules, per-seat model selection, and durable seat replacement (`resetSeat`).
   - Cross-session tool isolation and physical path fencing verified on both Web and macOS Electron Desktop profiles.
 
-[Unreleased]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.6.0-rc.3...HEAD
+[Unreleased]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.7.0-rc.1...HEAD
+[0.7.0-rc.1]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.6.0-rc.3...v0.7.0-rc.1
 [0.6.0-rc.3]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.6.0-rc.2...v0.6.0-rc.3
 [0.6.0-rc.2]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.6.0-rc.1...v0.6.0-rc.2
+[0.6.0-rc.1]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.6.0-alpha.1...v0.6.0-rc.1
+[0.6.0-alpha.1]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.5-rc.1...v0.6.0-alpha.1
+[0.5.5-rc.1]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.4...v0.5.5-rc.1
+[0.5.4]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/ZhangjiaxinGZS/dsh-role-team/compare/v0.5.0...v0.5.1

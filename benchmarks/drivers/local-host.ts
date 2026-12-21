@@ -5,11 +5,69 @@ import { userInfo } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
+import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type {} from '../../src/host/index.ts'
 import type { LiveTrial } from '../types.ts'
 
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 export const flagshipCodex = 'openai-codex:gpt-6.2-astra'
+
+export const benchmarkTeamTools: ReadonlySet<string> = new Set([
+  'send_message', 'list_agents', 'wait_agent', 'interrupt_agent',
+  'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update',
+  'read_team_brief', 'update_team_brief', 'update_team_charter', 'update_scoped_brief',
+  'team_schedule_list', 'team_schedule_create', 'team_schedule_change',
+  'todo_write', 'todo_read', 'remember_experience', 'update_role', 'revise_experience',
+])
+export const benchmarkFileTools: ReadonlySet<string> = new Set(['read', 'write', 'edit'])
+
+// RC.1 PTC exposes only run_code at the root. Deny inherited host bindings by
+// name before registration too. The execution guard still rejects unknown tools.
+const ambientTools = [
+  'bash', 'pwsh', 'glob', 'grep', 'read_image', 'apply_patch', 'str_replace_editor',
+  'web_fetch', 'web_search', 'ask_user_question', 'skill', 'present', 'cordis_inspect',
+  'job_kill', 'job_list', 'job_output', 'create_goal', 'get_goal', 'update_goal', 'ralph',
+  'document_convert', 'document_recalculate', 'document_render', 'load_workspace_dependencies',
+  'terminal_close', 'terminal_list', 'terminal_open', 'terminal_read', 'terminal_send', 'terminal_signal',
+  'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view', 'list_host',
+  'session_event_read', 'session_event_search', 'session_event_trace', 'session_search', 'session_send_message',
+  'session_trace', 'spawn_agent', 'list_subagent_models', 'resume_agent', 'close_agent', 'add_team_member',
+]
+const restrictedHosts = new WeakSet<Context>()
+export function installBenchmarkToolRestrictions(ctx: Context, parentOf = scopeParentOf) {
+  if (restrictedHosts.has(ctx)) return
+  restrictedHosts.add(ctx)
+  ctx.on('agent/created', ({ agent }) => {
+    const tools = agent.ctx.tools
+    const masked = new Set(ambientTools)
+    tools.restrict({ deny: ambientTools })
+    const refresh = () => {
+      // Native roots can also offer late, site-specific tools. Do not mask local registrations.
+      let inherited
+      try {
+        inherited = tools.getAll(parentOf(agent))
+      } catch (error) {
+        // tools/change also fires between unloading and replacing a root.
+        if (error instanceof Error && 'code' in error && error.code === 'TOOL_REGISTRY_UNAVAILABLE') return
+        throw error
+      }
+      const deny = inherited.map(tool => tool.name).filter(name =>
+        name !== 'run_code' && !benchmarkTeamTools.has(name) && !benchmarkFileTools.has(name) && !masked.has(name))
+      if (!deny.length) return
+      for (const name of deny) masked.add(name)
+      tools.restrict({ deny })
+    }
+    refresh()
+    agent.ctx.on('tools/change', refresh)
+    return undefined
+  })
+}
+
+export function benchmarkMessageSender(source: { kind: string; senderSessionId?: unknown; senderId?: unknown }) {
+  if (source.kind !== 'agent-message' && source.kind !== 'team-message' && source.kind !== 'subagent-settled') return
+  const id = source.senderSessionId ?? source.senderId
+  return typeof id === 'string' && id ? id : undefined
+}
 export async function withLocalHost<T>(t: LiveTrial, work: (ctx: Context) => Promise<T>, codexJudge = false): Promise<T> {
   const root = await realpath(dirname(t.dshHome))
   if (
@@ -148,22 +206,11 @@ export async function withLocalHost<T>(t: LiveTrial, work: (ctx: Context) => Pro
       }
     }
     if (t.preset !== 'standard') throw new Error('This live driver is validated for standard mode only')
-    const allowed = new Set([
-      'send_message',
-      'list_agents',
-      'team_task_create',
-      'team_task_list',
-      'team_task_update',
-      'read_team_brief',
-      'update_team_brief',
-      'todo_write',
-      'remember_experience',
-      'update_role',
-      'revise_experience',
-    ])
+    const scope = load('@deepseek-ai/dsh-scope') as typeof import('@deepseek-ai/dsh-scope')
+    installBenchmarkToolRestrictions(ctx, scope.scopeParentOf)
     ctx.tools.guard((exec) => {
-      if (allowed.has(exec.name)) return
-      if (['read', 'write', 'edit'].includes(exec.name)) {
+      if (benchmarkTeamTools.has(exec.name)) return
+      if (benchmarkFileTools.has(exec.name)) {
         const path = (exec.arguments as { file_path?: unknown })?.file_path
         if (typeof path === 'string') {
           const dest = resolve(t.workspace, path)

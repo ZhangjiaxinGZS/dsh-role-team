@@ -46,6 +46,7 @@ export function paneStyle(width?: number): CSSProperties {
 }
 
 type Kind = 'list' | 'profile' | 'members' | 'drawer'
+let draggingDividers = 0
 type Sizes = { start: number; neighbor: number; max: number }
 export function PaneDivider({ label, kind, pane, neighbor, resize }: {
   label: string
@@ -58,6 +59,14 @@ export function PaneDivider({ label, kind, pane, neighbor, resize }: {
   const ref = useRef<HTMLDivElement>(null)
   const drag = useRef<{ pointer: number; x: number; sizes: Sizes; change?: Change }>()
   const [dragging, setDragging] = useState(false)
+  useLayoutEffect(() => {
+    if (!dragging) return
+    draggingDividers++
+    document.body.classList.add('rt-resizing')
+    return () => {
+      if (--draggingDividers === 0) document.body.classList.remove('rt-resizing')
+    }
+  }, [dragging])
   const min = { list: 140, profile: 310, members: 300, drawer: 280 }[kind]
   const rightPane = kind === 'profile' || kind === 'drawer'
   const [range, setRange] = useState({ now: min, max: min })

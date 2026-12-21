@@ -14,6 +14,7 @@ import { RoleStore } from '../role-store/index.js'
 import { generationKey, type Index } from '../storage/index.js'
 import { isolate, workspacePath, installRolePrompt } from '../isolation/index.js'
 import { TrainingRuntime } from '../training/index.js'
+import { installSeatTeamReview } from '../training/team-review.js'
 import { replaceSeat } from '../seat-reset/index.js'
 import { NativeTeam } from './native.js'
 
@@ -21,9 +22,11 @@ import { trackBriefProgress } from './brief-progress.js'
 import { policyNotice } from './policy.js'
 import { installRetryReminder } from './retry.js'
 import { TeamBriefs, briefContents, briefNotice } from './briefs.js'
+import { dispatchDeliveryRule, specialistInitiative } from '../../shared/policy.js'
 import { removedNotice, seatAddress } from './roster.js'
 import { installInterrupt } from './interrupt.js'
 import { TeamSchedules } from './schedules.js'
+import type { FederatedRuntimeView } from '../federation/types.js'
 
 export type Seat = IndexRecord<'team_seats'>
 
@@ -82,6 +85,7 @@ export class TeamRuntime {
   readonly briefs = new TeamBriefs(this)
   readonly schedules = new TeamSchedules(this)
   readonly training: TrainingRuntime
+  federation?: FederatedRuntimeView
   private readonly queue = new Map<string, Promise<unknown>>()
   private readonly restoringModel = new Set<string>()
   private readonly cache = new Map<string, Snapshot>()
@@ -735,15 +739,16 @@ export class TeamRuntime {
       if (run.status === 'archived')
         await this.index.runs.update(runId, (r) => ({ ...r, status: 'deleting' }))
       // Registry membership survives archival. Use the stored identity even if the directory is gone.
-      const root = run.rootSessionId as SessionId
-      for (const workspace of this.native.ctx.workspaceRegistry.list()) {
-        if (workspace.path === run.workspaceCwd || workspace.sessionIds.includes(root))
-          await workspace.detachSession(root)
-      }
-      // Keep seat ownership until every generation has been removed. Recovery
-      // can repeat these deletes after a failure at any table boundary.
       const seats = this.index.seats.list().filter((s) => s.runId === runId)
       const ids = new Set(seats.map((s) => s.seatId))
+      const sessionIds = new Set<string>([run.rootSessionId])
+      for (const seat of seats) sessionIds.add(seat.currentSessionId)
+      for (const g of this.index.generations.list()) {
+        if (ids.has(g.seatId)) sessionIds.add(g.sessionId)
+      }
+      await this.native.purgeSessions(sessionIds, run.workspaceCwd)
+      // Keep seat ownership until every generation has been removed. Recovery
+      // can repeat these deletes after a failure at any table boundary.
       for (const g of this.index.generations.list()) {
         if (ids.has(g.seatId)) await this.index.generations.delete(generationKey(g.seatId, g.generation))
       }
@@ -754,6 +759,24 @@ export class TeamRuntime {
       await this.briefs.remove(runId)
       return this.index.runs.delete(runId)
     })
+  }
+  async interruptTeam(runId: string): Promise<{ interruptedSeatIds: string[]; interruptedCount: number }> {
+    const { run, seats } = this.getTeam(runId)
+    if (run.status !== 'active') throw new Error('Team is not active')
+    const interruptedSeatIds: string[] = []
+    for (const seat of seats) {
+      if (seat.status !== 'active') continue
+      const id = seat.currentSessionId as SessionId
+      const agent = this.native.ctx.agents?.get(id)
+      if (agent?.status !== 'running') continue
+      if (seat.parentSeatId && this.native.ctx.get('subagents')) {
+        this.native.ctx.subagents.interruptByUser(id)
+      } else {
+        agent.cancel({ kind: 'user' })
+      }
+      interruptedSeatIds.push(seat.seatId)
+    }
+    return { interruptedSeatIds, interruptedCount: interruptedSeatIds.length }
   }
   async archiveImpact(runId: string) {
     const { rootSessionId } = this.getTeam(runId).run
@@ -958,6 +981,13 @@ export class TeamRuntime {
         { prepend: true },
       )
       isolate(agent, this.roles.root, active, run.locale, seat.parentSeatId ? 'member' : 'leader', scope)
+      await installSeatTeamReview(this, agent, {
+        sessionId: seat.currentSessionId,
+        runId: seat.runId,
+        roleId: seat.roleId,
+        locale: run.locale ?? 'zh',
+        active,
+      }, scope)
       if (!seat.parentSeatId) {
         installAddMember(this, scope, agent, run)
         installRetryReminder(scope, agent, () => {
@@ -1086,6 +1116,7 @@ export class TeamRuntime {
             run.locale === 'en'
               ? 'Match role-team:RUN/SEAT by stable seat ID. Clarify unclear, absent or foreign @names. /all or @Everyone means all active seats. Mentions and board entries alone send nothing. Team members share the same workspace and host-configured tools and MCP servers; leaders follow the active <team-leader-policy>. Do your part. When delivering your final result to your direct parent, put the complete report in your final reply and stop—the host delivers it to your direct parent automatically, so do not also send_message them. Use send_message only for immediate action: assignments, peer handoffs, blocker decisions, or agreed sample/milestone approvals (use exact addresses, lead for leader). Hand off only to the next actor without copying parent or lead, and keep your closing note brief after a peer handoff. Never wake a stopped seat just to acknowledge. Relay user changes immediately to all affected seats, even those needing to resume. Never interrupt normal progress. Use interrupt_agent on one affected descendant only when the user stops or redirects its current work, or it is clearly off track or stuck. Send revised instructions directly with send_message.'
               : 'role-team:团队ID/席位ID 按花名册稳定 ID 匹配。@名 重名、缺席或跨队先澄清。/all 或 @全体成员 指全体活跃席位。标签与板项不投递。团队成员共享同一工作目录及宿主已配置的工具与 MCP 服务；队长遵循当前 <team-leader-policy> 协作策略。承担本职；向直接上级交付最终结果时，直接把完整终稿作为本轮最终回复并停工，宿主会自动送达直接上级，勿再额外用 send_message 重复发送。仅需对方立即行动时才用 send_message 按准确 address 派单、同级交接、遇阻裁决或约定的校样/阶段审批（队长用 lead）。同级交接只发给接棒者、本轮不抄送上级或队长，交接后收尾回复保持简短。勿用“收到”“谢谢”唤醒已停工席位。用户改令立即通知每位受影响成员，包括需复工者。正常推进严禁打断；仅当用户叫停、改向使在途工作作废，或成员明显跑偏、卡死时，用 interrupt_agent 停止单个受影响下属，直接用 send_message 发送新指令。',
+            dispatchDeliveryRule[run.locale ?? 'zh'],
             run.locale === 'en'
               ? 'Send scheduling requests to lead. Only the leader manages schedules. Before creating one, confirm time, zone, frequency and exact instructions explicitly with the user. On delivery execute the confirmed work and delegate as needed without rescheduling it.'
               : '定时或延时需求交队长。仅队长管理定时任务，创建前须就时间、时区、频率和具体指令获用户明确确认。定时投递后执行已确认的任务，按需委派，不得据此再次排程。',

@@ -1,3 +1,4 @@
+import { federationMethods } from './federation-rpc.js'
 import { BRIEF_RAW_LIMIT } from './brief-length.js'
 import { bilingual } from './role-diff.js'
 import { z } from 'zod'
@@ -16,7 +17,7 @@ import {
   hash,
 } from './index.js'
 
-import { scheduleDraft, scheduleChange, scheduleHistory, scheduleRow } from './schedules.js'
+import { scheduleScope, scheduleDraft, scheduleChange, scheduleHistory, scheduleRow } from './schedules.js'
 
 const id = z.string().min(1).max(256)
 const workspaceCwd = z.string().min(1)
@@ -34,6 +35,14 @@ const updateInfo = z.strictObject({
 })
 export type UpdateInfo = z.infer<typeof updateInfo>
 export const runtimeMethods = {
+  ...federationMethods,
+  browseDirectories: [
+    z.strictObject({ path: z.string().max(4096).optional() }),
+    z.strictObject({
+      current: z.string(), parent: z.string().nullable(), workspaces: z.array(z.string()),
+      directories: z.array(z.strictObject({ name: z.string(), path: z.string() })),
+    }),
+  ],
   checkUpdate: [z.strictObject({ force: z.boolean().optional(), statusOnly: z.boolean().optional() }), updateInfo],
   createRole: [z.strictObject({
     name: title,
@@ -61,16 +70,21 @@ export const runtimeMethods = {
   ],
   listTeams: [
     z.strictObject({ includeMemberCounts: z.boolean().optional() }),
-    z.array(indexRecords.team_runs.extend({ memberCount: z.int().nonnegative().optional(), memberSessionIds: z.array(id).optional() })),
+    z.array(indexRecords.team_runs.extend({
+      engine: z.enum(['native-tree-v1', 'federated-roots-v1']).optional(),
+      memberCount: z.int().nonnegative().optional(),
+      memberSessionIds: z.array(id).optional(),
+      hiddenSessionIds: z.array(id).optional(),
+    })),
   ],
   teamSchedules: [run, z.array(scheduleRow)],
-  createTeamSchedule: [scheduleDraft.extend({ runId: id }), scheduleRow],
+  createTeamSchedule: [scheduleDraft.extend({ runId: id, scope: scheduleScope.optional(), ownerSeatId: id.optional() }), scheduleRow],
   changeTeamSchedule: [scheduleChange.extend({ runId: id }), z.boolean()],
   teamScheduleHistory: [run.extend({ id, before: id.optional() }), scheduleHistory],
   updateLeaderPolicy: [run.extend({ policy: validLeaderPolicy }), indexRecords.team_runs],
   getTeamBrief: [run, teamBrief.nullable()],
   saveTeamBrief: [run.extend({ text: z.string().max(BRIEF_RAW_LIMIT, `Team brief exceeds ${BRIEF_RAW_LIMIT} raw characters. Keep long logs in a workspace file and link to it.`), expectedHash: hash.nullable() }), briefSaveResult],
-  getTeam: [run, team.extend({ capabilities: z.strictObject({ schedules: z.boolean() }).optional(), formalSessionIds: z.array(id).optional() })],
+  getTeam: [run, team.extend({ engine: z.enum(['native-tree-v1', 'federated-roots-v1']).optional(), capabilities: z.strictObject({ schedules: z.boolean() }).optional(), formalSessionIds: z.array(id).optional() })],
   trainingReviewTeams: [z.strictObject({ sessionId: id }), z.array(z.strictObject({
     runId: id, title: z.string(), status: z.enum(['active', 'archived']), memberCount: z.int().nonnegative(),
     includesRole: z.boolean(), memberNames: z.array(z.string()),
@@ -79,6 +93,8 @@ export const runtimeMethods = {
     z.strictObject({ sessionId: id }),
     z.strictObject({
       runId: id,
+      scope: z.enum(['team', 'neighborhood']).optional(),
+      parentSessionId: id.nullable().optional(),
       members: z.array(z.strictObject({ seatId: id, name: z.string(), address: z.string(), duty: z.string(), leader: z.boolean() })),
     }).nullable(),
   ],
@@ -91,6 +107,13 @@ export const runtimeMethods = {
     z.strictObject({ name: indexRecords.team_seats.shape.displayName.nullable(), fromParent: z.boolean().optional() }).nullable(),
   ],
   renameTeam: [run.extend({ title }), indexRecords.team_runs],
+  interruptTeam: [
+    run,
+    z.strictObject({
+      interruptedSeatIds: z.array(id),
+      interruptedCount: z.int().nonnegative(),
+    }),
+  ],
   teamArchiveImpact: [run, z.int().nonnegative()],
   archiveTeam: [run.extend({ expectedActiveSchedules: z.int().nonnegative().optional() }), indexRecords.team_runs],
   deleteTeam: [run, z.boolean()],

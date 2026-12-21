@@ -4,7 +4,8 @@ import type { ContextMessageNode } from '@deepseek-ai/dsh-client-ui-conversation
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { extractMarkdownPlainText, IconChevronDownOutlineRegular, MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react'
-import { foldTurnReports, teamMessage, type Message, type ReportMessage } from './team-report-folding.js'
+import { foldTurnReports, teamMessage, teamMessagePreviewMarkdown, type Message, type ReportMessage } from './team-report-folding.js'
+import { isSilentTeamNotice } from '../../shared/message-taxonomy.js'
 import type { Ui } from '../ui.js'
 
 export { teamMessage } from './team-report-folding.js'
@@ -64,7 +65,7 @@ export function TeamMessageCard({ message, name, time, t, fromParent = false }: 
   const date = new Date(time)
   const title = t('messageFrom').replace('{name}', () => name)
   const status = message.status && Object.hasOwn(statusLabels, message.status) ? statusLabels[message.status] : undefined
-  const markdown = fromParent ? '' : message.parts.flatMap(part => 'text' in part ? [part.text] : []).join('\n')
+  const markdown = fromParent ? '' : teamMessagePreviewMarkdown(message)
   const summary = useMemo(() => fromParent ? '' : extractMarkdownPlainText(markdown, { mode: 'first-line' }), [fromParent, markdown])
   const alert = message.settled && message.status && message.status !== 'completed'
   return <section className="rt-team-trigger" data-turn-trigger data-alert={alert || undefined} data-status={message.status}>
@@ -77,11 +78,6 @@ export function TeamMessageCard({ message, name, time, t, fromParent = false }: 
     {open && <ReportBody clamp={fromParent} id={id} message={message} t={t} />}
     {message.closingNote && <ClosingNote message={message.closingNote} t={t} />}
   </section>
-}
-
-function isSilentHostNotice(source: unknown): boolean {
-  if (!source || typeof source !== 'object' || !('kind' in source)) return false
-  return source.kind === 'team-brief-reminder' || source.kind === 'team-brief' || source.kind === 'team-policy' || source.kind === 'team-roster'
 }
 
 // Native turn sources return stable immutable arrays. All seats reading the same
@@ -147,7 +143,7 @@ export function registerTeamTrigger(ctx: Context, call: Ui['call'], t: Text) {
     const { node, useChat, sessionId } = props
     const { contexts, reports } = useTurnReports(useChat, node.data.turn)
     return <>{contexts.filter(row => inProcess(row.seq, props)).map(row => {
-      if (isSilentHostNotice(row.source)) return null
+      if (isSilentTeamNotice(row.source)) return null
       const report = reports.get(row.seq)
       return report && !report.consumed && <Report key={row.seq} message={report.message} sessionId={sessionId} time={row.time} fallback={null} />
     })}</>
@@ -181,7 +177,7 @@ export function registerTeamTrigger(ctx: Context, call: Ui['call'], t: Text) {
   for (const key of ['turn-trigger', 'context'] as const) {
     register(key, (props, native) => {
       const { data } = props.node
-      if (isSilentHostNotice(data.source)) return null
+      if (isSilentTeamNotice(data.source)) return null
       const location = props.node.location
       const turn = location?.kind === 'turn' || location?.kind === 'step' ? location.turn?.turn : undefined
       return turn === undefined ? reportRow(props, native, teamMessage(data)) : <TurnRow props={props} native={native} turn={turn} />

@@ -18,15 +18,15 @@ import {
 import type { TeamRuntime } from './index.js'
 
 // Agent executors share a flat schema. The scheduler RPC keeps its native timing union.
-const timingFields = {
+export const timingFields = {
   kind: z.enum(['after', 'at', 'daily', 'weekly', 'cron', 'every', 'rrule']),
   after_seconds: z.number().optional(), at: z.string().optional(),
   time: z.string().optional(), time_zone: z.string().optional(),
   weekdays: z.array(z.number()).optional(), expression: z.string().optional(),
   every_seconds: z.number().optional(), rrule: z.string().optional(),
 }
-const toolTiming = z.strictObject(timingFields)
-function scheduleTiming(input: Partial<z.infer<typeof toolTiming>>) {
+export const toolTiming = z.strictObject(timingFields)
+export function scheduleTiming(input: Partial<z.infer<typeof toolTiming>>) {
   const { kind, ...fields } = input
   if (kind === 'daily' || kind === 'weekly' || kind === 'cron') return { kind, [kind]: fields }
   if (!kind && !Object.keys(fields).length) return undefined
@@ -238,13 +238,13 @@ export class TeamSchedules {
     add(
       'team_schedule_create',
       'After explicit user confirmation of time, frequency and instructions, schedule delivery to this team leader.',
-      scheduleDraft.omit({ timing: true }).extend(timingFields),
+      scheduleDraft.omit({ reportToParent: true, timing: true }).extend(timingFields),
       ({ title, prompt, ...fields }) => this.create({ runId, ...scheduleDraft.parse({ title, prompt, timing: scheduleTiming(fields) }) }),
     )
     add(
       'team_schedule_change',
       'Manage one task from team_schedule_list using its latest updatedAt as expectedUpdatedAt.',
-      scheduleChange.omit({ timing: true, expectedUpdatedAt: true }).extend({
+      scheduleChange.omit({ reportToParent: true, timing: true, expectedUpdatedAt: true }).extend({
         ...toolTiming.partial().shape, expectedUpdatedAt: z.string().optional(),
       }),
       ({ id, action, title, prompt, expectedUpdatedAt, ...fields }) => this.change({

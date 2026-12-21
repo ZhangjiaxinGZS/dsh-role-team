@@ -37,6 +37,8 @@ import { TeamSetup } from '../src/client/team-setup/TeamSetup.js'
 import { formatCopyTeamTitle } from '../src/client/team-setup/copy-lineup.js'
 import * as briefLength from '../src/shared/brief-length.js'
 import { roleMeta } from '../src/shared/index.js'
+import { policyEditorTemplates } from '../src/shared/policy-editor-templates.js'
+import { runtimeMethods } from '../src/shared/runtime.js'
 import { parseMarkdown, serializeMarkdown } from '../src/shared/markdown.js'
 import type { SessionListState, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 // The browser supplies the shared menu. Exercise the catalog and selection callbacks here.
@@ -740,7 +742,7 @@ function trainingStatus(ui: Ui) {
   })
 }
 
-it('shows native activity for library roles and acknowledges only the open training', async () => {
+it('shows native activity for library roles and clears unread across the open role trainings', async () => {
   const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true)
   const rows = [
     { roleId: 'writer', sessionId: 'writing', trainingId: '1' },
@@ -771,9 +773,7 @@ it('shows native activity for library roles and acknowledges only the open train
   update('latest', { completionUnread: true })
   fireEvent.click(button)
   await screen.findByText('stream:latest')
-  expect(dot.getByRole('img', { name: en.ui.seatUnread })).toBeTruthy()
-  update('older', {})
-  expect(dot.queryByRole('img')).toBeNull()
+  await waitFor(() => expect(dot.queryByRole('img')).toBeNull())
   expect(call.mock.calls.filter(([method]) => method === 'listTrainings')).toHaveLength(1)
   focus.mockRestore()
 })
@@ -1335,16 +1335,20 @@ it('restores the last role, role view, page and team after leaving the panel', a
 it('routes preview gestures to the originating session before native actions run', async () => {
   const { ui } = harness(vi.fn())
   const activate = vi.fn()
+  const openFile = vi.fn()
   const leave = vi.fn()
   const observed: string[] = []
   const child = sessionTarget('member-session', 'lead-session')
-  ui.preview = { activate, leave, setDefault: () => () => {}, subscribe: () => () => {},
+  ui.preview = { activate, openFile, leave, setDefault: () => () => {}, subscribe: () => () => {},
     state: () => 'closed', shortcut: () => undefined, toggle: vi.fn() }
   ui.chat = () => (
     <div data-chat-flow="">
       <button>Ordinary control</button>
       <a href="https://example.org" onContextMenu={() => observed.push(targetId(activate.mock.lastCall![0]))}>URL</a>
       <button tabIndex={0} onClick={() => observed.push(targetId(activate.mock.lastCall![0]))}>File</button>
+      <button type="button" className="_xyz_fileMention _xyz_fileLink" title="docs/spec.md"
+        onClick={() => observed.push('md:' + targetId(activate.mock.lastCall![0]))}>MarkdownFile</button>
+      <a href="file:///Users/zjx/project/seo-digicam-spec.md#L12-L20">LocalFileUrl</a>
     </div>
   )
   const view = render(<Client.Provider value={ui}><SessionPane target={child} /></Client.Provider>)
@@ -1352,9 +1356,12 @@ it('routes preview gestures to the originating session before native actions run
   expect(activate).not.toHaveBeenCalled()
   fireEvent.contextMenu(screen.getByText('URL'))
   fireEvent.click(screen.getByText('File'))
+  fireEvent.click(screen.getByText('MarkdownFile'))
   fireEvent.keyDown(screen.getByText('URL'), { key: 'F10', shiftKey: true })
-  expect(activate.mock.calls).toEqual([[child], [child], [child]])
-  expect(observed).toEqual(['member-session', 'member-session'])
+  expect(activate.mock.calls).toEqual([[child], [child], [child], [child]])
+  expect(observed).toEqual(['member-session', 'member-session', 'md:member-session'])
+  fireEvent.click(screen.getByText('LocalFileUrl'))
+  expect(openFile).toHaveBeenCalledWith(child, '/Users/zjx/project/seo-digicam-spec.md', 12)
   view.unmount()
   expect(leave).toHaveBeenCalledWith('member-session')
 })
@@ -2218,7 +2225,7 @@ it('shows schedule status and cadence, expands only overflowing prompts and conf
     const toggle = active.getByRole('button', { name: en.ui.timerExpandPrompt })
     const paragraph = document.getElementById(toggle.getAttribute('aria-controls')!)!
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
-    expect(getComputedStyle(paragraph).getPropertyValue('-webkit-line-clamp')).toBe('3')
+    expect(getComputedStyle(paragraph).getPropertyValue('-webkit-line-clamp')).toBe('2')
     fireEvent.click(toggle)
     expect(active.getByRole('button', { name: en.ui.timerCollapsePrompt }).getAttribute('aria-expanded')).toBe('true')
     expect(paragraph.textContent).toBe(prompt)
@@ -2586,7 +2593,17 @@ it('prioritizes approvals across teams and acknowledges only the member being vi
   const h = harness(vi.fn(async (method: string, input: {runId: string}) =>
     method === 'getTeam' ? teams.find(team => team.run.runId === input.runId) : method === 'listTeams' ? teams.map(team => team.run) : []))
   const snapshots = new Map(), listeners = new Set<() => void>()
-  h.ui.sessionStatus = { getSnapshot: () => snapshots, subscribe: f => { listeners.add(f); return () => { listeners.delete(f) } } }
+  const mark = vi.fn(async (sessionId: string, unread: boolean) => {
+    const prev = snapshots.get(sessionId) ?? {}
+    snapshots.set(sessionId, { ...prev, completionUnread: unread })
+    listeners.forEach(f => f())
+  })
+  h.ui.sessionStatus = {
+    getSnapshot: () => snapshots,
+    subscribe: f => { listeners.add(f); return () => { listeners.delete(f) } },
+    mark,
+    readingReady: { getSnapshot: () => true, subscribe: () => () => {} },
+  }
   const { observeCompletions } = await import('../src/client/workbench/activity.js')
   const stop = observeCompletions(h.ui.sessionStatus)
   const update = (id: string, state: object) => act(() => {
@@ -2596,6 +2613,7 @@ it('prioritizes approvals across teams and acknowledges only the member being vi
   await screen.findByRole('navigation', { name: en.ui.members })
   const row = () => within(screen.getByRole('complementary')).getByTitle('beta crew').closest('.rt-list-row')!
   const dot = () => row().querySelector('[data-status]')?.getAttribute('data-status')
+  expect(row().querySelector('.rt-activity-slot')).toBeTruthy()
   update('beta-worker', { completionUnread: true })
   expect(dot()).toBeUndefined()
   update('beta', { completionUnread: true })
@@ -2607,10 +2625,12 @@ it('prioritizes approvals across teams and acknowledges only the member being vi
   update('beta-worker', { completionUnread: true })
   fireEvent.click(screen.getByTitle('beta crew'))
   await waitFor(() => expect(dot()).toBeUndefined())
+  expect(mark).toHaveBeenCalledWith('beta-session', false)
   const worker = document.querySelector<HTMLButtonElement>('.rt-chip[data-seat="beta-worker"]')!
   expect(worker.querySelector('.rt-seat-name[data-unread]')).toBeTruthy()
   fireEvent.click(worker)
   await waitFor(() => expect(worker.querySelector('[data-unread]')).toBeNull())
+  expect(mark).toHaveBeenCalledWith('beta-worker-session', false)
   stop()
 })
 
@@ -2856,38 +2876,49 @@ it('guards drawer drafts and CAS conflicts, remembers tabs, restores focus and s
   expect(call.mock.calls.some(([m])=>m==='teamSchedules')).toBe(false)
 })
 
-it('explains each leader policy, validates custom rules, and restores the saved choice on reopen', async () => {
-  const run = { runId: 'policy', title: 'Policy', status:'active', leaderSeatId:'lead', rootSessionId:'lead-session', locale:'en',
+it.each(['zh', 'en'] as const)('saves the unedited native %s policy example and restores it on reopen', async locale => {
+  const { ui } = locale === 'zh' ? zh : en
+  const run = { runId: 'policy', title: 'Policy', status:'active', leaderSeatId:'lead', rootSessionId:'lead-session', locale,
     leaderPolicy: undefined as import('../src/shared/index.js').LeaderPolicy | undefined }
-  const call = vi.fn(async (method: string, input?: { policy: typeof run.leaderPolicy }) => {
+  const call = vi.fn(async (method: string, input?: unknown) => {
     if (method === 'listTeams') return [run]
     if (method === 'getTeam') return { run, seats:[seat('lead', null)] }
-    if (method === 'updateLeaderPolicy') { run.leaderPolicy = input!.policy; return { ...run } }
+    if (method === 'updateLeaderPolicy') {
+      run.leaderPolicy = runtimeMethods.updateLeaderPolicy[0].parse(input).policy
+      return { ...run }
+    }
     return []
   })
-  harness(call).mount(<Workbench roles={[]}/>)
-  fireEvent.click(await screen.findByTitle(en.ui.boardSettings))
-  const group = screen.getByRole('radiogroup', { name:en.ui.policyTitle })
+  const h = harness(call)
+  h.ui.t = key => ui[key]
+  h.mount(<Workbench roles={[]}/>)
+  fireEvent.click(await screen.findByTitle(ui.boardSettings))
+  const group = screen.getByRole('radiogroup', { name:ui.policyTitle })
   expect(within(group).getAllByRole('radio')).toHaveLength(3)
-  for (const hint of [en.ui.policyDelegateHint, en.ui.policyBalancedHint, en.ui.policyCustomHint]) expect(within(group).getByText(hint)).toBeTruthy()
-  const save = () => screen.getByRole<HTMLButtonElement>('button', {name:en.ui.policySave})
+  for (const hint of [ui.policyDelegateHint, ui.policyBalancedHint, ui.policyCustomHint]) expect(within(group).getByText(hint)).toBeTruthy()
+  const save = () => screen.getByRole<HTMLButtonElement>('button', {name:ui.policySave})
   expect(save().disabled).toBe(true)
-  fireEvent.click(within(group).getByRole('radio', {name:/Custom rules/}))
+  fireEvent.click(within(group).getByRole('radio', {name:new RegExp(ui.policyCustom)}))
   expect(save().disabled).toBe(true)
-  const input = screen.getByRole<HTMLTextAreaElement>('textbox', {name:en.ui.policyInstructions})
+  const input = screen.getByRole<HTMLTextAreaElement>('textbox', {name:ui.policyInstructions})
   expect(input.maxLength).toBe(1200)
-  fireEvent.click(screen.getByText(en.ui.policyFill))
-  expect(input.value).toMatch(/^If the user’s request is missing .*wait for confirmation before delegating\. Once requirements are clear, check roster duties/)
+  fireEvent.click(screen.getByText(ui.policyFill))
+  const customText = policyEditorTemplates.native[locale]
+  expect(input.value).toBe(customText)
+  expect(customText.length).toBeLessThan(input.maxLength)
+  expect(run.leaderPolicy).toBeUndefined()
   expect(screen.getByText(input.value.length + ' / 1200')).toBeTruthy()
   fireEvent.click(save())
-  await screen.findByText(en.ui.saved)
-  expect(call).toHaveBeenCalledWith('updateLeaderPolicy', {runId:run.runId, policy:{ mode:'custom', customText:input.value }})
+  await screen.findByText(ui.saved)
+  expect(call).toHaveBeenCalledWith('updateLeaderPolicy', {runId:run.runId, policy:{ mode:'custom', customText }})
   expect(save().disabled).toBe(true)
-  fireEvent.click(within(screen.getByRole('dialog')).getByLabelText(en.ui.close))
+  fireEvent.click(within(screen.getByRole('dialog')).getByLabelText(ui.close))
   run.status = 'archived'
-  fireEvent.click(screen.getByTitle(en.ui.boardSettings))
-  expect(screen.getByText(en.ui.policyArchived)).toBeTruthy()
-  expect(screen.getByRole<HTMLTextAreaElement>('textbox', {name:en.ui.policyInstructions}).disabled).toBe(true)
+  fireEvent.click(screen.getByTitle(ui.boardSettings))
+  expect(screen.getByText(ui.policyArchived)).toBeTruthy()
+  const reopened = screen.getByRole<HTMLTextAreaElement>('textbox', {name:ui.policyInstructions})
+  expect(reopened.value).toBe(customText)
+  expect(reopened.disabled).toBe(true)
   expect(save().disabled).toBe(true)
 })
 
@@ -3257,7 +3288,7 @@ it('copies the chosen profile upgrade command and clears its feedback when the m
   } finally { vi.useRealTimers() }
 })
 
-it('offers team review chips only in coaching inputs and replays them distinctly from session references', async () => {
+it('offers team review chips in coaching and team workbench inputs while excluding ordinary sessions', async () => {
   const { reviewTeamSource, reviewRule, registerReviewMentions } = await import('../src/client/roles/ReviewMentions.js')
   const title = 'Ops [QA] \\ A dsh-session: migration'
   const call = vi.fn().mockResolvedValue([{ runId: 'run-1', title, status: 'archived', includesRole: true, memberCount: 2, memberNames: ['Writer', 'Ops'] }])
@@ -3265,12 +3296,22 @@ it('offers team review chips only in coaching inputs and replays them distinctly
   const source = reviewTeamSource(call as Ui['call'], t)
   const session = { sessionId: 'rt-training-fixture' as SessionReference['sessionId'] }
   const req = { signal: new AbortController().signal, query: 'writer', position: 'inline' as const, drilled: false }
-  for (const id of ['rt-root-x', 'rt-child-x', 'ordinary']) expect(await source.candidates({ sessionId: id as typeof session.sessionId }, req)).toEqual([])
+  expect(await source.candidates({ sessionId: 'ordinary' as typeof session.sessionId }, req)).toEqual([])
   expect(call).not.toHaveBeenCalled()
+  for (const id of ['rt-root-x', 'rt-child-x', 'rt-training-fixture']) {
+    const [candidate] = await source.candidates({ sessionId: id as typeof session.sessionId }, req)
+    expect(candidate).toMatchObject({ section: 'Teams', name: title })
+  }
   const [row] = await source.candidates(session, req)
   expect(row).toMatchObject({ section: 'Teams', description: '2 members · Includes this role · All seats read-only · Archived · Writer, Ops' })
   const picked = await source.onPick({ candidate: row, session, action: 'pick', via: 'menu', position: 'inline', span: { start: 0, end: 1, draftRev: 2 } })
   expect(picked).toMatchObject({ insert: { source: 'role-team-review', label: 'Team · ' + title, ref: row.value } })
+  const pickedTeam = await source.onPick({
+    candidate: row,
+    session: { sessionId: 'rt-root-x' as SessionReference['sessionId'] },
+    action: 'pick', via: 'menu', position: 'inline', span: { start: 0, end: 1, draftRev: 2 },
+  })
+  expect(pickedTeam).toMatchObject({ insert: { source: 'role-team-review', label: 'Team · ' + title, ref: row.value } })
   const raw = await source.codec!.serialize(row.value!, req.signal)
   for (const other of ['@[peer](role-team:run-1/seat)', '@[chat](dsh-session:ABC)', '@[file](file:path)'])
     expect(reviewRule.match(other, 0, { read: () => undefined })).toBeUndefined()
@@ -3282,6 +3323,8 @@ it('offers team review chips only in coaching inputs and replays them distinctly
     slots: { inject: (_: string, fn: () => void) => fn(), register } } as unknown as Context, call as Ui['call'], t)
   const Chip = register.mock.calls[0][1]
   const view = render(<Chip node={match} raw={raw} {...session} />)
+  expect(view.container.querySelector('.rt-team-mention')?.textContent).toBe('Team · ' + title)
+  view.rerender(<Chip node={match} raw={raw} sessionId="rt-root-x" />)
   expect(view.container.querySelector('.rt-team-mention')?.textContent).toBe('Team · ' + title)
   view.rerender(<Chip node={match} raw={raw} sessionId="ordinary" />)
   expect(view.container.textContent).toBe(raw)
@@ -4147,9 +4190,9 @@ it.each(['en', 'zh'] as const)('prefills a localized team chip and a complete ro
   expect(nextReviewMention(draft.prefix + sentRef + draft.suffix, 0)).toMatchObject({ label: title, runId, start: span.start })
   expect(text.split('\n')).toEqual([expect.stringMatching(/\S/), '', expect.stringMatching(/\S/)])
   const requirements = language === 'zh'
-    ? ['全队背景', '队长及相关成员', '只沉淀本角色', '不归入他人职责或经验', '具体案例、一次性项目名或临时路径',
+    ? ['全队背景', '仅授权读取引用时该席位对应代次', '另行引用相应席位或整队', '只沉淀本角色', '不归入他人职责或经验', '具体案例、一次性项目名或临时路径',
       '一次 update_role', '判断标准与协作方式', '没有就跳过', '为何无需更新']
-    : ['team context', 'lead and relevant teammates', 'only this role’s', 'others’ duties and lessons',
+    : ['team context', 'only to its session at the referenced generation', 'reference those seats or the whole team', 'only this role’s', 'others’ duties and lessons',
       'specific cases, one-off project names and temporary paths', 'one update_role call', 'decision criteria',
       'Skip it if none', 'why none was needed']
   for (const term of [seatId, 'inspect_team_overview', 'read_team_transcript', 'generation', 'update_role', 'summary',

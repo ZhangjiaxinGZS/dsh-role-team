@@ -25,13 +25,20 @@ import type en from '../../locales/en-US.json'
 
 export type Labels = keyof typeof en.ui
 export type Seat = IndexRecord<'team_seats'>
-export type Run = IndexRecord<'team_runs'>
+export type Run = IndexRecord<'team_runs'> & {
+  engine?: 'native-tree-v1' | 'federated-roots-v1'
+  memberCount?: number
+  memberSessionIds?: string[]
+  hiddenSessionIds?: string[]
+}
 export type Training = IndexRecord<'training_sessions'>
-export type Team = { run: Run; seats: Seat[]; formalSessionIds?: string[]; capabilities?: { schedules: boolean } }
+export type Team = { engine?: 'native-tree-v1' | 'federated-roots-v1'; run: Run; seats: Seat[]; formalSessionIds?: string[]; capabilities?: { schedules: boolean } }
+export type FederatedTeamDetail = Awaited<ReturnType<RoleTeamRpc['getFederatedTeam']>>
 export type SessionTarget = Parameters<ISessions['retain']>[0]
 export type PreviewState = 'unavailable' | 'closed' | 'open'
 export interface WorkspacePreview {
   activate(target: SessionTarget): void
+  openFile?(target: SessionTarget, path: string, line?: number): void
   leave(id: string): void
   setDefault(target: SessionTarget): () => void
   subscribe(listener: () => void): () => void
@@ -40,6 +47,8 @@ export interface WorkspacePreview {
   toggle(): void
 }
 export interface Ui {
+  cache?: Map<string, unknown>
+  sessions?: import('./workbench/session-cache.js').WorkspaceSessions
   language?: 'zh' | 'en'
   call<K extends keyof RoleTeamRpc>(
     method: K,
@@ -51,7 +60,8 @@ export interface Ui {
   retain(target: SessionTarget): SessionReference
   sessionList: ISessions['list']
   SessionProvider: SessionProviderComponent
-  sessionStatus?: Pick<import('@deepseek-ai/dsh-client-ui-session-status/client').UiSessionStatus, 'subscribe' | 'getSnapshot'>
+  sessionStatus?: Pick<import('@deepseek-ai/dsh-client-ui-session-status/client').UiSessionStatus, 'subscribe' | 'getSnapshot'> &
+    Partial<Pick<import('@deepseek-ai/dsh-client-ui-session-status/client').UiSessionStatus, 'mark' | 'readingReady'>>
   pluginUpdate?: ReturnType<typeof import('./plugin-update.js').createPluginUpdate>
   preview?: WorkspacePreview
   chat(): ReactNode
@@ -62,7 +72,7 @@ export interface Ui {
   permissions?: {
     list(): Promise<{ options: { value: string; name: string }[]; defaultPreset: string } | null>
   }
-  pick?: () => Promise<string | null>
+  pick?: () => Promise<string | null | undefined>
   settings?: {
     read(): Promise<{ revision: number; writable: boolean }>
     write(path: string, revision: number): Promise<void>
@@ -75,8 +85,36 @@ export function useUi() {
   if (!ctx) throw new Error('Missing role team client')
   return ctx
 }
-export function unwrap<T>(r: RemoteResult<T>): T {
-  if (!r.ok) throw new Error(r.error.message)
+export const topologyConflictCode = 'TOPOLOGY_REVISION_CONFLICT'
+export function isTopologyConflict(error: unknown) {
+  // unwrap preserves the remote code on cause even when the message is localized.
+  const cause = error instanceof Error ? error.cause : undefined
+  return (error instanceof Error && error.message === topologyConflictCode) ||
+    [error, cause].some(e => e && typeof e === 'object' && 'code' in e && e.code === topologyConflictCode)
+}
+
+export function teamError(t: Ui['t'], code?: string, details?: unknown): string | undefined {
+  if (code === topologyConflictCode) return t('orgTreeRevisionConflict')
+  if (code === 'BRIEF_TARGET_MUST_HAVE_REPORTS') return t('orgTreeLeafBriefReject')
+  if (code === 'ADDRESS_UNAVAILABLE') return t('teamAddressUnavailable')
+  if (code === 'TEAM_BUSY_REORG_BLOCKED') {
+    const names = details && typeof details === 'object' && 'blockingSeatNames' in details && details.blockingSeatNames
+    const list = Array.isArray(names) ? names.filter(n => typeof n === 'string' && n.trim()) : []
+    return list.length ? t('orgTreeBusyBanner').replace('{names}', () => list.join(t('liveTreeNameSeparator'))) : t('liveTreeBusyNotice')
+  }
+  if (code === 'BRIEF_CONFLICT' || code === 'BRIEF_TARGET_OCCUPIED') {
+    const parts = [t(code === 'BRIEF_CONFLICT' ? 'briefConflict' : 'briefTargetOccupied')]
+    for (const key of ['source', 'target'] as const) {
+      const item = details && typeof details === 'object' && Reflect.get(details, key)
+      if (typeof item?.preview === 'string' && item.preview.trim())
+        parts.push(t(key === 'source' ? 'briefSourcePreview' : 'briefTargetPreview') + ' · ' + item.preview)
+    }
+    return parts.join(' — ')
+  }
+}
+
+export function unwrap<T>(r: RemoteResult<T>, t?: Ui['t']): T {
+  if (!r.ok) throw new Error((t && teamError(t, r.error.code, r.error.details)) ?? r.error.message, { cause: r.error })
   return r.value
 }
 export function useAction() {
@@ -100,12 +138,17 @@ export function useAction() {
   return { busy, error, run, clear: () => setError('') }
 }
 /** Keep only results for the visible identity. Overlapping refreshes cannot publish stale data. */
-export function useLoad<T>(key: string, read: () => Promise<T>, interval = 0, revision?: string) {
+export function useLoad<T>(key: string, read: () => Promise<T>, interval = 0, revision?: string, cacheKey?: string) {
+  const sharedCache = useContext(Client)?.cache
+  const cache = cacheKey && key ? sharedCache : undefined
+  type LoadState = { key: string; data?: T; error?: string }
+  const cached = (): LoadState | undefined => cacheKey && cache?.has(cacheKey)
+    ? { key, data: cache.get(cacheKey) as T } : undefined
   const reader = useRef(read)
   reader.current = read
   const sequence = useRef(0),
     [version, setVersion] = useState(0)
-  const [state, setState] = useState<{ key: string; data?: T; error?: string }>({ key: '' })
+  const [state, setState] = useState<LoadState>(() => cached() ?? { key: '' })
   useEffect(() => {
     let alive = true,
       pending = false
@@ -115,12 +158,15 @@ export function useLoad<T>(key: string, read: () => Promise<T>, interval = 0, re
       pending = true
       try {
         const data = await reader.current()
-        if (alive && seq === sequence.current) setState({ key, data })
+        if (alive && seq === sequence.current) {
+          if (cacheKey) cache?.set(cacheKey, data)
+          setState({ key, data })
+        }
       } catch (e) {
         if (alive && seq === sequence.current)
           setState((last) => ({
             key,
-            data: last.key === key ? last.data : undefined,
+            data: last.key === key ? last.data : cached()?.data,
             error: String(e instanceof Error ? e.message : e),
           }))
       } finally {
@@ -137,9 +183,9 @@ export function useLoad<T>(key: string, read: () => Promise<T>, interval = 0, re
       alive = false
       window.clearInterval(timer)
     }
-  }, [key, interval, version, revision])
+  }, [key, interval, version, revision, cache, cacheKey])
   return {
-    ...(state.key === key ? state : {}),
+    ...(state.key === key ? state : cached() ?? {}),
     refresh: useCallback(() => setVersion((v) => v + 1), []),
   }
 }
@@ -194,10 +240,61 @@ export function Modal({
     </NativeModal>
   )
 }
-type MenuAction = 'deleteRole' | 'renameTeam' | 'copyTeamLineup' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
+function StopIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <rect x="5.5" y="5.5" width="5" height="5" rx="0.9" fill="currentColor" />
+    </svg>
+  )
+}
+export function StopTeamModal({
+  runId,
+  teamName,
+  close,
+  onStopped,
+}: {
+  runId: string
+  teamName?: string
+  close: () => void
+  onStopped?: (result: { interruptedSeatIds: string[]; interruptedCount: number }) => void
+}) {
+  const { call, t } = useUi()
+  const action = useAction()
+  const hint = teamName
+    ? t('stopTeamConfirmHint').replace('{name}', () => teamName)
+    : t('stopTeamConfirmHintFallback')
+  return (
+    <Modal title={t('stopTeamConfirmTitle')} close={close} locked={action.busy}>
+      <p>{hint}</p>
+      <Notice>{action.error}</Notice>
+      <footer>
+        <button type="button" data-modal-autofocus disabled={action.busy} onClick={close}>
+          {t('cancel')}
+        </button>
+        <button
+          type="button"
+          className="rt-destructive"
+          disabled={action.busy}
+          onClick={() =>
+            action.run(async () => {
+              const result = await call('interruptTeam', { runId })
+              close()
+              onStopped?.(result)
+            })
+          }
+        >
+          {t('stopTeam')}
+        </button>
+      </footer>
+    </Modal>
+  )
+}
+type MenuAction = 'deleteRole' | 'renameTeam' | 'copyTeamLineup' | 'stopTeam' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
 const actionIcons = {
   renameTeam: IconEditOutlineRegular,
   copyTeamLineup: IconCopyOutlineRegular,
+  stopTeam: StopIcon,
   deleteRole: IconTrashOutlineRegular,
   deleteTeam: IconTrashOutlineRegular,
   archiveTeam: IconArchiveOutlineRegular,
@@ -243,7 +340,7 @@ export function MoreMenu({
           id,
           label: t(id),
           icon: <Icon size={16} />,
-          danger: id === 'deleteRole' || id === 'deleteTeam' || id === 'deleteMemory',
+          danger: id === 'stopTeam' || id === 'deleteRole' || id === 'deleteTeam' || id === 'deleteMemory',
         }
       })}
       onClose={() => setOpen(false)}
@@ -259,9 +356,40 @@ export function MoreMenu({
     setOpen({ x: e.clientX, y: e.clientY })
   }}>{children}{menu}</div>
 }
+function DirectoryPickerModal({ initial, select, close }: {
+  initial: string
+  select: (path: string) => void
+  close: () => void
+}) {
+  const { t, call } = useUi()
+  const [path, setPath] = useState(initial)
+  const { data, error } = useLoad(path, () => call('browseDirectories', { path }))
+  return <Modal title={t('browseDirTitle')} close={close}>
+    <div className="rt-directory-picker">
+      <Notice>{error}</Notice>
+      {!data && !error && <p role="status">{t('loading')}</p>}
+      {data && <>
+        {data.workspaces.length > 0 && <fieldset className="rt-directory-workspaces">
+          <legend>{t('browseDirWorkspaces')}</legend>
+          {data.workspaces.map(ws => <button key={ws} type="button" onClick={() => setPath(ws)}>{ws}</button>)}
+        </fieldset>}
+        <div className="rt-directory-current">
+          <button type="button" disabled={!data.parent} onClick={() => data.parent && setPath(data.parent)}>{t('browseDirUp')}</button>
+          <span>{data.current}</span>
+        </div>
+        <div className="rt-directory-list">
+          {data.directories.map(dir => <button type="button" key={dir.path} onClick={() => setPath(dir.path)}>{dir.name}</button>)}
+          {!data.directories.length && <small>{t('browseDirEmpty')}</small>}
+        </div>
+        <button type="button" onClick={() => select(data.current)}>{t('browseDirSelectHere')}</button>
+      </>}
+    </div>
+  </Modal>
+}
 export function PathInput({ value, onChange }: { value: string; onChange: (path: string) => void }) {
-  const { t, pick } = useUi(),
-    a = useAction()
+  const { t, pick } = useUi()
+  const a = useAction()
+  const [browsing, setBrowsing] = useState(false)
   return (
     <>
       <label>
@@ -273,23 +401,19 @@ export function PathInput({ value, onChange }: { value: string; onChange: (path:
             onChange={(e) => onChange(e.target.value)}
             placeholder="/workspace/project"
           />
-          {pick && (
-            <button
-              type="button"
-              disabled={a.busy}
-              onClick={() =>
-                a.run(async () => {
-                  const path = await pick()
-                  if (path) onChange(path)
-                })
-              }
-            >
-              {t('browse')}
-            </button>
-          )}
+          <button type="button" disabled={a.busy} onClick={() => {
+            void a.run(async () => {
+              const path = await pick?.()
+              if (path === undefined) setBrowsing(true)
+              else if (path) onChange(path)
+            })
+          }}>{t('browse')}</button>
         </span>
       </label>
-      <small>{t('dirHint')}</small>
+      {browsing && <DirectoryPickerModal initial={value} close={() => setBrowsing(false)} select={path => {
+        onChange(path)
+        setBrowsing(false)
+      }} />}
       <Notice>{a.error}</Notice>
     </>
   )

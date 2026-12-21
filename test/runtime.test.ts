@@ -804,6 +804,9 @@ it('only deletes archived team indexes and resumes interrupted deletion without 
   expect(service.index.generations.list().map(g => g.seatId)).toEqual([b.run.leaderSeatId])
   expect(await service.getTeam({ runId: b.run.runId })).toEqual(remaining)
   expect(await service.readDocument({ roleId })).toEqual(file)
+  expect(await ctx.sessionPersistence.stat(a.run.rootSessionId as SessionId)).toBeUndefined()
+  expect(await ctx.sessionPersistence.stat(child.currentSessionId as SessionId)).toBeUndefined()
+  expect(await ctx.sessionPersistence.stat(b.run.rootSessionId as SessionId)).toBeDefined()
 })
 it('archives a child, transfers open tasks, preserves audit history and serializes resets', async () => {
   const a = await newTeam('A')
@@ -2638,7 +2641,7 @@ it.each(['en', 'zh'] as const)('delivers the %s collaboration contract and allow
   expect(skill).toHaveBeenCalledOnce()
 })
 
-it.each(['en', 'zh'] as const)('keeps sample review in the %s delegation policy and custom text intact', async locale => {
+it.each(['en', 'zh'] as const)('keeps sample acceptance checks in the %s delegation policy and custom text intact', async locale => {
   const { run } = await newTeam('Policies')
   const notice = (leaderPolicy: NonNullable<typeof run.leaderPolicy>) =>
     policyNotice({ ...run, locale, leaderPolicy }, null)!.content
@@ -2648,27 +2651,28 @@ it.each(['en', 'zh'] as const)('keeps sample review in the %s delegation policy 
     : ['写明目标', '自主选择探索方向、工具和验证步骤', '质疑关键假设', '补齐缺口或限定结论']
   for (const phrase of professionalChecks) expect(delegate).toContain(phrase)
   const rules = locale === 'en'
-    ? ['distinct scope, deliverable format and location', 'verifiable acceptance criteria', 'review a sample or first milestone',
-      'against the goal and brief', 'irreversible external actions, material disagreements on criteria or an explicitly requested preview',
-      'cross-member dependencies', 'spot-check the original artifact or data', 'Answer directly or execute yourself only',
-      'Your top priority is to delegate specialist or execution work to matching roster members rather than doing hands-on execution yourself',
-      'teammates share the same workspace and host-configured tools and MCP servers',
-      'Treat second-person task lists or external guides sent to the leader',
+    ? ['distinct scope, deliverable format and location', 'verifiable acceptance criteria', 'Check a sample or first milestone',
+      'against the goal and brief', 'irreversible external actions, major criteria disputes or a requested preview',
+      'Check handoffs', 'deliverables and originals you own and can access', 'quick facts and one-step confirmations',
+      'Delegate specialist work to matching members first',
+      'Share a workspace, host tools and MCP servers',
+      'Treat second-person instructions as team work unless personal execution is requested',
       'sets or changes team-wide limits or acceptance criteria', 'the main goal or stage shifts', 'a key sample is approved',
       'refresh the current stage and stale progress while keeping goals, rules and decisions that still apply', 'Refresh a stale brief before the next parallel batch',
-      'work with no matching roster role, or when the user explicitly asks the leader to do it personally']
+      'Handle simple one-step work with no matching specialist yourself', 'Honor explicit requests to execute personally']
     : ['各自负责的范围、交付形式与位置', '可核对的验收标准', '先交小样或首阶段产物', '对照目标和简报验收',
-      '不可逆外部动作、重大口径分歧或用户明确要求先审样', '跨成员依赖', '亲查相关原件或原始数据', '直接答复或亲自动手',
-      '第一优先级是将花名册中已有对应职责的专项或执行工作委派给对应成员，默认不替代专责成员亲自下场执行',
-      '成员与你共享同一工作目录及宿主已配置的工具与 MCP 服务',
-      '用户发给队长的步骤清单或外部指南中的第二人称',
+      '不可逆外部动作、重大口径分歧或用户明确要求先审样', '跨成员依赖', '仅对自己负责且能访问的交付物和原件', '事实快问和单步确认',
+      '优先把专项工作交给匹配成员，默认不替代专责成员亲自下场执行',
+      '共享同一工作目录及宿主工具与 MCP 服务',
+      '用户发给队长的步骤清单或外部指南里的“你去做”默认由团队协作完成',
       '用户确立或变更全队红线或验收口径', '主线或阶段切换', '关键样板定稿', '保留仍生效的全局目标、规矩与决定', '派发新一波并行任务前',
-      '仅当花名册中无对应专责角色、属于事实快问或单步确认，或用户明确要求队长亲自执行时']
+      '没有匹配专责的简单单步任务自行完成', '用户明确要求亲自执行时照办']
   const verification = locale === 'en'
-    ? ['check steps and raw passing results', 'verify scope without rerunning if nothing changed since',
-      'edits do not overlap across members', 'later or overlapping edits', 'conflicting criteria, high-risk changes or a doubtful key conclusion', 'check the handoff and reuse passing evidence for the same version and scope', 'test only changed or uncovered parts']
-    : ['检查步骤和原始通过结果', '检查后无新改动、无跨成员重叠修改', '核对产物边界即可，不重复检查',
-      '跨成员依赖先核对交接处，复用同版本、同范围的通过证据', '口径冲突、高风险改动或关键结论存疑', '仅补验变更或未覆盖部分']
+    ? ['reuse documented passing evidence for unchanged scope and versions', 'Retest only changed or uncovered parts',
+      'Send specific counterevidence to the owner as a question', 'once across all levels']
+    : ['跨成员依赖核对交接处，复用同版本、同范围的通过证据', '补验变更或未覆盖部分',
+      '附证据向负责人提问，由其决定', '全程只指派一次，不逐层追加']
+  expect(delegate).not.toMatch(/关键结论存疑|亲查相关原件或原始数据|doubtful conclusions|Verify originals/)
   for (const rule of [...rules, ...verification]) expect(delegate).toContain(rule)
   const balanced = JSON.stringify(notice({ mode: 'balanced' }))
   expect(balanced).toContain(locale === 'en' ? 'ownership, deliverables and acceptance criteria' : '归属边界、交付物与验收标准')
@@ -2711,12 +2715,13 @@ it('delivers changed leader policies as committed suffixes only to team seats wi
   await delegate()
   await prompt(id, 'baseline')
   expect(from(id).map(e => e.mode)).toEqual(['delegate'])
-  expect(from(id)[0]?.text).toContain('必须先向用户一次性澄清对齐，获得确认后再派发给成员。需求明确后，动手前先核对')
+  const clarificationRule = '缺关键目标、约束、预算、时限或验收标准时，先向用户澄清并确认。'
+  expect(from(id)[0]?.text).toContain(clarificationRule)
   expect(from(deputy.currentSessionId).map(e => e.mode)).toEqual(['delegate'])
   expect(from(leaf.currentSessionId)).toEqual([])
   const system = () => Buffer.from(JSON.stringify(request(id).messages.filter(m => m.role === 'system')))
   const before = system()
-  expect(before.toString()).not.toContain('动手前先核对')
+  expect(before.toString()).not.toContain(clarificationRule)
   for (const customText of [undefined, '  ', 'x'.repeat(1201)]) {
     await expect(service.updateLeaderPolicy({ runId, policy: { mode: 'custom', customText } })).rejects.toThrow()
   }
@@ -3758,7 +3763,7 @@ it('anchors shared tool/MCP capability in static system prompt without busting p
   expect(beforeSwitch).toContain('团队成员共享同一工作目录及宿主已配置的工具与 MCP 服务')
   expect(beforeSwitch).toContain('<team-leader-policy>')
   expect(policyNotices).toHaveLength(1)
-  expect(JSON.stringify(policyNotices[0])).toContain('第一优先级是将花名册中已有对应职责的专项或执行工作委派给对应成员')
+  expect(JSON.stringify(policyNotices[0])).toContain('优先把专项工作交给匹配成员')
 
   // Switching leaderPolicy must NOT mutate the static system prompt prefix (cache stability).
   await service.updateLeaderPolicy({ runId: run.runId, policy: { mode: 'balanced' } })

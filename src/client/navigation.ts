@@ -46,20 +46,34 @@ function subscribeNavigation(listener: () => void) {
 }
 
 export function rememberNavigation<K extends keyof Navigation>(key: K, value: NonNullable<Navigation[K]>) {
+  if (key === 'team' && pendingSeat?.runId !== value) pendingSeat = undefined
   remember(key, value)
   for (const listener of navigationListeners) listener()
 }
 
-const workspaceTeamListeners = new Set<(runId: string) => void>()
+type TeamOpenListener = (runId: string, sessionId?: string) => void
+const workspaceTeamListeners = new Set<TeamOpenListener>()
+// Sidebar navigation can complete before the workbench mounts or loads the destination roster.
+let pendingSeat: { runId: string; sessionId: string } | undefined
 
-export function openWorkspaceTeam(runId: string) {
+export function useWorkspaceSeat(runId: string) {
+  return useSyncExternalStore(subscribeNavigation, () => pendingSeat?.runId === runId ? pendingSeat : undefined)
+}
+export function acknowledgeWorkspaceSeat(request: NonNullable<typeof pendingSeat>) {
+  if (pendingSeat !== request) return
+  pendingSeat = undefined
+  for (const listener of navigationListeners) listener()
+}
+
+export function openWorkspaceTeam(runId: string, sessionId?: string) {
+  pendingSeat = sessionId ? { runId, sessionId } : undefined
   remember('team', runId)
   remember('mobileScreen', 'team')
   rememberNavigation('page', 'teams')
-  for (const listener of workspaceTeamListeners) listener(runId)
+  for (const listener of workspaceTeamListeners) listener(runId, sessionId)
 }
 
-export function onWorkspaceTeamOpen(listener: (runId: string) => void) {
+export function onWorkspaceTeamOpen(listener: TeamOpenListener) {
   workspaceTeamListeners.add(listener)
   return () => { workspaceTeamListeners.delete(listener) }
 }

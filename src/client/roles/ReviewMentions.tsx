@@ -44,11 +44,14 @@ export function prefillReviewDraft(ctx: Context, binding: SessionBinding, { pref
   initialize(prefix + reference.clipboardText + suffix)
 }
 
+const reviewSession = (sessionId: string) =>
+  sessionId.startsWith('rt-training-') || /^rt-(root|child)-/.test(sessionId)
+
 export function reviewTeamSource(call: Ui['call'], t: Ui['t']): InputTriggerSource {
   return {
-    trigger: '@', name: reviewSource, order: -10, showGroupTitle: false,
+    trigger: '@', name: reviewSource, order: -5, showGroupTitle: false,
     async candidates({ sessionId }, { query, signal, drilled, quoted }) {
-      if (!sessionId.startsWith('rt-training-') || signal.aborted || drilled || quoted) return []
+      if (!reviewSession(sessionId) || signal.aborted || drilled || quoted) return []
       const teams = await call('trainingReviewTeams', { sessionId })
       if (signal.aborted) return []
       const search = query.trim().toLowerCase()
@@ -61,7 +64,7 @@ export function reviewTeamSource(call: Ui['call'], t: Ui['t']): InputTriggerSour
         }))
     },
     onPick({ session, candidate }) {
-      if (session.sessionId.startsWith('rt-training-') && candidate.value) return {
+      if (reviewSession(session.sessionId) && candidate.value) return {
         insert: reviewReference(candidate.name, candidate.value, t),
       }
     },
@@ -74,6 +77,6 @@ export function registerReviewMentions(ctx: Context, call: Ui['call'], t: Ui['t'
   ctx.uiConversation.userText.register(reviewRule)
   ctx.slots.inject('conversation.user.text.node', () => ctx.slots.register({
     name: 'conversation.user.text.node', key: reviewSource,
-  }, ({ node, raw, sessionId }: UserTextNodeProps<typeof reviewSource>) => sessionId.startsWith('rt-training-')
+  }, ({ node, raw, sessionId }: UserTextNodeProps<typeof reviewSource>) => reviewSession(sessionId)
     ? <span className="rt-team-mention"><IconUsersOutlineRegular size={14} aria-hidden />{t('reviewTeamPrefix')} · {node.data.label}</span> : <>{raw}</>))
 }

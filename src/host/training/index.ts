@@ -16,6 +16,7 @@ import { digest, parseMarkdown, serializeMarkdown } from '../role-store/markdown
 import type { Index } from '../storage/index.js'
 import { trainingTools, workspacePath, installRolePrompt } from '../isolation/index.js'
 import { installTeamReview } from './team-review.js'
+import type { FederatedRuntimeView } from '../federation/types.js'
 import type { TeamRuntime } from '../team-runtime/index.js'
 import type { NativeTeam } from '../team-runtime/native.js'
 
@@ -44,6 +45,8 @@ function saved(result: EditResult) {
 }
 
 export class TrainingRuntime {
+  federation?: FederatedRuntimeView
+
   constructor(
     readonly index: Index,
     readonly roles: RoleStore,
@@ -121,7 +124,7 @@ export class TrainingRuntime {
     const roleId = fileId.parse(input.roleId)
     if (await this.roles.isRetired(roleId)) throw new Error('Role ID is retired: ' + roleId)
     if (sourceRunId) {
-      const status = this.index.runs.get(sourceRunId)?.status
+      const status = this.index.runs.get(sourceRunId)?.status ?? this.federation?.getTeam(sourceRunId)?.meta.status
       if (status !== 'active' && !(mode === 'debrief' && status === 'archived'))
         throw new Error('Unknown active team')
     }

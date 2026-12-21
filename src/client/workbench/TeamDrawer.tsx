@@ -2,42 +2,52 @@ import { IconCloseOutlineRegular, useModalLayer } from '@deepseek-ai/dsh-client-
 import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useRef, useState } from 'react'
 import { useUi, type Seat, type Team } from '../ui.js'
 import { paneStyle } from '../PaneDivider.js'
-import { BriefPanel, type BriefGuard } from './BriefPanel.js'
+import { BriefPanel, type BriefGuard, type BriefTarget } from './BriefPanel.js'
 import { TaskBoard, type useTeamTasks } from './TaskBoard.js'
 import { SchedulePanel, useTeamSchedules } from './SchedulePanel.js'
 
-const tabs = ['brief', 'tasks', 'schedules'] as const
-type Tab = typeof tabs[number]
+const nativeTabs = ['brief', 'tasks', 'schedules'] as const
+const federatedTabs = ['charter', ...nativeTabs] as const
+type Tab = typeof federatedTabs[number]
 const storageKey = 'dsh-role-team:drawer-tab'
-function initialTab(): Tab {
+function initialTab(tabs: readonly Tab[]): Tab {
   try {
     const saved = localStorage.getItem(storageKey)
-    return tabs.find(tab => tab === saved) ?? 'brief'
+    return tabs.find(tab => tab === saved) ?? tabs[0]
   }
-  catch { return 'brief' }
+  catch { return tabs[0] }
 }
 
 export interface DrawerHandle { requestClose(): void; requestLeave(action: () => void): void }
 export const TeamDrawer = forwardRef<DrawerHandle, {
-  mobile?: boolean; team: Team; seats: Seat[]; tasks: ReturnType<typeof useTeamTasks>; width?: number; close(): void; onOwner(id: string): void
-}>(function TeamDrawer({ mobile, team, seats, tasks, width, close, onOwner }, ref) {
+  focusOnOpen?: boolean; mobile?: boolean; team: Team; seats: Seat[]; tasks: ReturnType<typeof useTeamTasks>; width?: number; briefTarget?: BriefTarget; onOpenOrgTree?: () => void; close(): void; onOwner(id: string): void
+}>(function TeamDrawer({ focusOnOpen = true, mobile, team, seats, tasks, width, close, onOwner, briefTarget, onOpenOrgTree }, ref) {
   const { t } = useUi()
   const id = useId()
-  const [tab, setTab] = useState(initialTab)
+  const engine = team.engine ?? team.run.engine
+  const federated = engine === 'federated-roots-v1'
+  const tabs = federated ? federatedTabs : nativeTabs
+  const [tab, setTab] = useState<Tab>(() => federated && briefTarget
+    ? briefTarget.kind === 'charter' ? 'charter' : 'brief'
+    : initialTab(tabs))
+  const seen = useRef(briefTarget?.seq)
+  const [target, setTarget] = useState(briefTarget)
   const guard = useRef<BriefGuard>(null)
   const panel = useRef<HTMLElement>(null)
   const tabList = useRef<HTMLDivElement>(null)
   const available = team.capabilities?.schedules !== false
-  const schedules = useTeamSchedules(team.run.runId, available)
-  const counts = { brief: 0, tasks: tasks.grouped[0].length + tasks.grouped[1].length,
-    schedules: available ? schedules.data?.filter(s => s.status === 'active').length ?? 0 : 0 }
+  const loadSchedules = available && (!federated || tab === 'schedules')
+  const schedules = useTeamSchedules(team.run.runId, loadSchedules)
+  const scheduleRows = (loadSchedules ? schedules.data : undefined) ?? tasks.federation?.data?.schedules
+  const counts = { charter: 0, brief: 0, tasks: tasks.grouped[0].length + tasks.grouped[1].length,
+    schedules: available ? scheduleRows?.filter(s => s.status === 'active').length ?? 0 : 0 }
 
   const leave = useCallback((action: () => void) => guard.current ? guard.current(action) : action(), [])
   const requestClose = useCallback(() => leave(close), [leave, close])
   useModalLayer(panel, !!mobile, requestClose)
   useImperativeHandle(ref, () => ({ requestClose, requestLeave: leave }), [requestClose, leave])
   useEffect(() => {
-    tabList.current?.querySelector<HTMLButtonElement>('[aria-selected=true]')?.focus()
+    if (focusOnOpen) tabList.current?.querySelector<HTMLButtonElement>('[aria-selected=true]')?.focus({ preventScroll: true })
   }, [])
   useEffect(() => {
     const escape = (e: KeyboardEvent) => {
@@ -50,27 +60,37 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
     return () => window.removeEventListener('keydown', escape)
   }, [requestClose])
 
-  function select(next: Tab) {
-    if (next === tab) return
+  const select = useCallback((next: Tab, destination?: BriefTarget) => {
+    if (next === tab) {
+      if (destination) setTarget(destination)
+      return
+    }
     leave(() => {
+      setTarget(destination)
       setTab(next)
       try { localStorage.setItem(storageKey, next) } catch { /* This window uses in-memory state. */ }
-      tabList.current?.querySelector<HTMLButtonElement>(`[data-tab="${next}"]`)?.focus()
+      tabList.current?.querySelector<HTMLButtonElement>(`[data-tab="${next}"]`)?.focus({ preventScroll: true })
     })
-  }
+  }, [leave, tab])
+  useEffect(() => {
+    if (!federated || !briefTarget || seen.current === briefTarget.seq) return
+    seen.current = briefTarget.seq
+    select(briefTarget.kind === 'charter' ? 'charter' : 'brief', briefTarget)
+  }, [briefTarget, federated, select])
+
   return <><aside ref={panel} role={mobile ? 'dialog' : undefined} aria-modal={mobile || undefined} className="rt-team-drawer" style={paneStyle(width)} aria-label={t('teamPanel')}>
-    <header><div className="rt-segment" role="tablist" aria-label={t('teamPanel')} ref={tabList}>
+    <header><div className="rt-segment" role="tablist" data-federated={federated || undefined} aria-label={t('teamPanel')} ref={tabList}>
       {tabs.map((key, i) => <button key={key} role="tab" data-tab={key} id={id + key} aria-controls={id + '-page'} aria-selected={key === tab} tabIndex={key === tab ? 0 : -1}
         onClick={() => select(key)} onKeyDown={e => {
-          const next = e.key === 'ArrowRight' ? tabs[(i + 1) % 3] : e.key === 'ArrowLeft' ? tabs[(i + 2) % 3]
-            : e.key === 'Home' ? tabs[0] : e.key === 'End' ? tabs[2] : undefined
+          const next = e.key === 'ArrowRight' ? tabs[(i + 1) % tabs.length] : e.key === 'ArrowLeft' ? tabs[(i + tabs.length - 1) % tabs.length]
+            : e.key === 'Home' ? tabs[0] : e.key === 'End' ? tabs[tabs.length - 1] : undefined
           if (next) { e.preventDefault(); select(next) }
-        }}>{t(`${key}Tab`)}{counts[key] > 0 && <span className="rt-badge">{counts[key]}</span>}</button>)}
+        }}>{t(federated && key === 'brief' ? 'groupBriefTab' : `${key}Tab`)}{counts[key] > 0 && <span className="rt-badge">{counts[key]}</span>}</button>)}
     </div><button className="rt-icon" aria-label={t('close')} onClick={requestClose}><IconCloseOutlineRegular size={16}/></button></header>
     <div role="tabpanel" id={id + '-page'} aria-labelledby={id + tab} className="rt-drawer-page" data-page={tab}>
-      {tab === 'brief' && <BriefPanel run={team.run} guard={guard}/>}
+      {(tab === 'charter' || tab === 'brief') && <BriefPanel key={tab} section={tab === 'charter' ? 'charter' : 'group'} run={team.run} engine={engine} federation={tasks.federation} guard={guard} briefTarget={target}/>}
       {tab === 'tasks' && <TaskBoard embedded state={tasks} seats={seats} allSeats={team.seats} onOwner={onOwner} close={close}/>}
-      {tab === 'schedules' && <SchedulePanel runId={team.run.runId} active={team.run.status === 'active'} available={available} tasks={schedules}/>}
+      {tab === 'schedules' && <SchedulePanel runId={team.run.runId} active={team.run.status === 'active'} available={available} tasks={schedules} federation={tasks.federation} federated={engine === 'federated-roots-v1'} onOpenOrgTree={onOpenOrgTree}/>}
     </div>
   </aside>{mobile && <div aria-hidden="true" className="rt-mobile-mask" onClick={requestClose} />}</>
 })

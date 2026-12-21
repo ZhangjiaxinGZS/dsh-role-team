@@ -189,8 +189,8 @@ function RoleDetail({
   const listed = active?.latestTraining
   const displayed = training.data ?? (!training.error && listed && sessions?.isReady('role/' + id, listed.sessionId) ? listed : undefined)
   const sessionId = displayed?.sessionId
-  useReadReceipt(sessionId)
   const knownSessions = active?.trainingSessionIds
+  useReadReceipt([sessionId, ...(knownSessions ?? [])])
   const observed = useRef(new Set<string>())
   useEffect(() => {
     // Opening the detail can create the role's first training session.
