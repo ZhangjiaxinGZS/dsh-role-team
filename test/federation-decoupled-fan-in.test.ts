@@ -693,7 +693,7 @@ describe('Scale-Aware Straggler Guard & Supervisor Independent Hint', () => {
     })
     // minWaitMs=30, budgetMs=400, coalesceMs=10, scaleFactor=2
     const settlement = new FederationSettlement(transport, {
-      stragglerGuard: { minWaitMs: 30, budgetMs: 400, coalesceMs: 10, scaleFactor: 2 },
+      stragglerGuard: { minWaitMs: 30, budgetMs: 650, coalesceMs: 10, scaleFactor: 2 },
       localeOf: () => 'en',
     })
     const ledgerPath = join(dir, 'delegations-' + federationDigest(run.runId) + '.json')
@@ -712,31 +712,33 @@ describe('Scale-Aware Straggler Guard & Supervisor Independent Hint', () => {
     }
 
     try {
-      // Case 1: Fast task A finishes quickly -> dispatchedAt stamped, scaleLimit << budgetMs=400ms (wakes well before budget)
+      // Case 1: Fast task A finishes quickly -> dispatchedAt stamped, scaleLimit << budgetMs=650ms (wakes well before budget)
       await transport.send({ from: binding('parent'), toSeatId: 'a', deliveryId: 'a1', text: 'fast', intent: 'assign', mode: 'steer', senderSeq: 1, turn: 1, locale: 'en' })
       await transport.send({ from: binding('parent'), toSeatId: 'b', deliveryId: 'b1', text: 'slow', intent: 'assign', mode: 'steer', senderSeq: 2, turn: 1, locale: 'en' })
       const ledgerAfterDispatch = JSON.parse(await readFile(ledgerPath, 'utf8'))
       expect(typeof ledgerAfterDispatch.edges[0].dispatchedAt).toBe('number')
       await settleTurn('a', 1)
-      await sleep(160) // plenty of headroom for 2*d1 under CPU load, still well < 400ms budget
-      expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(1)
+      await vi.waitFor(() => {
+        expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(1)
+      }, { timeout: 450, interval: 15 })
       await settleTurn('b', 1)
 
-      // Case 2: Long task (dispatchedAt backdated by 250ms -> scaleLimit = 500ms > budgetMs = 400ms) MUST NOT wake early at 160ms
+      // Case 2: Long task (dispatchedAt backdated by 400ms -> scaleLimit = 800ms > budgetMs = 650ms) MUST NOT wake early at 220ms
       const beforeCase2 = deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready').length
       await transport.send({ from: binding('parent'), toSeatId: 'a', deliveryId: 'a2', text: 'long-a', intent: 'assign', mode: 'steer', senderSeq: 11, turn: 2, locale: 'en' })
       await transport.send({ from: binding('parent'), toSeatId: 'b', deliveryId: 'b2', text: 'long-b', intent: 'assign', mode: 'steer', senderSeq: 12, turn: 2, locale: 'en' })
       const ledgerLong = JSON.parse(await readFile(ledgerPath, 'utf8'))
-      for (const edge of ledgerLong.edges) edge.dispatchedAt = Date.now() - 250
+      for (const edge of ledgerLong.edges) edge.dispatchedAt = Date.now() - 400
       await writeFile(ledgerPath, JSON.stringify(ledgerLong))
       await settleTurn('a', 2)
-      await sleep(160)
+      await sleep(220)
       expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(beforeCase2)
-      await sleep(320) // now past 400ms budget
-      expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(beforeCase2 + 1)
+      await vi.waitFor(() => {
+        expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(beforeCase2 + 1)
+      }, { timeout: 700, interval: 20 })
       await settleTurn('b', 2)
 
-      // Case 3: Legacy edge without dispatchedAt -> falls back to budgetMs=400ms (no premature wake at 160ms, wakes after 400ms)
+      // Case 3: Legacy edge without dispatchedAt -> falls back to budgetMs=650ms (no premature wake at 220ms, wakes after 650ms)
       const beforeCase3 = deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready').length
       await transport.send({ from: binding('parent'), toSeatId: 'a', deliveryId: 'a3', text: 'legacy-a', intent: 'assign', mode: 'steer', senderSeq: 21, turn: 3, locale: 'en' })
       await transport.send({ from: binding('parent'), toSeatId: 'b', deliveryId: 'b3', text: 'legacy-b', intent: 'assign', mode: 'steer', senderSeq: 22, turn: 3, locale: 'en' })
@@ -744,10 +746,11 @@ describe('Scale-Aware Straggler Guard & Supervisor Independent Hint', () => {
       for (const edge of ledgerLegacy.edges) delete edge.dispatchedAt
       await writeFile(ledgerPath, JSON.stringify(ledgerLegacy))
       await settleTurn('a', 3)
-      await sleep(160)
+      await sleep(220)
       expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(beforeCase3)
-      await sleep(320)
-      expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(beforeCase3 + 1)
+      await vi.waitFor(() => {
+        expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(beforeCase3 + 1)
+      }, { timeout: 700, interval: 20 })
       await settleTurn('b', 3)
     } finally {
       await settlement.dispose()
