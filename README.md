@@ -30,6 +30,10 @@
 > - **13 flat agents (2 layers)**: spammed `115` peer messages and finished in **31.0 min**
 > - **13 layered agents (3 departments)**: cut peer chatter by **85%** (`17` messages) and passed **`851/851` in 19.9 min** — using **23.5% fewer raw tokens than solo**
 
+> **Two-Part Engineering Deep Dive**:
+> - **Part 1**: [**Stop Stuffing Skills Into a Single Agent: Role Memory, Federated Sessions, and Multi-Layer AI Teams**](docs/articles/01-roles-memory-and-layers.en.md)
+> - **Part 2**: [**Running 13 AI Agents in One Shared Workspace: Five Runtime Mechanisms Under the Hood**](docs/articles/02-runtime-mechanisms-under-the-hood.en.md)
+
 ![dsh-role-team multi-column federated workbench with live org tree and team panels](docs/assets/en/workbench.png)
 
 ```sh
