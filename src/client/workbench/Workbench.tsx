@@ -1003,9 +1003,7 @@ function TeamBoard({ run, roles, toggle, mobile, onBack, onLibrary, onMembersCha
                   refresh={team.refresh}
                   single={single} focused={target === s.seatId} parked={single && target !== s.seatId}
                   formalSessionIds={formalSessionIds}
-                  activeDelegations={tasks.activeDelegations}
                   hostBusySessionIds={hostBusySessionIds}
-                  onSelectSeat={pickSeat}
                   onReset={setReset}
                   onActivate={activateColumn}
                 />
@@ -1396,7 +1394,7 @@ const MemberColumn = memo(function MemberColumn({
   team,
   refresh,
   single, federated, focused, parked,
-  formalSessionIds, activeDelegations, hostBusySessionIds, onSelectSeat, onActivate, onReset,
+  formalSessionIds, hostBusySessionIds, onActivate, onReset,
 }: {
   seat: Seat
   width?: number
@@ -1407,9 +1405,7 @@ const MemberColumn = memo(function MemberColumn({
   parked: boolean
   federated: boolean
   formalSessionIds: readonly string[]
-  activeDelegations?: readonly ActiveDelegation[]
   hostBusySessionIds?: ReadonlySet<string>
-  onSelectSeat?: (seatId: string) => void
   onActivate: (seatId: string, event: ColumnActivationEvent) => void
   onReset: (seat: Seat) => void
 }) {
@@ -1419,25 +1415,6 @@ const MemberColumn = memo(function MemberColumn({
   const target = useMemo(() => sessionTarget(s.currentSessionId, parentId), [s.currentSessionId, parentId])
   const readOnly = s.status === 'archived' || team.run.status !== 'active'
   const isManager = !single && team.seats.some(row => row.parentSeatId === s.seatId && row.status !== 'archived')
-  const seatStatus = useActivity(!readOnly ? [s.currentSessionId] : [], '', false, { extraWorkingIds: hostBusySessionIds })
-  const outgoingDelegations = useMemo(
-    () => (federated && !readOnly ? (activeDelegations ?? []).filter((d) => d.fromSeatId === s.seatId) : []),
-    [federated, readOnly, activeDelegations, s.seatId],
-  )
-  const showAsyncBar =
-    outgoingDelegations.length > 0 && seatStatus !== 'seatWorking' && seatStatus !== 'seatApproval'
-  const settledCount = outgoingDelegations.filter((d) => d.settledBuffered).length
-  const delegatedSeats = useMemo(() => {
-    const seen = new Set<string>()
-    const list: { seatId: string; name: string }[] = []
-    for (const d of outgoingDelegations) {
-      if (seen.has(d.toSeatId)) continue
-      seen.add(d.toSeatId)
-      const name = team.seats.find((row) => row.seatId === d.toSeatId)?.displayName ?? d.toSeatId
-      list.push({ seatId: d.toSeatId, name })
-    }
-    return list
-  }, [outgoingDelegations, team.seats])
   return (
     <article style={paneStyle(width)} className={parked ? 'rt-column-parked' : 'rt-column'} hidden={parked} data-seat={s.seatId} id={'seat-' + s.seatId}
       aria-label={s.displayName} onClickCapture={activate} onFocusCapture={activate}>
@@ -1459,31 +1436,6 @@ const MemberColumn = memo(function MemberColumn({
           seat={s}
           formalSessionIds={formalSessionIds}
         />
-      )}
-      {showAsyncBar && !parked && (
-        <div className="rt-async-progress-bar" role="status">
-          <span className="rt-seat-dot" aria-hidden="true" data-status="seatDelegated" />
-          <span className="rt-async-progress-text">
-            {t('asyncProgressPrefix')}
-            {delegatedSeats.map((item, idx) => (
-              <Fragment key={item.seatId}>
-                {idx > 0 && ' · '}
-                <button
-                  type="button"
-                  className="rt-async-member-link"
-                  onClick={() => onSelectSeat?.(item.seatId)}
-                >
-                  {item.name}
-                </button>
-              </Fragment>
-            ))}
-            {outgoingDelegations.length > 1
-              ? t('asyncProgressSuffix')
-                  .replace('{done}', String(settledCount))
-                  .replace('{total}', String(outgoingDelegations.length))
-              : t('asyncProgressSingleSuffix')}
-          </span>
-        </div>
       )}
     </article>
   )

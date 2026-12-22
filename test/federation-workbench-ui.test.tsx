@@ -1017,12 +1017,12 @@ it('shows lightweight background delegation bar on idle leader, suppresses false
   expect(asyncRowBtn.querySelector('.rt-activity-label')?.getAttribute('data-unread')).toBeNull()
   expect(asyncRowBtn.querySelector('.rt-seat-dot')?.getAttribute('data-status')).toBe('seatDelegated')
 
-  // Leader pane shows lightweight background progress bar with clickable member chips.
-  const bar = await screen.findByRole('status')
-  expect(bar.textContent).toContain(en.ui.asyncProgressPrefix)
-  expect(bar.textContent).toContain('1/2')
-  fireEvent.click(within(bar).getByRole('button', { name: 'Dev' }))
-  expect(document.querySelector('.rt-live-pill[data-seat="Dev"]')?.getAttribute('aria-pressed')).toBe('true')
+  // Top member strip reports active delegation count, and no redundant bottom async bar is rendered.
+  const nav = await screen.findByRole('navigation', { name: en.ui.members })
+  await waitFor(() => {
+    expect(within(nav).getByText(en.ui.liveTreeDelegatedCount.replace('{n}', '2'))).toBeTruthy()
+  })
+  expect(document.querySelector('.rt-async-progress-bar')).toBeNull()
 
   // Archived team overflow menu exposes Unarchive team and invokes unarchiveTeam({ runId }).
   fireEvent.click(screen.getByRole('button', { name: `${en.ui.moreActions} · Old Team` }))
