@@ -6,7 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import en from '../locales/en-US.json' with { type: 'json' }
 import zh from '../locales/zh-CN.json' with { type: 'json' }
-import { Client, unwrap, type FederatedTeamDetail, type Run, type Seat, type Ui } from '../src/client/ui.js'
+import { Client, friendlyError, unwrap, type FederatedTeamDetail, type Run, type Seat, type Ui } from '../src/client/ui.js'
 import { BriefPanel, type BriefGuard } from '../src/client/workbench/BriefPanel.js'
 import { Workbench } from '../src/client/workbench/Workbench.js'
 import { PaneDivider } from '../src/client/PaneDivider.js'
@@ -22,7 +22,7 @@ import {
   teamMessagePreviewMarkdown,
 } from '../src/client/workbench/team-report-folding.js'
 import { TeamMessageCard } from '../src/client/workbench/TeamTrigger.js'
-import { useTeamTasks } from '../src/client/workbench/TaskBoard.js'
+import { TeamPreview, useTeamTasks } from '../src/client/workbench/TaskBoard.js'
 
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   IconEditOutlineRegular: () => null, IconCopyOutlineRegular: () => null, IconTrashOutlineRegular: () => null, IconArchiveOutlineRegular: () => null,
@@ -799,9 +799,159 @@ it('strips federated direct-message framing lines from collapsed card previews w
     const trigger = screen.getByRole('button')
     expect(trigger.querySelector('.rt-report-summary')?.textContent).toBe(expectedLine)
     fireEvent.click(trigger)
-    expect(view.container.querySelector('.rt-team-trigger-body')?.textContent).toContain(expectedLine)
+    const bodyText = view.container.querySelector('.rt-team-trigger-body')?.textContent ?? ''
+    expect(bodyText).toContain(expectedLine)
+    expect(bodyText).not.toMatch(/\[上级来信|\[下属来信|\[同级来信|\[Supervisor message|\[Direct report|\[Peer message|纯文字不会发回同级|Plain text is not sent back|未列出的共享或相邻项|Confirm unlisted shared/)
     view.unmount()
   }
+})
+
+it('renders clean relation/scope micro-badges and attachment cards instead of raw JSON in TeamMessageCard', () => {
+  const msg = teamMessage({
+    source: { kind: 'agent-message', deliveryKind: 'direct', senderSessionId: 'rt-root-b' },
+    content: [
+      {
+        type: 'text',
+        text: '[上级来信 · 队长 · assign]\n本次派单范围 ["src/a.ts", "src/b.ts"]。未列出的共享或相邻项先核实再动。\n请核对截图和附件。',
+      },
+      { type: 'image', url: 'https://example.com/preview.png', name: 'shot.png', width: 640, height: 480 } as any,
+      { type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', bytes: 2048, width: 120, height: 80 } } as any,
+      { type: 'file', filename: 'spec.pdf', mimeType: 'application/pdf', size: 12288 } as any,
+      { type: 'custom-widget', secretField: 'raw-json-should-not-leak' } as any,
+    ],
+  })!
+  const view = render(<TeamMessageCard message={msg} name="队长" time={0} t={t} />)
+  expect(view.container.querySelector('.rt-report-relation-tag')?.textContent).toBe(t('reportRelationParent'))
+  fireEvent.click(screen.getByRole('button'))
+  expect(view.container.querySelector('.rt-report-scope-value')?.textContent).toBe('src/a.ts, src/b.ts')
+  expect(view.container.querySelector('img.rt-report-image')?.getAttribute('src')).toBe('https://example.com/preview.png')
+  expect(view.container.textContent).toContain('PNG · 120×80 · 2.0 KB')
+  expect(view.container.textContent).toContain('spec.pdf')
+  expect(view.container.querySelector('pre')).toBeNull()
+  expect(view.container.textContent).not.toContain('raw-json-should-not-leak')
+  view.unmount()
+})
+
+it('translates raw host and network errors into human-friendly localized messages via friendlyError', () => {
+  expect(friendlyError(t, new Error('sessions.retain: unknown session rt-root-abc'))).toBe(`${t('errorSessionNotFound')} (unknown session rt-root-abc)`)
+  expect(friendlyError(t, new Error('Team is archived'))).toBe(t('errorTeamArchived'))
+  expect(friendlyError(t, new Error('Failed to fetch\n    at fetch (internal:1:1)'))).toBe(`${t('errorConnectionLost')} (Failed to fetch)`)
+  expect(friendlyError(t, new Error('TURN_OR_GENERATION_CHANGED'))).toBe(`${t('errorTurnChanged')} (TURN_OR_GENERATION_CHANGED)`)
+  expect(friendlyError(t, new Error('TEAM_BUSY_REORG_BLOCKED'))).toBe(`${t('liveTreeBusyNotice')} (TEAM_BUSY_REORG_BLOCKED)`)
+  expect(friendlyError(t, new Error('Error: Custom line\n    at stackFrame (a.ts:1:1)'))).toBe('Custom line')
+})
+
+it('keeps cron and rrule inside an expandable Advanced section in SchedulePanel and auto-expands when editing advanced schedules', async () => {
+  const team = detail()
+  const rows = [
+    { id: 'alarm', title: 'Weekday Cron', status: 'active', prompt: 'Run audit', updatedAt: '2026-12-20T00:00:00Z',
+      timing: { kind: 'cron', cron: { expression: '0 9 * * 1-5', time_zone: 'UTC' } } },
+  ]
+  const call = vi.fn(async (method: string) => {
+    if (method === 'getFederatedTeam') return team
+    if (method === 'teamSchedules') return rows
+    if (method === 'createTeamSchedule') return {}
+    if (method === 'changeTeamSchedule') return true
+    throw Error(method)
+  })
+  function Drawer() {
+    const tasks = useTeamTasks(run)
+    return <TeamDrawer team={{ run, seats: [] }} seats={[]} tasks={tasks} close={() => {}} onOwner={() => {}}/>
+  }
+  render(<Client.Provider value={uiFor(call)}><Drawer/></Client.Provider>)
+  fireEvent.click(screen.getByRole('tab', { name: new RegExp(t('schedulesTab')) }))
+  await screen.findByText('Weekday Cron')
+
+  // New schedule: everyday options only in primary select; cron/rrule collapsed inside Advanced details.
+  fireEvent.click(screen.getByRole('button', { name: t('newTimer') }))
+  const select = screen.getByLabelText(t('timerRule')) as HTMLSelectElement
+  const optionValues = Array.from(select.options).map(o => o.value)
+  expect(optionValues).toEqual(['after', 'at', 'daily', 'weekly'])
+  const advanced = document.querySelector<HTMLDetailsElement>('details.rt-timer-advanced')!
+  expect(advanced.open).toBe(false)
+
+  // Opening Advanced lets user switch to Cron and save cleanly.
+  fireEvent.click(within(advanced).getByRole('button', { name: t('cron') }))
+  expect(advanced.open).toBe(true)
+  fireEvent.change(screen.getByLabelText(t('timerTitle')), { target: { value: 'Nightly Cron' } })
+  fireEvent.change(screen.getByLabelText(t('timerPrompt')), { target: { value: 'Summarize logs' } })
+  fireEvent.change(screen.getByLabelText(t('cron')), { target: { value: '0 22 * * *' } })
+  fireEvent.click(screen.getByRole('button', { name: t('create') }))
+  await waitFor(() => expect(call).toHaveBeenCalledWith('createTeamSchedule', expect.objectContaining({
+    title: 'Nightly Cron',
+    timing: { kind: 'cron', cron: expect.objectContaining({ expression: '0 22 * * *' }) },
+  })))
+
+  // Editing an existing cron schedule auto-expands the Advanced section.
+  const editBtn = within(await screen.findByRole('article')).getByRole('button', { name: t('edit') }) as HTMLButtonElement
+  await waitFor(() => expect(editBtn.disabled).toBe(false))
+  fireEvent.click(editBtn)
+  const editAdvanced = document.querySelector<HTMLDetailsElement>('details.rt-timer-advanced')!
+  expect(editAdvanced.open).toBe(true)
+  expect((screen.getByLabelText(t('cron')) as HTMLInputElement).value).toBe('0 9 * * 1-5')
+})
+
+it('shows live in-flight delegations in TaskBoard and TeamPreview, counts them in drawer badge, and dispatches pending tasks', async () => {
+  const team = detail()
+  team.pendingApprovalSeatIds = ['c']
+  team.activeDelegations = [
+    {
+      delegationId: 'del-live-1',
+      fromSeatId: 'a',
+      toSeatId: 'b',
+      summary: 'Implement async progress bar',
+      startedAt: new Date(Date.now() - 90_000).toISOString(),
+      independent: false,
+      scopes: ['src/client/workbench/Workbench.tsx'],
+      settledBuffered: false,
+      waitingUser: false,
+    },
+    {
+      delegationId: 'del-live-2',
+      fromSeatId: 'b',
+      toSeatId: 'c',
+      summary: 'Wait for deploy approval',
+      startedAt: new Date(Date.now() - 45_000).toISOString(),
+      independent: true,
+      scopes: [],
+      settledBuffered: false,
+      waitingUser: true,
+    },
+  ]
+  const call = vi.fn(async (method: string, input: any) => {
+    if (method === 'getFederatedTeam') return team
+    if (method === 'getTeam') return { run, seats: team.seats }
+    if (method === 'dispatchTask') return { ok: true, taskId: input.taskId, delegationId: 'del-new', fromSeatId: 'a', toSeatId: 'b' }
+    if (method === 'teamSchedules') return []
+    throw Error(method)
+  })
+  const onOwner = vi.fn()
+  function Drawer() {
+    const tasks = useTeamTasks(run)
+    const boardSeats = team.seats as unknown as Seat[]
+    return <TeamDrawer team={{ run, seats: boardSeats }} seats={boardSeats} tasks={tasks} close={() => {}} onOwner={onOwner} />
+  }
+  render(<Client.Provider value={uiFor(call)}><Drawer /></Client.Provider>)
+  // Tasks tab badge counts both active delegations (2) + open manual tasks (2) = 4.
+  const tasksTab = await screen.findByRole('tab', { name: new RegExp(t('tasksTab')) })
+  await waitFor(() => expect(within(tasksTab).getByText('4')).toBeTruthy())
+  fireEvent.click(tasksTab)
+
+  // Live in-flight delegations appear at the top and clicking jumps to assignee.
+  const liveSection = await screen.findByRole('region', { name: t('liveDelegationsHeading') })
+  fireEvent.click(within(liveSection).getByRole('button', { name: /Implement async progress bar/ }))
+  expect(onOwner).toHaveBeenCalledWith('b')
+
+  // Pending manual task exposes one-click Dispatch calling dispatchTask({ runId, taskId }).
+  const dispatchButtons = screen.getAllByRole('button', { name: t('dispatchTask') })
+  fireEvent.click(dispatchButtons[0])
+  await waitFor(() => expect(call).toHaveBeenCalledWith('dispatchTask', { runId: 'demo', taskId: 'two' }))
+
+  cleanup()
+  render(<Client.Provider value={uiFor(call)}><TeamPreview run={{ ...run, activeDelegationCount: 2, pendingApprovalCount: 1 }} /></Client.Provider>)
+  await screen.findByText('Implement async progress bar')
+  expect(screen.getByText(t('previewApprovals').replace('{n}', '1'))).toBeTruthy()
+  expect(screen.getByText(new RegExp(t('previewDelegations').replace('{n}', '2')))).toBeTruthy()
 })
 
 it('runs updateTeamScheduleScope before changeTeamSchedule and avoids partial edits when scope update fails', async () => {

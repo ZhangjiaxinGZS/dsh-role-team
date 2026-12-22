@@ -50,6 +50,19 @@ const schedule = run.extend({
   status: z.enum(['active', 'paused', 'ended']),
   updatedAt: z.iso.datetime(),
 })
+export const activeDelegationItem = z.strictObject({
+  delegationId: id,
+  fromSeatId: id,
+  toSeatId: id,
+  summary: z.string(),
+  startedAt: z.iso.datetime().nullable(),
+  independent: z.boolean(),
+  scopes: z.array(z.string()),
+  settledBuffered: z.boolean(),
+  waitingUser: z.boolean(),
+  taskId: id.optional(),
+})
+export type ActiveDelegationItem = z.infer<typeof activeDelegationItem>
 const detail = z.strictObject({
   run: federatedRunSchema,
   meta: federationMetaSchema,
@@ -59,6 +72,7 @@ const detail = z.strictObject({
   briefs: z.array(scopedBrief),
   schedules: z.array(schedule),
   tasks: federationTaskBoard,
+  activeDelegations: z.array(activeDelegationItem),
   busySeatIds: z.array(id),
   pendingApprovalSeatIds: z.array(id),
   undoableOperationIds: z.array(id),
@@ -90,6 +104,7 @@ const previewResult = z.strictObject({
   leaderChanged: z.boolean(),
   moved: z.array(z.strictObject({ seatId: id, from: id.nullable(), to: id.nullable() })),
   renamed: z.array(z.strictObject({ seatId: id, from: id, to: id })),
+  roleChanged: z.array(z.strictObject({ seatId: id, from: fileId.nullable(), to: fileId.nullable() })).optional(),
   added: z.array(node),
   removed: z.array(node),
   orphanedBriefs: z.array(scopedBrief),
@@ -138,6 +153,7 @@ export const federationMethods = {
       expectedTopologyRevision: revision,
       briefs: z.array(briefChange).optional(),
       transferLeaderSchedules: z.boolean().optional(),
+      removedSeatSchedulePolicy: z.enum(['pause', 'transfer_to_parent']).optional(),
     }),
     detail,
   ],
@@ -167,5 +183,19 @@ export const federationMethods = {
   interruptFederatedSeat: [
     run.extend({ seatId: id, expectedGeneration: revision, expectedTurn: revision }),
     z.strictObject({ accepted: z.literal(true) }),
+  ],
+  dispatchTask: [
+    run.extend({
+      taskId: id,
+      message: z.string().trim().min(1).max(16000).optional(),
+      independent: z.boolean().optional(),
+    }),
+    z.strictObject({
+      ok: z.literal(true),
+      taskId: id,
+      delegationId: id,
+      fromSeatId: id,
+      toSeatId: id,
+    }),
   ],
 } as const

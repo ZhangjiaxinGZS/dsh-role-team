@@ -135,10 +135,12 @@ export default class RoleTeamService extends TypertRemoteService implements Role
       throw error
     }
     let lastRuntime: TeamRuntime | undefined
+    let lastFederation: FederationRuntime | undefined
     this.ctx.effect(() => async () => {
       this.disposed = true
       this.resetReady(true)
       try {
+        await lastFederation?.dispose()
         await lastRuntime?.dispose()
         await this.roles.close()
       } finally {
@@ -187,6 +189,7 @@ export default class RoleTeamService extends TypertRemoteService implements Role
         runtime.training.federation = fed
         this.mounted = runtime
         lastRuntime = runtime
+        lastFederation = fed
         host.effect(() => async () => {
           this.resetReady(false)
           if (this.mounted === runtime) this.mounted = undefined
@@ -292,6 +295,9 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   @Remote async interruptFederatedSeat(request: Input<'interruptFederatedSeat'>) {
     return this.federationCall(request.runId, fed => fed.interrupt(runtimeMethods.interruptFederatedSeat[0].parse(request)))
   }
+  @Remote async dispatchTask(request: Input<'dispatchTask'>) {
+    return this.federationCall(request.runId, fed => fed.dispatchTask(runtimeMethods.dispatchTask[0].parse(request)))
+  }
 
   @Remote async createTeam(request: Input<'createTeam'>) {
     return (await this.readyRuntime()).createTeam(request)
@@ -299,7 +305,13 @@ export default class RoleTeamService extends TypertRemoteService implements Role
 
   @Remote async listTeams(request: Input<'listTeams'>) {
     const fed = await this.readyFederation()
-    const extra = fed.listTeams().map(t => {
+    const gateway = this.ctx.get('typertGateway')
+    const pendingApprovalSessions = new Set(
+      (gateway?.getPendingRemoteEvents() ?? [])
+        .filter((e) => e.event === 'approval/request')
+        .map((e) => String(e.agentId)),
+    )
+    const extra = await Promise.all(fed.listTeams().map(async t => {
       const legacy = fed.legacyRun(t)
       const ids = t.seats.filter(s => s.status === 'active').map(s => s.currentSessionId)
       const hidden = request.includeMemberCounts
@@ -308,23 +320,53 @@ export default class RoleTeamService extends TypertRemoteService implements Role
             ...t.generations.map(g => g.sessionId),
           ])].filter(sid => sid !== legacy.rootSessionId)
         : undefined
+      const summary = await fed.listSummary(t.run.runId)
       return {
         ...legacy,
         engine: 'federated-roots-v1' as const,
+        ...summary,
         ...(request.includeMemberCounts && {
           memberCount: ids.length,
           memberSessionIds: t.meta.status === 'active' ? ids : undefined,
           ...(hidden?.length ? { hiddenSessionIds: hidden } : {}),
         }),
       }
+    }))
+    const allNativeSeats = this.index.seats.list()
+    const agents = this.ctx.get('agents')
+    const pendingNativeByRun = new Map<string, string[]>()
+    const busyNativeByRun = new Map<string, string[]>()
+    for (const seat of allNativeSeats) {
+      if (seat.status !== 'active') continue
+      if (pendingApprovalSessions.has(seat.currentSessionId)) {
+        const list = pendingNativeByRun.get(seat.runId) ?? []
+        list.push(seat.seatId)
+        pendingNativeByRun.set(seat.runId, list)
+      }
+      if (agents?.get(seat.currentSessionId as SessionId)?.status === 'running') {
+        const busy = busyNativeByRun.get(seat.runId) ?? []
+        busy.push(seat.currentSessionId)
+        busyNativeByRun.set(seat.runId, busy)
+      }
+    }
+    const runs = this.index.runs.list().map(run => {
+      const pendingSeats = run.status === 'active' ? (pendingNativeByRun.get(run.runId) ?? []) : []
+      const busySessions = run.status === 'active' ? (busyNativeByRun.get(run.runId) ?? []) : []
+      return {
+        ...run,
+        engine: 'native-tree-v1' as const,
+        activeDelegationCount: 0,
+        pendingApprovalCount: pendingSeats.length,
+        pendingApprovalSeatIds: pendingSeats,
+        busySessionIds: busySessions,
+      }
     })
-    const runs = this.index.runs.list().map(run => ({ ...run, engine: 'native-tree-v1' as const }))
     if (!request.includeMemberCounts) return [...runs, ...extra]
     const archived = new Set(runs.filter(run => run.status === 'archived').map(run => run.runId))
     const members = new Map<string, string[]>()
     const hiddenByRun = new Map<string, Set<string>>()
     const seatToRun = new Map<string, string>()
-    for (const seat of this.index.seats.list()) {
+    for (const seat of allNativeSeats) {
       seatToRun.set(seat.seatId, seat.runId)
       const hidden = hiddenByRun.get(seat.runId) ?? new Set<string>()
       hidden.add(seat.currentSessionId)
@@ -489,6 +531,13 @@ export default class RoleTeamService extends TypertRemoteService implements Role
     const runtime = await this.readyRuntime()
     if (this.federated?.hasRun(request.runId)) return this.federationCall(request.runId, fed => fed.archiveTeam(request.runId, request.expectedActiveSchedules))
     return runtime.archiveTeam(request.runId, request.expectedActiveSchedules)
+  }
+
+  @Remote async unarchiveTeam(request: Input<'unarchiveTeam'>) {
+    const { runId } = runtimeMethods.unarchiveTeam[0].parse(request)
+    const runtime = await this.readyRuntime()
+    if (this.federated?.hasRun(runId)) return this.federationCall(runId, fed => fed.unarchiveTeam(runId))
+    return runtime.unarchiveTeam(runId)
   }
 
   @Remote async deleteTeam({ runId }: Input<'deleteTeam'>) {

@@ -137,17 +137,17 @@ it('renders a DFS roster, both engines in the directory, scoped tasks and a puls
   const f = fixture({ charter: null }), panel = f.panels.get('workbench')!, directory = f.panels.get('overview')!
   const model = subscribe(panel.data, scope), overview = subscribe(directory.data, {}), pulse = subscribe(f.strips.get('pulse')!, scope)
   await vi.waitFor(() => {
-    expect(model()).toMatchObject({ title: 'Federation', text: 'Shared plan', rows: [
+    expect(model()).toMatchObject({ title: 'Federation', text: '', rows: [
       { title: 'Jules', subtitle: 'Leader' }, { title: '↳ Sam', subtitle: 'Supervisor' }, { title: '│　↳ Lee' },
     ], pending: [{ title: 'Verify interfaces', subtitle: 'Lee' }] })
     expect(overview().teams.map((r: { title: string }) => r.title)).toEqual(['Legacy', 'Federation'])
-    expect(overview()[directoryKey('fed')]).toMatchObject({ text: 'Shared plan', tasks: 'Active tasks: 1 · Verify interfaces' })
+    expect(overview()[directoryKey('fed')]).toMatchObject({ text: '', tasks: 'Active tasks: 1 · Verify interfaces' })
     expect(pulse().text).toContain('1 task')
   })
-  // 3-level team with middle manager is webOnly on mobile
-  expect(nodes(await panel.view(scope, caps)).some(n => n.type === 'form')).toBe(false)
-  expect(model().briefNote).toContain('web workbench')
-  expect(overview()[directoryKey('fed')].note).toContain('web workbench')
+  // 3-level federated team can now edit Team Charter directly on mobile!
+  expect(nodes(await panel.view(scope, caps)).some(n => n.type === 'form')).toBe(true)
+  expect(model().briefNote).toBe('')
+  expect(overview()[directoryKey('fed')].note).toBe('')
   expect(f.runtime.briefs.read.mock.calls).not.toContainEqual(['fed'])
   expect(await directory.actions!['open-web']({}, { locale: 'en' })).toEqual({ type: 'open', page: 'web' })
   f.tasks.tasks[0].status = 'completed'
@@ -198,21 +198,26 @@ it.each(['workbench', 'overview'])('reads and writes Team Charter for 2-level fe
   expect(f.fed.saveTeamCharter).toHaveBeenCalledTimes(1)
 })
 
-it.each(['middle manager added', 'a leaf leader'])('routes brief editing to the web for %s, including already-open forms', async why => {
+it('allows Team Charter editing after adding a middle manager, while still routing a leaf leader to web', async () => {
   const f = fixture({ twoLevel: true }), panel = f.panels.get('workbench')!, model = subscribe(panel.data, scope)
   const args = nodes(await panel.view(scope, caps)).find(n => n.type === 'form')!.submit!.args
   await vi.waitFor(() => expect(model()).toBeDefined())
   const shownVersion = model().version
-  if (why === 'middle manager added') {
-    f.team.seats.push({
-      seatId: 'sub', runId: 'fed', parentSeatId: 'dev', displayName: 'Sub', status: 'active', roleId: null,
-      currentSessionId: 'session-sub', currentGeneration: 1, updatedAt: '2026-01-01T00:00:00.000Z', tenure: 1,
-    })
-  } else {
-    f.team.seats = f.team.seats.filter(s => !s.parentSeatId)
-  }
+
+  // Adding a 3rd layer keeps mobile Team Charter editable
+  f.team.seats.push({
+    seatId: 'sub', runId: 'fed', parentSeatId: 'dev', displayName: 'Sub', status: 'active', roleId: null,
+    currentSessionId: 'session-sub', currentGeneration: 1, updatedAt: '2026-01-01T00:00:00.000Z', tenure: 1,
+  })
   f.team.run.topologyRevision++
-  const target = why === 'middle manager added' ? scope : { sessionId: 'session-lead' }
+  f.fed.changes.emit('changed', 'topology', 'fed')
+  const threeLevelView = await panel.view(scope, caps)
+  expect(nodes(threeLevelView).some(n => n.type === 'form')).toBe(true)
+
+  // Shrinking to a solo leaf leader still routes brief editing to web (including stale open forms)
+  f.team.seats = f.team.seats.filter(s => !s.parentSeatId)
+  f.team.run.topologyRevision++
+  const target = { sessionId: 'session-lead' }
   f.fed.changes.emit('changed', 'topology', 'fed')
   const view = await panel.view(target, caps)
   expect(nodes(view).some(n => n.type === 'form')).toBe(false)

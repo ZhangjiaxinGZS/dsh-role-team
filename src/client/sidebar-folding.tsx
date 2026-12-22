@@ -37,12 +37,18 @@ const SINGLE_CHILD_SLOTS = new Set<NativeChildSlot>(['sidebar.workspaces.directo
 export interface TeamFoldingSnapshot {
   readonly hiddenToLeader: ReadonlyMap<SessionId, SessionId>
   readonly leaderToActiveMembers: ReadonlyMap<SessionId, readonly SessionId[]>
+  readonly leaderHasActiveDelegations: ReadonlySet<SessionId>
+  readonly leaderHasPendingApproval: ReadonlySet<SessionId>
+  readonly leaderHasBusySubwork: ReadonlySet<SessionId>
   readonly knownSessions: ReadonlySet<SessionId>
 }
 
 export const EMPTY_FOLDING_SNAPSHOT: TeamFoldingSnapshot = {
   hiddenToLeader: new Map(),
   leaderToActiveMembers: new Map(),
+  leaderHasActiveDelegations: new Set(),
+  leaderHasPendingApproval: new Set(),
+  leaderHasBusySubwork: new Set(),
   knownSessions: new Set(),
 }
 
@@ -50,6 +56,9 @@ export function buildTeamFoldingSnapshot(runs: readonly Run[]): TeamFoldingSnaps
   if (!runs.length) return EMPTY_FOLDING_SNAPSHOT
   const hiddenToLeader = new Map<SessionId, SessionId>()
   const leaderToActiveMembers = new Map<SessionId, readonly SessionId[]>()
+  const leaderHasActiveDelegations = new Set<SessionId>()
+  const leaderHasPendingApproval = new Set<SessionId>()
+  const leaderHasBusySubwork = new Set<SessionId>()
   const knownSessions = new Set<SessionId>()
   const leaders = new Set<SessionId>()
 
@@ -57,9 +66,16 @@ export function buildTeamFoldingSnapshot(runs: readonly Run[]): TeamFoldingSnaps
     const leaderId = run.rootSessionId as SessionId
     leaders.add(leaderId)
     knownSessions.add(leaderId)
-    if (run.status === 'active' && run.memberSessionIds?.length) {
-      const activeMembers = run.memberSessionIds.filter((id) => id !== leaderId) as SessionId[]
-      if (activeMembers.length) leaderToActiveMembers.set(leaderId, activeMembers)
+    if (run.status === 'active') {
+      if ((run.activeDelegationCount ?? 0) > 0) leaderHasActiveDelegations.add(leaderId)
+      if ((run.pendingApprovalCount ?? 0) > 0) leaderHasPendingApproval.add(leaderId)
+      if ((run as { busySessionIds?: readonly string[] }).busySessionIds?.length) {
+        leaderHasBusySubwork.add(leaderId)
+      }
+      if (run.memberSessionIds?.length) {
+        const activeMembers = run.memberSessionIds.filter((id) => id !== leaderId) as SessionId[]
+        if (activeMembers.length) leaderToActiveMembers.set(leaderId, activeMembers)
+      }
     }
     const hidden = new Set<string>([...(run.hiddenSessionIds ?? []), ...(run.memberSessionIds ?? [])])
     hidden.delete(leaderId)
@@ -72,8 +88,23 @@ export function buildTeamFoldingSnapshot(runs: readonly Run[]): TeamFoldingSnaps
   // Never hide a session that is currently an active/archived team's own leader row.
   for (const leaderId of leaders) hiddenToLeader.delete(leaderId)
 
-  if (!hiddenToLeader.size && !leaderToActiveMembers.size) return EMPTY_FOLDING_SNAPSHOT
-  return { hiddenToLeader, leaderToActiveMembers, knownSessions }
+  if (
+    !hiddenToLeader.size &&
+    !leaderToActiveMembers.size &&
+    !leaderHasActiveDelegations.size &&
+    !leaderHasPendingApproval.size &&
+    !leaderHasBusySubwork.size
+  ) {
+    return EMPTY_FOLDING_SNAPSHOT
+  }
+  return {
+    hiddenToLeader,
+    leaderToActiveMembers,
+    leaderHasActiveDelegations,
+    leaderHasPendingApproval,
+    leaderHasBusySubwork,
+    knownSessions,
+  }
 }
 
 const listCache = new WeakMap<SessionListState, WeakMap<TeamFoldingSnapshot, SessionListState>>()
@@ -86,7 +117,7 @@ export function projectSessionList(
   list: SessionListState,
   index: TeamFoldingSnapshot,
 ): SessionListState {
-  if (!index.hiddenToLeader.size && !index.leaderToActiveMembers.size) return list
+  if (!index.hiddenToLeader.size && !index.leaderToActiveMembers.size && !index.leaderHasBusySubwork.size) return list
   let byIndex = listCache.get(list)
   const cached = byIndex?.get(index)
   if (cached) return cached
@@ -115,11 +146,16 @@ export function projectSessionList(
     }
   }
 
-  for (const [leaderId, activeMembers] of index.leaderToActiveMembers) {
+  const listLeaders = new Set<SessionId>([
+    ...index.leaderToActiveMembers.keys(),
+    ...index.leaderHasBusySubwork,
+  ])
+  for (const leaderId of listLeaders) {
+    const activeMembers = index.leaderToActiveMembers.get(leaderId) ?? []
     const leader = (byId ?? list.byId)[leaderId]
     if (!leader) continue
     let maxUpdatedAt = leader.updatedAt
-    let anyRunning = leader.running
+    let anyRunning = leader.running || index.leaderHasBusySubwork.has(leaderId)
     let keepVisible = false
     for (const memberId of activeMembers) {
       const member = list.byId[memberId]
@@ -164,19 +200,34 @@ export function projectSessionStatuses(
   statuses: SessionStatusSnapshot,
   index: TeamFoldingSnapshot,
 ): SessionStatusSnapshot {
-  if (!index.leaderToActiveMembers.size) return statuses
+  if (
+    !index.leaderToActiveMembers.size &&
+    !index.leaderHasActiveDelegations.size &&
+    !index.leaderHasPendingApproval.size &&
+    !index.leaderHasBusySubwork.size
+  ) {
+    return statuses
+  }
   let byIndex = statusCache.get(statuses)
   const cached = byIndex?.get(index)
   if (cached) return cached
 
+  const leaders = new Set<SessionId>([
+    ...index.leaderToActiveMembers.keys(),
+    ...index.leaderHasActiveDelegations,
+    ...index.leaderHasPendingApproval,
+    ...index.leaderHasBusySubwork,
+  ])
   let next: Map<SessionId, SessionStatus> | undefined
-  for (const [leaderId, members] of index.leaderToActiveMembers) {
+  for (const leaderId of leaders) {
+    const members = index.leaderToActiveMembers.get(leaderId) ?? []
     const base = statuses.get(leaderId)
     let running = base?.running
     let pendingInteraction = base?.pendingInteraction
     let pendingRank = interactionRank(pendingInteraction?.kind)
-    const completionUnread = base?.completionUnread ?? false
-    const completionFailed = base?.completionFailed ?? false
+    const hasDelegations = index.leaderHasActiveDelegations.has(leaderId)
+    const hasPendingApproval = index.leaderHasPendingApproval.has(leaderId)
+    const hasBusySubwork = index.leaderHasBusySubwork.has(leaderId)
 
     for (const memberId of members) {
       const m = statuses.get(memberId)
@@ -189,9 +240,27 @@ export function projectSessionStatuses(
       }
     }
 
+    if (hasDelegations || hasBusySubwork) running = true
+    if (hasPendingApproval && pendingRank < interactionRank('approval')) {
+      pendingRank = interactionRank('approval')
+      pendingInteraction = {
+        sessionId: leaderId,
+        key: 'team-approval',
+        kind: 'approval',
+      } as SessionStatus['pendingInteraction']
+    }
+
+    // Suppress intermediate false-completion unread dots while any member is
+    // running, awaiting approval, or has open async delegations / subwork in flight.
+    const teamStillInFlight = running === true || pendingInteraction !== undefined || hasDelegations || hasPendingApproval || hasBusySubwork
+    const completionUnread = teamStillInFlight ? false : (base?.completionUnread ?? false)
+    const completionFailed = base?.completionFailed ?? false
+
     const changed = !base
       ? (running === true || pendingInteraction !== undefined)
-      : (base.running !== running || base.pendingInteraction !== pendingInteraction)
+      : (base.running !== running ||
+          base.pendingInteraction !== pendingInteraction ||
+          (base.completionUnread ?? false) !== completionUnread)
     if (changed) {
       if (!next) next = new Map(statuses)
       next.set(leaderId, { running, pendingInteraction, completionUnread, completionFailed })
@@ -228,6 +297,9 @@ function sameSnapshot(a: TeamFoldingSnapshot, b: TeamFoldingSnapshot): boolean {
   if (
     a.hiddenToLeader.size !== b.hiddenToLeader.size
     || a.leaderToActiveMembers.size !== b.leaderToActiveMembers.size
+    || a.leaderHasActiveDelegations.size !== b.leaderHasActiveDelegations.size
+    || a.leaderHasPendingApproval.size !== b.leaderHasPendingApproval.size
+    || a.leaderHasBusySubwork.size !== b.leaderHasBusySubwork.size
   ) return false
   for (const [k, v] of a.hiddenToLeader) {
     if (b.hiddenToLeader.get(k) !== v) return false
@@ -235,6 +307,15 @@ function sameSnapshot(a: TeamFoldingSnapshot, b: TeamFoldingSnapshot): boolean {
   for (const [k, v] of a.leaderToActiveMembers) {
     const bv = b.leaderToActiveMembers.get(k)
     if (!bv || bv.length !== v.length || v.some((id, i) => bv[i] !== id)) return false
+  }
+  for (const k of a.leaderHasActiveDelegations) {
+    if (!b.leaderHasActiveDelegations.has(k)) return false
+  }
+  for (const k of a.leaderHasPendingApproval) {
+    if (!b.leaderHasPendingApproval.has(k)) return false
+  }
+  for (const k of a.leaderHasBusySubwork) {
+    if (!b.leaderHasBusySubwork.has(k)) return false
   }
   return true
 }

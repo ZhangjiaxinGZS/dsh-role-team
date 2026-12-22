@@ -84,12 +84,12 @@ $$\text{Seat State} = \underbrace{\text{Control Plane（宿主托管 · 压缩�
 
 在多席并发协作中，每个席位的单个**执行回合**（Execution Turn：`turn/start → turn/end`）与一条向上级承担交付责任的**因果线程**（Causal Thread）在结算层绑定为原子单位——自动结算只在 `turn/end` 触发，且仅取本轮最终无工具正文作为对外交付。若把不具备当前回合控制权的外部来信硬插进进行中的回合（`steer`），就会导致**执行回合与因果线程混用**；而在合法纵向打断时若不显式揭示交付边界，又会导致**交付边界静默脱节**。因此必须满足两条底层公理：
 
-$$\text{Queue}(e_{\text{in}}) = \begin{cases} \text{steer（next-step，同回合实时接管）}, & \text{rel}(e_{\text{in}}) \in \{\text{parent},\;\text{child}\} \text{ 且非 } \text{notice} \text{ 且目标 } \text{running} \\ \text{followup（next-turn，回合边界隔离排队）}, & \text{rel}(e_{\text{in}}) = \text{sibling} \text{（无论 } \text{running/idle}\text{），或非 } \text{notice} \text{ 唤醒 } \text{idle} \\ \text{inject（next-step，静默附着不唤醒）}, & \text{intent} = \text{notice（仅 } \text{running}\text{）或非末份结算缓冲} \end{cases}$$
+$$\text{Queue}(e_{\text{in}}) = \begin{cases} \text{steer（next-step，同回合实时接管）}, & \big(\text{rel}(e_{\text{in}}) = \text{child} \lor e_{\text{in}}.\text{urgent}\big) \text{ 且非 } \text{notice} \text{ 且目标 } \text{running} \\ \text{followup（next-turn，回合边界隔离排队）}, & \text{rel}(e_{\text{in}}) = \text{sibling} \text{，或非紧急上行 } \text{rel}(e_{\text{in}}) = \text{parent} \text{，或非 } \text{notice} \text{ 唤醒 } \text{idle} \\ \text{inject（next-step，静默附着不唤醒）}, & \text{intent} = \text{notice（仅 } \text{running}\text{）或单跳被动 } [\text{静默同步}] \end{cases}$$
 
-1. **公理 ①（因果权威归位律）**：
-   - **同级**（`sibling`，含 `question` 与 `handoff`）不拥有打断当前父委派执行回合的因果权威：对运行中席位必须走 `followup`（`next-turn`），让当前父委派回合完整 `turn/end` 并把完整终稿干净结算给上级，随后立刻启新回合独立处理同级来信（`question` 以 `fromSiblingOnly → silent` 闭环，`handoff` 仅在接收方实际消费该交接的新回合中承接并关闭转移边）；对空闲席位同样走 `followup` 立即唤醒；
-   - **纵向控制闭环**（`parent` 上行请示/末份结算、`child` 下行派单/急令改向）保留 `steer`（`next-step`），确保下属跨分支阻塞实时唤醒 `wait_agent`（守住决策 2），上级急令与改向实时送达运行中下属；
-   - **`notice` 与非末份结算缓冲**保持 `inject`（`running` 静默附着，`idle` 拒发 `notice`，守住决策 1）。
+1. **公理 ①（因果权威归位律，经 `v0.7.0-rc.2` 纯异步内核进一步收紧）**：
+   - **同级**（`sibling`，含 `question` 与 `handoff`）与**普通非紧急上行**（`parent` 常规汇报/请示）均不拥有粗暴打断运行中目标回合的因果权威：对运行中席位一律走 `followup`（`next-turn`）回合边界排队，等当前回合干净 `turn/end` 后再启新回合消费（其中空闲主管收到的并发非紧急上行 `question` 在宿主进入 **1.5s 固定窗口合批**，遇人类输入、紧急中断或波次齐收 **0ms 抢占**）；`handoff` 仅在接收方实际消费该交接的新回合中承接并关闭转移边；同时移除“发问后必须 0 字节空文本”脆弱约定（发问后零后续工作工具且未收上级回复时，纵有等待语也保持委派挂起）；
+   - **下行控制与紧急中断**（`child` 下行派单/急令改向，或 `urgent: true` 异常崩溃急报）保留 `steer`（`next-step`），确保上级改向与异常中断实时送达运行中席位；
+   - **`notice` 与人类私聊写入触发的单跳被动 `[静默同步]`**保持 `inject`（`running` 静默附着，`idle` 拒发 `notice`；纯人类私聊无写入则 `silent`，有写入仅向直属上级投递非唤醒 `[静默同步]`，不吵醒空闲上级、不惊动总队长）；普通屏障先完工汇报不再借用 `inbox.nextStep`，改由宿主持久化独立缓冲箱 `stagedReports` 托管。
 2. **公理 ②（交付边界显式诚实律，`v7.3` → `v7.3.1` 泛化与对偶守卫）**：
    - 当**任意非环境 `next-step` 消息（`isTranscriptMessageSource`）**——不仅包括直属上级 `question`/`assign` 或人类直聊插话（`steer`），还包括同级/上级 `notice`（`inject`）、缓冲子结算（`inject`）等一切真正阻断 `turn/end` 并延长当前回合的转录消息——落在有活跃上级成员（非 `L0`、非单人队）已吐出非空无工具 `assistant/message` 之后、`turn/end` 之前、且其后尚未发出已确认的显式 direct `report` 给上级时，前段正文并未送达上级；
    - **严禁事后拼接历史正文**：在 `settlement.ts` 中拼接同轮多段历史输出会把已撤销、改向或纠错前的作废草稿一并泄露给上级，直接违背铁律 3（“一件事只进一次上级上下文”）；
@@ -109,22 +109,22 @@ $$P(v) = \big\{\,\text{duty}(u),\; \text{canDelegate}(u)\,\big\}_{u \in N_1(v)},
 
 $$E_{\text{barrier}}(p) = \big\{\,e \in E_{\text{open}}(p) \mid \neg e.\text{independent}\,\big\}$$
 
-1. **显式独立边零阻塞条件**：
-   - 当某次派单或交接显式声明 $e.\text{independent} = \text{true}$ 时，该边不阻塞常规屏障；一旦 $E_{\text{barrier}}(p) = \emptyset$，宿主立刻放行全部已缓冲的快批汇报（`barrier_settled` / 异步唤醒），即使仍有独立长任务在途也不拖慢快批交付；
-   - 仅关闭独立边的结算直接唤醒父席，绝不进入普通屏障缓冲。
-2. **尺度自适应长尾等待窗（`v7.5`）**：当 $E_{\text{barrier}}(p) \neq \emptyset$ 且已有 $k \ge 1$ 份快报进入缓冲、首份快报自派单至结单的实测耗时为 $d_1$ 时，宿主计算气泡早释窗口：
+1. **纯异步派单 + 宿主独立缓冲箱（`stagedReports`）+ 显式独立边零阻塞**：
+   - `v0.7.0-rc.2` 起，联邦席位彻底移除同步等待工具 `wait_agent`（仅当该席位运行原生私有子智能体时为私有子智能体保留）；主管派完单直接结束本轮进入空闲，先完工的普通屏障汇报持久化写入 `delegations-<hash>.json` 中的宿主独立缓冲箱 `stagedReports`（与会话 `inbox.nextStep` 彻底解耦，中途插问或人类私聊零抽干）；
+   - 当某次派单或交接显式声明 $e.\text{independent} = \text{true}$ 时，该边不阻塞常规屏障；一旦 $E_{\text{barrier}}(p) = \emptyset$，宿主立刻将 `stagedReports` 打包为单条幂等 `followup` 唤醒父席，即使仍有独立长任务在途也不拖慢快批交付；仅关闭独立边的结算直接唤醒父席，绝不进入普通屏障缓冲。
+2. **尺度自适应长尾等待窗（有限次新交付早醒）**：当 $E_{\text{barrier}}(p) \neq \emptyset$ 且已有 $k \ge 1$ 份快报进入 `stagedReports`、首份快报自派单至结单的实测耗时为 $d_1$ 时，宿主计算气泡早释窗口：
    $$W(k, d_1) = \text{clamp}\!\Big(\min\!\big(B / k,\; \alpha \cdot d_1\big),\; W_{\min},\; W_{\max}\Big)$$
    生产默认参数 $B = 180\text{s},\; \alpha = 2,\; W_{\min} = 30\text{s},\; W_{\max} = 180\text{s}$。短平快任务（如 $d_1 \approx 20\text{–}25\text{s}, k=1$）自动收缩至 $40\text{–}50\text{s}$ 止损（哪怕模型未传 `independent: true` 也能早释）；真实大型工程（$d_1 \approx 80\text{–}300\text{s}$）自动拉宽至 $167\text{–}180\text{s}$ 保持零误早醒。
-3. **单次退避与中层守门不变量**：计时器触发 `straggler_checkpoint` 前立即删除当前 `bufferedWave`，无新快报入缓冲绝不重装定时（单波次至多早醒 1 次，零周期骚扰）；同时中层主管的 `hasOpenChildren` 与 `ReportGuard` 始终检查完整 $E_{\text{open}}(p)$，防止在仍有独立/长尾子席运行时提前向上级谎报完工。
+3. **有限次新交付退避、跨回合定时义务与中层守门不变量**：仅当有新的下属完工入箱且仍有慢兄弟在跑时才允许触发早醒，单波次上限 `maxWakes = 3`（无新交付绝不按闹钟空醒）；中层可上报定时任务在 `hasOpenChildren` 时登记进持久化 `pendingSchedules` 跨回合义务表，待子结果收齐后再汇报真汇总；中层主管的 `hasOpenChildren` 与 `ReportGuard` 始终检查完整 $E_{\text{open}}(p)$ 以及活跃的 `ctx.jobs` 后台命令与原生私有子智能体，防止在仍有后台工作运行时提前向上级谎报完工。
 
-### 公式 9：前缀缓存守恒与两级简报 1 跳可见性方程（Prefix Cache Conservation & Two-Tier Scoped Visibility）
+### 公式 9：前缀缓存守恒与两级简报 1 跳可见性方程（Prefix Cache Conservation & Two-Tier 1-Hop Scoped Visibility）
 
 $$\text{CacheHit} = \frac{L_{\text{static\_prefix}}}{L_{\text{total\_input}}}, \qquad \Delta P_{\text{static}} \equiv 0$$
 
-$$\text{Vis}(\text{Charter}) = L_1 \cup L_2, \qquad \text{Vis}(\text{Brief}_s) = \{s\} \cup \text{Children}_1(s)$$
+$$\text{Vis}(\text{Charter}) = \{L_1\} \cup \text{Children}_1(L_1)\;\text{（即 } L_1 + L_2 \text{ 严格 1 跳，仅 } L_1 \text{ 可写）}, \qquad \text{Vis}(\text{Brief}_s) = \{s\} \cup \text{Children}_1(s)$$
 
 - **前缀冻结与后缀增量**：静态角色前缀与基础协作规则在同代内永不原地改写（$\Delta P_{\text{static}} \equiv 0$）；动态拓扑、总纲与小组简报更新全部走消息流尾部轻量增量追加，避免原地重写系统提示词击穿 Prompt Caching（两场连改 8 版简报实测缓存命中稳在 `93.26%–94.09%`，未命中输入直降 `40.0%–58.5%`）。
-- **两级真源与 1 跳严格可见性**：团队总纲（`Charter`）只对总队长及其直属主管（$L_1 \cup L_2$）可见，防止全局噪音灌爆 $L_3/L_4$ 基层窗口；各主管维护的小组简报（`Brief_s`）仅对自身及直属下属可见（严格 1 跳）；同轮同时更新简报与派单时强制简报先落盘再投递，消除“新派单配旧简报”的并发竞态。
+- **两级真源与 1 跳严格可见性**：团队总纲（`Charter`，500 字上限）严格仅对总队长及其直属主管（$L_1 \cup L_2$）1 跳可见（总队长 $L_1$ 独占写权），绝不越层透传给 $L_3/L_4$ 基层，避免跨层噪音与双头口径打架；$L_2$ 直属主管负责消化并只将本组相关约束、路径与验收口径翻译写入小组简报（`Brief_s`，800 字上限，仅主管自身及直属下属 1 跳可见）；同轮同时更新简报与派单时强制简报先落盘再投递，消除“新派单配旧简报”的并发竞态。
 
 ### 公式 10：同代前缀不可变与零点击版本热演化方程（In-Generation Prefix Immutability & Zero-Click Role/Memory Evolution）
 
@@ -433,8 +433,8 @@ $$\text{Vis}(\text{Charter}) = L_1 \cup L_2, \qquad \text{Vis}(\text{Brief}_s) =
 
 | 验证维度 | 核心验收门禁（对应三标尺） |
 |---|---|
-| **1 跳部门封装与禁止聚合（永久红线）** | `team-topology`、`list_agents` 与所有调度回执对直属下级仅投射 1-bit `canDelegate: boolean`（及直属级负载/归属冲突投影），绝不出现 `subtreeCapabilities` 或任何后代岗位标题、职能摘要、身份、会话与运行态冒泡；部门对外职责严格由主管自身 `title / summary / duty` 定义。 |
-| **回合隔离与交付边界诚实（`v7.3` / `v7.3.1`）** | ① 同级 `question` 到达运行中刚吐出长终稿席位走 `followup`，Turn 1 完整交付长终稿给上级，Turn 2 独立处理同级提问并 `silent` 结束；② 同级 `handoff` 到达运行中席位走 `followup`，原发方先结/后结两种时序均 0 丢边、0 双闭，重试严格幂等；③ 连续多条同级来信排队逐轮消费、空闲席位收同级来信立即唤醒；④ 在可向上结算且 `!hasOpenChildren` 的回合中，纵向 `steer`、人类插话及同级/上级 `notice`（`inject`）落在无工具终稿后精确触发 1 次双语交付提醒，连发不刷屏、工具调用清空 `lastUndeliveredSeq`、`L0`/单人队 0 注入、`fromSiblingOnly` 纯同级回合（`D P Turn 2`）0 注入、混合 `{sibling + child}` 无父级义务回合（`C-clean Q@816`）`settlement` 判 `silent` 且 0 注入、有开放子委派的缓冲子结算 0 注入、已发 direct `report` 0 注入、真实 `BasicCompactionEngine` 压缩前后不误触/不漏触，且 `scheduleIds`/`human`/`subagent-settled`/`inboundHandoff` 历史行为 100% 保持；⑤ 下属上行 `question` 仍走 `steer` 实时唤醒 `wait_agent`（决策 2 零回退）。 |
+| **1 跳部门封装与禁止聚合（永久红线）** | `team-topology`、`list_agents` 与所有调度回执对直属下级仅投射 1-bit `canDelegate: boolean`（及直属级负载/归属冲突投影），绝不出现 `subtreeCapabilities` 或任何后代岗位标题、职能摘要、身份、会话与运行态冒泡；部门对外职责严格由主管自身 `title / summary / duty` 定义；团队总纲（`Charter`）严守 `L1 + L2` 1 跳可见（不越层透传 `L3/L4`，降级/失去直属关系自动撤回），由 `L2` 主管消化翻译写入直属小组简报。 |
+| **回合隔离与交付边界诚实（`v7.3` → `v0.7.0-rc.2`）** | ① 同级 `question` 到达运行中刚吐出长终稿席位走 `followup`，Turn 1 完整交付长终稿给上级，Turn 2 独立处理同级提问并 `silent` 结束；② 同级 `handoff` 到达运行中席位走 `followup`，原发方先结/后结两种时序均 0 丢边、0 双闭，重试严格幂等；③ 连续多条同级来信排队逐轮消费、空闲席位收同级来信立即唤醒；④ 在可向上结算且 `!hasOpenChildren` 的回合中，下行 `steer`、人类插话及 `notice`（`inject`）落在无工具终稿后精确触发 1 次双语交付提醒，连发不刷屏、工具调用清空 `lastUndeliveredSeq`、`L0`/单人队 0 注入、`fromSiblingOnly` 纯同级回合 0 注入、混合 `{sibling + child}` 无父级义务回合 `settlement` 判 `silent` 且 0 注入、有开放子委派/后台 `ctx.jobs`/私有子智能体 0 注入、已发 direct `report` 0 注入、真实 `BasicCompactionEngine` 压缩前后不误触/不漏触；⑤ 仅下行 `child` 与 `urgent: true` 走 `steer`，普通上行汇报/请示遇目标忙走 `followup`；空闲上级非紧急请示走 `1.5s` 合批 + `0ms` 人类/紧急抢占；发问后无后续工作工具时纵有等待语仍保持委派挂起；⑥ 人类直聊无写入 `silent`，有写入仅投递 1 跳非唤醒 `[静默同步]`。 |
 | **调度事实与 SOP** | 覆盖单人、叶席、缩编、二至四层、审批停机及未读汇合。复刻 K/A 负载与 E1/G 冲突，核验重试、重启、压缩、结单及撤席换代后无残留，动态事实不刷新前缀与拓扑。 |
 | **`notice` 空闲拒发** | ① `running` 席位收到 `notice` 保持 100% 送达不唤醒；② `idle` 席位返回 `accepted: false, reason: 'recipient_idle'`，会话结束时 `canceled` 死信数 = **0**；③ 上行 `notice` 仍 100% 拒绝。 |
 | **上行协同保真** | 保持四原语不变；`Commit0 D` 同类强耦合场景跨分支阻塞仍可实时经 `question` 唤醒路由，不退化为二轮串行返工。 |
@@ -442,7 +442,7 @@ $$\text{Vis}(\text{Charter}) = L_1 \cup L_2, \qquad \text{Vis}(\text{Brief}_s) =
 | **统一自领账本与 10 类极端工况** | ① `update_scoped_brief({ ownScopes })` 与活跃委派双向互检（先子派后自领弹 `subtreeScopeConflicts` 不漏孙席名；先自领后子派不被祖先规则误放行）；② 覆盖单人团队、动态缩编至 1 人、1+1/单链 4 层、异步 Fan-In 存活与完全收尾自动释放、换代/重启/压缩恢复、同名席位、`balanced` 模式、`v6 C/D` 真实开局事件回放。 |
 | **压缩免疫控制面** | 构造真实触发 `compaction/summary` 的集成测试：① 压缩后下一 `pre-step` 自动恢复 `topology` + `policy` + `briefs` + **跨回合未结的活跃委派与 `ownScopes`/`scopes` 快照**；② **跨回合**加载过且被压缩驱逐的 `role-exp-*` 卡必触发 1～2 行显式驱逐告知（重新调用 `skill` 后清除告知）；**同轮中途**被驱逐的小卡按预算直注，历史旧任务大卡不塞全文；③ `CONTEXT_WINDOW_EXCEEDED` 溢出重试覆盖全席。 |
 | **全层级止损与防污染** | 在 `SWE12 C` 同类只读测试沙箱场景下：总队长与中层在收到明确沙箱只读说明后停止无反例二次 `assign`/`question`；**0 次**临时修改生产文件插探针；团队墙钟与二轮返工税相对 `v5 C-clean` 显著下降且不损失通过率。 |
-| **解耦汇合与尺度自适应长尾早释（`v7.4` / `v7.5`）** | ① 显式 `independent: true` 边不阻塞普通屏障且结单直醒父席，`wait_agent(barrier/any/all)` 精确区分三模式；② `clamp(min(180s/k, 2*d1), 30s, 180s)` 在 `k=2`（`90s`）与 `k=1`（`2*d1`）均按预算单次触发 `straggler_checkpoint` 并立刻清除 wave 退避（0 反复骚扰）；③ 4 层 13 席大型工程（Cookiecutter D）`straggler_checkpoint = 0` 误早醒，且中层 `hasOpenChildren` / `ReportGuard` 仍全量守门。 |
+| **纯异步宿主内核、解耦汇合与长尾早释（`v7.4` → `v0.7.0-rc.2`）** | ① 联邦席位默认不暴露 `wait_agent`（仅当拥有原生私有子智能体时保留），派单结束即空闲；② 普通屏障先完工汇报持久化存入宿主独立缓冲箱 `stagedReports`（彻底脱离 `inbox.nextStep`，中途插问或私聊零抽干），显式 `independent: true` 边不阻塞普通屏障且结单直醒父席；③ `clamp(min(180s/k, 2*d1), 30s, 180s)` 仅在有新交付到达时早醒（每波上限 `maxWakes = 3`，无新交付绝不空醒），4 层 13 席 Cookiecutter 0 误早醒；④ 中层可上报定时任务遇 `hasOpenChildren` 挂入跨回合 `pendingSchedules`，子结后再汇报真日报；⑤ `hasOpenChildren` / `ReportGuard` / `activity()` 同步纳入 `ctx.jobs` 与原生私有子智能体，`interruptTeam` 经 `interruptEpoch` + `jobs.wait` 后 `jobs.kill` + `closeAllOpenDelegations` 保证 0 僵尸边与 0 幽灵唤醒。 |
 | **同代前缀不可变与零点击热演化（`v7.5`）** | ① 同代 $P_0(g)$ 逐字节不可变（`uniqueSystemHash0Count = 1`、`systemCount = 1`），且初始 $P_0$ 含静态版本让权条款（破除 `system > user` 双头残留）；② 零点击原地更新 `role.md` 与同名/新增经验卡后，未改席位 0 噪音，已改席位自动收到 `<role-upgrade-delta>` 与同名旧卡 `RED LINE` 作废声明；③ 超预算 10KB+ 大卡走截断预览并诱导模型二次调用 `skill` 读入尾部新规；④ 真实 `/compact` 压缩驱逐与 `CONTEXT_WINDOW_EXCEEDED` 溢出重试均自动按 $\Delta(S_{\text{base}}, S_{\text{latest}})$ 补发恢复增量。 |
 
 ---

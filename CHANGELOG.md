@@ -4,6 +4,37 @@ All notable changes to `dsh-role-team` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0-rc.2] - 2026-12-22
+
+### Added
+- **Pure-async federated host kernel (`stagedReports`, `pendingSchedules`, `QuestionCoalescer`, `interruptEpoch`)**:
+  - Removed synchronous `wait_agent` from the federated delegation path (retaining it only while a seat runs its own native private subagents); supervisors delegate and return to idle immediately while the UI clearly surfaces live awaiting-delegation progress.
+  - Moved barrier-buffered child reports out of session `nextStep` inboxes into a host-persisted `stagedReports` staging ledger inside `delegations-<hash>.json`, preventing mid-wave questions or human private chats from prematurely draining half-wave results, and flushing cleanly on wave completion or bounded adaptive straggler checkpoints (up to `maxWakes = 3`, re-arming only on new arrivals).
+  - Added durable cross-turn `pendingSchedules` obligations so middle managers triggered by `reportToParent: true` schedules never emit premature "dispatched" reports before sub-delegations finish.
+  - Added a `1,500ms` fixed-window non-urgent upward `question` coalescer for idle supervisors with `0ms` immediate preemption on human messages (verified `5ms` live), urgent signals, or wave flushes.
+  - Added per-run monotonic `interruptEpoch` and `waitForRunDeliveries` to make `interruptTeam` race-free against in-flight parallel `send_message` confirmations, leaving zero zombie delegations and zero ghost wakeups.
+- **Native `ctx.jobs` background-command & private-subagent live activity awareness**:
+  - Integrated DSH `ctx.jobs` and live native private subagent tracking into settlement gating, quiescence protection, `interruptTeam` (native `jobs.wait` before `jobs.kill` to suppress `dsh-tool-jobs` ghost wakeups), `getFederatedTeam().busySeatIds`, and `listTeams().busySessionIds`.
+  - Synchronized live spinning indicators across the top member bar, `"N running"` summary badge, expanded member tree, team list, and main sidebar folding whenever a seat is running a turn, background job, or private subagent, while suppressing false intermediate completion dots.
+- **Anti-split-brain arbitrary-layer human intervention & localized management controls**:
+  - Direct read-only human chat with any seat stays completely silent to supervisors; when a direct chat performs real write work, the host parks a non-waking 1-hop `[静默同步]` passive memo for the direct supervisor (keeping idle supervisors idle and leaders undisturbed).
+  - Added explicit non-closing interim milestone reports (`send_message(..., intent: "report", final: false)`).
+  - Replaced global busy-team locks with localized locks (adding members, renaming, resetting idle seats, editing briefs, and updating schedule scopes work concurrently while another seat is busy).
+  - Added in-place seat role switching (`previewTeamReorg.roleChanged` + `commitTeamReorg`), `unarchiveTeam` one-click archive restoration, smooth schedule handling on seat removal (`pause` / `transfer`), and `dispatchTask` to dispatch manual TaskBoard items directly into live delegations that auto-complete on settlement.
+- **Workbench de-jargoning, 4-state UI, and DSH Go / mobile alignment**:
+  - Stripped machine-only protocol framing from both collapsed previews and expanded message bodies, rendered image/file blocks cleanly instead of raw JSON, surfaced live leader progress bars and 1-click pending-approval jumps, unified member row actions/menus, and simplified default schedule forms.
+  - Unlocked 3–4 layer Team Charter editing, one-tap Stop Team, and running vs. approval status separation in DSH Go, and grouped mobile web menus cleanly.
+
+### Fixed
+- **Antigravity / Go RE2 JSON Schema compatibility for coaching tools**: Moved `\u2028`/`\u2029` line-separator validation in `memoryMeta.shape.when` and `memoryWriteFields.shape.title` from `.regex(...)` to `.refine(...)`, keeping `^[^\r\n]+$` in emitted JSON Schema so `remember_experience` and `revise_experience` validate cleanly under Draft 2020-12 Go RE2 validators (such as Antigravity executors).
+- **Model-agnostic unanswered-`question` settlement**: Removed the brittle empty-text hash convention so seats outputting polite waiting phrases after `send_message(parent, intent: "question")` reliably keep parent delegations open across DeepSeek, Codex, and Gemini models.
+- **Clean plugin unload/reload ordering**: Awaited idempotent `lastFederation?.dispose()` before closing the `role_team_federation` storage domain in `src/host/index.ts`, eliminating `domain "role_team_federation" is closed` errors during live subagent `pre-step` hooks; switched `listTeams` native-tree busy lookup to `this.ctx.get('agents')`; added `repeat-tool-reminder` to `ambientKinds`.
+- **Team Charter encapsulation preserved**: Kept Team Charter strictly 1-hop visible to `L1 + L2` (with middle managers translating group-relevant constraints into 1-hop Scoped Briefs).
+
+### Documentation & Verification
+- Synchronized `README.md`, `README.zh-CN.md`, `docs/articles/`, `docs/FEDERATION-COLLABORATION-THEORY.md`, `docs/FEDERATION-IRON-LAWS.md`, `docs/DESIGN.md`, `docs/HOST-API.md`, and updated architecture/mechanism diagrams for the pure-async host kernel.
+- Verified with **1,277 / 1,277** passing automated tests across 37 suites and live DSH `0.3.0-rc.4` + DeepSeek 4.1 Flash (`low`) runs: `Exp C1–C6` adversarial checks, Commit0 Cookiecutter 4L (`367/367`, `6.40m`), Commit0 Jinja 3L 13-seat (`851/851`, `99.14%` KV cache, `-82.5%` messages), and AutomationBench 3L (`81/81`, `100.0%`, `4/4`).
+
 ## [0.7.0-rc.1] - 2026-12-21
 
 ### Added

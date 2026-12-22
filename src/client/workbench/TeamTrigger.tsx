@@ -20,6 +20,125 @@ const statusLabels: Readonly<Partial<Record<string, Parameters<Text>[0]>>> = {
   'max-tokens': 'reportLimit', refusal: 'reportRefused',
 }
 
+const relationLabels = {
+  parent: 'reportRelationParent',
+  child: 'reportRelationChild',
+  peer: 'reportRelationPeer',
+} as const
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return ''
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function imageSrcOf(record: Record<string, unknown>, nested?: Record<string, unknown>): string | undefined {
+  for (const obj of [record, nested]) {
+    if (!obj) continue
+    for (const key of ['dataUrl', 'url', 'src'] as const) {
+      const value = obj[key]
+      if (typeof value === 'string' && /^(?:https?:|data:image\/|blob:)/i.test(value)) return value
+    }
+    const source = obj.source
+    if (source && typeof source === 'object') {
+      const s = source as Record<string, unknown>
+      if (typeof s.data === 'string' && s.data.length > 0 && typeof s.media_type === 'string' && s.media_type.startsWith('image/')) {
+        return `data:${s.media_type};base64,${s.data}`
+      }
+      if (typeof s.url === 'string' && /^(?:https?:|data:image\/|blob:)/i.test(s.url)) return s.url
+    }
+  }
+}
+
+function AttachmentBlock({ block, t }: { block: unknown; t: Text }) {
+  if (!block || typeof block !== 'object') {
+    return <div className="rt-report-attachment"><span>{t('reportUnknownAttachment')}</span></div>
+  }
+  const record = block as Record<string, unknown>
+  const type = typeof record.type === 'string' ? record.type : ''
+  const nested = record.attachment && typeof record.attachment === 'object'
+    ? (record.attachment as Record<string, unknown>)
+    : record.resource && typeof record.resource === 'object'
+      ? (record.resource as Record<string, unknown>)
+      : undefined
+  const mediaType =
+    (typeof record.mediaType === 'string' && record.mediaType) ||
+    (typeof record.mimeType === 'string' && record.mimeType) ||
+    (typeof nested?.mediaType === 'string' && nested.mediaType) ||
+    (typeof nested?.mimeType === 'string' && nested.mimeType) ||
+    ''
+  const name =
+    (typeof record.filename === 'string' && record.filename) ||
+    (typeof record.name === 'string' && record.name) ||
+    (typeof record.title === 'string' && record.title) ||
+    (typeof nested?.filename === 'string' && nested.filename) ||
+    (typeof nested?.name === 'string' && nested.name) ||
+    (typeof nested?.title === 'string' && nested.title) ||
+    (typeof record.path === 'string' && record.path.split(/[\\/]/).filter(Boolean).at(-1)) ||
+    (typeof nested?.uri === 'string' && nested.uri.split(/[\\/]/).filter(Boolean).at(-1)) ||
+    ''
+  const bytes =
+    typeof record.bytes === 'number' ? record.bytes
+      : typeof record.size === 'number' ? record.size
+      : typeof nested?.bytes === 'number' ? nested.bytes
+      : typeof nested?.size === 'number' ? nested.size
+      : undefined
+  const width = typeof record.width === 'number' ? record.width : typeof nested?.width === 'number' ? nested.width : undefined
+  const height = typeof record.height === 'number' ? record.height : typeof nested?.height === 'number' ? nested.height : undefined
+
+  const isImage = type === 'image' || mediaType.startsWith('image/')
+  if (isImage) {
+    const src = imageSrcOf(record, nested)
+    const subtype = mediaType.startsWith('image/') ? mediaType.slice(6).toUpperCase() : ''
+    const dims = width && height ? `${width}×${height}` : ''
+    const size = bytes !== undefined ? formatBytes(bytes) : ''
+    const meta = [subtype, dims, size].filter(Boolean).join(' · ')
+    if (src) {
+      return (
+        <figure className="rt-report-image-card">
+          <img className="rt-report-image" src={src} alt={name || t('reportImageAttachment')} loading="lazy" />
+          {(name || meta) && <figcaption>{[name, meta].filter(Boolean).join(' · ')}</figcaption>}
+        </figure>
+      )
+    }
+    return (
+      <div className="rt-report-attachment" data-kind="image">
+        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.3" />
+          <circle cx="5.5" cy="6.5" r="1" fill="currentColor" />
+          <path d="M3.2 11.5 6.8 8.2 9.2 10.4 11 8.8 13.2 11.5" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        <strong>{name || t('reportImageAttachment')}</strong>
+        {meta && <small>{meta}</small>}
+      </div>
+    )
+  }
+
+  const isFile = type === 'file' || type === 'document' || type === 'resource' || type === 'audio' || type === 'video' || !!name
+  if (isFile) {
+    const meta = [mediaType && mediaType.split('/').at(-1)?.toUpperCase(), bytes !== undefined ? formatBytes(bytes) : ''].filter(Boolean).join(' · ')
+    return (
+      <div className="rt-report-attachment" data-kind="file">
+        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path d="M4 2.2h5.2L12.5 5.5v8.3a.8.8 0 0 1-.8.8H4a.8.8 0 0 1-.8-.8V3a.8.8 0 0 1 .8-.8Z" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+          <path d="M9 2.4v3.3h3.3" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+        </svg>
+        <strong>{name || t('reportFileAttachment')}</strong>
+        {meta && <small>{meta}</small>}
+      </div>
+    )
+  }
+
+  const fallbackText = typeof record.text === 'string' ? record.text.trim().slice(0, 120) : ''
+  return (
+    <div className="rt-report-attachment" data-kind="unknown">
+      <strong>{t('reportUnknownAttachment')}</strong>
+      {(type || fallbackText) && <small>{[type, fallbackText].filter(Boolean).join(' · ')}</small>}
+    </div>
+  )
+}
+
 function ReportBody({ message, t, id, clamp }: { clamp: boolean; message: Message; t: Text; id: string }) {
   const content = useRef<HTMLDivElement>(null)
   const [long, setLong] = useState(false), [full, setFull] = useState(false)
@@ -35,11 +154,17 @@ function ReportBody({ message, t, id, clamp }: { clamp: boolean; message: Messag
   return <div id={id} className="rt-report">
     <div className="rt-report-window" data-full={!clamp || (long && full) || undefined} id={id + '-body'}>
       <div className="rt-team-trigger-body" ref={content}>
+        {message.scope && (
+          <div className="rt-report-meta">
+            <span className="rt-report-scope-tag">{t('reportScopeLabel')}</span>
+            <span className="rt-report-scope-value">{message.scope}</span>
+          </div>
+        )}
         {message.omitted && <small>{t('reportAlreadySent')}</small>}
         {message.parts.map((part, i) => 'text' in part
           ? part.text.trim() && <MarkdownText key={i} text={part.text} omitHtml labels={{
             code: { copyLabel: t('copyCode'), copiedLabel: t('copiedCode') }, footnotes: t('footnotes'),
-          }} /> : <pre key={i}>{JSON.stringify(part.block, null, 2)?.slice(0, 8000)}</pre>)}
+          }} /> : <AttachmentBlock key={i} block={part.block} t={t} />)}
       </div>
     </div>
     {long && <footer data-clamped={!full || undefined}><button type="button" aria-controls={id + '-body'} aria-expanded={full}
@@ -64,13 +189,18 @@ export function TeamMessageCard({ message, name, time, t, fromParent = false }: 
   const id = useId()
   const date = new Date(time)
   const title = t('messageFrom').replace('{name}', () => name)
+  const relation = message.relation ? t(relationLabels[message.relation]) : undefined
   const status = message.status && Object.hasOwn(statusLabels, message.status) ? statusLabels[message.status] : undefined
   const markdown = fromParent ? '' : teamMessagePreviewMarkdown(message)
   const summary = useMemo(() => fromParent ? '' : extractMarkdownPlainText(markdown, { mode: 'first-line' }), [fromParent, markdown])
   const alert = message.settled && message.status && message.status !== 'completed'
   return <section className="rt-team-trigger" data-turn-trigger data-alert={alert || undefined} data-status={message.status}>
     <button type="button" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
-      <span className="rt-report-sender">{title}{message.settled && <span className="rt-report-status">{' · ' + t(status ?? 'reportEnded')}</span>}</span>
+      <span className="rt-report-sender">
+        {title}
+        {relation && <span className="rt-report-relation-tag">{relation}</span>}
+        {message.settled && <span className="rt-report-status">{' · ' + t(status ?? 'reportEnded')}</span>}
+      </span>
       {!open && !fromParent && <span className="rt-report-summary">{summary}</span>}
       <time dateTime={date.toISOString()} title={date.toLocaleString()}>{date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
       <IconChevronDownOutlineRegular size={12} />

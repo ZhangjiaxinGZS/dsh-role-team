@@ -796,6 +796,29 @@ export class TeamRuntime {
       return this.finishArchive(runId)
     })
   }
+  async unarchiveTeam(runId: string): Promise<{ runId: string; status: 'active' }> {
+    return this.ordered(runId, async () => {
+      const run = this.index.runs.get(runId)
+      if (!run) throw new Error('Team not found')
+      if (run.status === 'active') return { runId, status: 'active' as const }
+      if (run.status !== 'archived') throw new Error('Only archived teams can be restored')
+      await this.native.ctx.workspaceRegistry.unarchiveSession(run.rootSessionId as SessionId)
+      const seats = this.index.seats.list().filter(s => s.runId === runId && s.status === 'active')
+      for (const seat of seats) {
+        if (seat.currentSessionId !== run.rootSessionId) {
+          await this.native.ctx.workspaceRegistry.unarchiveSession(seat.currentSessionId as SessionId)
+        }
+      }
+      const restored = await this.index.runs.update(runId, r => ({
+        ...r,
+        status: 'active',
+        updatedAt: new Date().toISOString(),
+      }))
+      await this.native.attachLeader(restored)
+      await this.reattachLive()
+      return { runId, status: 'active' as const }
+    })
+  }
   private async finishArchive(runId: string) {
     for (const s of this.getTeam(runId).seats)
       await this.index.seats.update(s.seatId, (value) => ({ ...value, status: 'archived' }))

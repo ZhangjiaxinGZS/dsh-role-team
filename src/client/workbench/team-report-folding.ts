@@ -9,11 +9,45 @@ const BRACKETED_SETTLEMENT_HEADER =
 const LEGACY_SETTLEMENT_HEADER =
   /^([^\r\n·]+) · turn (\d+) · (human|agent|mixed|system) · ([a-z-]+)(?: · (?:部分结果|partial result))?(?:\r?\n|$)/
 const DIRECT_MESSAGE_HEADER =
-  /^\[(?:上级来信|下属来信|同级来信|Supervisor message|Direct report(?: message)?|Peer message) · [^\r\n\]]+\](?:[ \t]+(?:纯文字不会发回同级[^\r\n]*|Plain text is not sent back[^\r\n]*))?[ \t]*$/
+  /^\[(上级来信|下属来信|同级来信|Supervisor message|Direct report(?: message)?|Peer message) · [^\r\n\]]+\](?:[ \t]+(?:纯文字不会发回同级[^\r\n]*|Plain text is not sent back[^\r\n]*))?[ \t]*$/
 const DIRECT_MESSAGE_SCOPE =
-  /^(?:本次派单范围(?:[\s:：[\u3000]|$)|(?:Current assignment scope|Delegated scopes)(?:[\s:[\u3000]|$))/i
+  /^(?:本次派单范围|Current assignment scope|Delegated scopes)(?:[\s:：[\u3000](.*))?$/i
 const SIBLING_HINT_LINE =
   /^(?:纯文字不会发回同级。|Plain text is not sent back\.)[^\r\n]*$/
+
+export type DirectMessageRelation = 'parent' | 'child' | 'peer'
+
+export interface DirectMessageFraming {
+  readonly relation?: DirectMessageRelation
+  readonly scope?: string
+  readonly body: string
+}
+
+function parseRelation(label: string): DirectMessageRelation {
+  if (label === '上级来信' || label === 'Supervisor message') return 'parent'
+  if (label === '同级来信' || label === 'Peer message') return 'peer'
+  return 'child'
+}
+
+function parseScopeText(line: string): string | undefined {
+  const bracket = /\[[^\r\n\]]*\]/.exec(line)
+  if (bracket) {
+    try {
+      const parsed: unknown = JSON.parse(bracket[0])
+      if (Array.isArray(parsed)) {
+        const items = parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        if (items.length) return items.join(', ')
+      }
+    } catch { /* Fall back to plain-text parsing below. */ }
+  }
+  const rest = line
+    .replace(/^(?:本次派单范围|Current assignment scope|Delegated scopes)[\s:：\u3000]*/i, '')
+    .replace(/(?:。|\.\s+)(?:未列出的共享或相邻项|Confirm unlisted shared)[\s\S]*$/i, '')
+    .trim()
+    .replace(/[。.]$/, '')
+    .trim()
+  return rest || undefined
+}
 
 export interface FederationSettlementHeader {
   readonly label: string
@@ -61,32 +95,43 @@ export function parseFederationSettlementHeader(
 }
 
 /**
- * Strip leading federated direct-message framing lines (sender relation header,
- * delegated scope line, and sibling plain-text hint) so collapsed card previews
- * show actual message content on line 1.
+ * Extract structured metadata (sender relation & assignment scope) and strip
+ * leading federated direct-message framing lines so both collapsed previews and
+ * expanded card bodies show clean human-facing content.
  */
-export function stripDirectMessageFraming(rawText: string): string {
+export function extractDirectMessageFraming(rawText: string): DirectMessageFraming {
   const lines = rawText.replace(TRIGGER_NOTICE, '').split(/\r?\n/)
   let i = 0
-  let sawHeader = false
+  let relation: DirectMessageRelation | undefined
+  let scope: string | undefined
   while (i < lines.length) {
     const trimmed = lines[i].trim()
     if (!trimmed) {
       i++
       continue
     }
-    if (!sawHeader && DIRECT_MESSAGE_HEADER.test(trimmed)) {
-      sawHeader = true
+    const header = !relation ? DIRECT_MESSAGE_HEADER.exec(trimmed) : null
+    if (header) {
+      relation = parseRelation(header[1])
       i++
       continue
     }
-    if (DIRECT_MESSAGE_SCOPE.test(trimmed) || SIBLING_HINT_LINE.test(trimmed)) {
+    if (DIRECT_MESSAGE_SCOPE.test(trimmed)) {
+      scope ??= parseScopeText(trimmed)
+      i++
+      continue
+    }
+    if (SIBLING_HINT_LINE.test(trimmed)) {
       i++
       continue
     }
     break
   }
-  return lines.slice(i).join('\n')
+  return { relation, scope, body: lines.slice(i).join('\n') }
+}
+
+export function stripDirectMessageFraming(rawText: string): string {
+  return extractDirectMessageFraming(rawText).body
 }
 
 export function teamMessage({ source, content }: Input) {
@@ -108,6 +153,8 @@ export function teamMessage({ source, content }: Input) {
   let settled = source.kind === 'subagent-settled'
   let status = field('stopReason')
   let omitted = false
+  let relation: DirectMessageRelation | undefined
+  let scope: string | undefined
   const first = parts[0]
   if (first && 'text' in first) {
     const text = first.text.replace(TRIGGER_NOTICE, '')
@@ -141,10 +188,23 @@ export function teamMessage({ source, content }: Input) {
     } else {
       const prefix = /^Agent ([^\r\n]{1,256}?) sent a message:[ \t]?/.exec(text)
       alias = prefix?.[1]
-      first.text = (prefix ? text.slice(prefix[0].length) : text).replace(TRIGGER_NOTICE, '')
+      const cleaned = (prefix ? text.slice(prefix[0].length) : text).replace(TRIGGER_NOTICE, '')
+      const extracted = extractDirectMessageFraming(cleaned)
+      relation = extracted.relation
+      scope = extracted.scope
+      first.text = extracted.body
     }
   }
-  return { senderId: field('senderSessionId') ?? field('senderId'), senderName: field('senderName') ?? alias, parts, settled, status, omitted }
+  return {
+    senderId: field('senderSessionId') ?? field('senderId'),
+    senderName: field('senderName') ?? alias,
+    parts,
+    settled,
+    status,
+    omitted,
+    ...(relation ? { relation } : {}),
+    ...(scope ? { scope } : {}),
+  }
 }
 
 export type Message = NonNullable<ReturnType<typeof teamMessage>>

@@ -75,6 +75,10 @@ export const runtimeMethods = {
       memberCount: z.int().nonnegative().optional(),
       memberSessionIds: z.array(id).optional(),
       hiddenSessionIds: z.array(id).optional(),
+      activeDelegationCount: z.int().nonnegative().optional(),
+      pendingApprovalCount: z.int().nonnegative().optional(),
+      pendingApprovalSeatIds: z.array(id).optional(),
+      busySessionIds: z.array(id).optional(),
     })),
   ],
   teamSchedules: [run, z.array(scheduleRow)],
@@ -116,6 +120,7 @@ export const runtimeMethods = {
   ],
   teamArchiveImpact: [run, z.int().nonnegative()],
   archiveTeam: [run.extend({ expectedActiveSchedules: z.int().nonnegative().optional() }), indexRecords.team_runs],
+  unarchiveTeam: [run, z.strictObject({ runId: id, status: z.literal('active') })],
   deleteTeam: [run, z.boolean()],
   addMember: [
     run.extend({ roleId: fileId, parentSeatId: id.optional(), displayName: title.optional(), model: modelChoice.optional() }),

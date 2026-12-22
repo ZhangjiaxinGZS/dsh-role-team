@@ -62,4 +62,5 @@ export interface FederatedRuntimeView {
     expectedGeneration: number
     handoff?: string
   }): Promise<{ generation: number; sessionId: string }>
+  interruptTeam?(runId: string): Promise<{ interruptedSeatIds: string[]; interruptedCount: number }>
 }

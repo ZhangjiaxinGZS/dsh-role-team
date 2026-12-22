@@ -95,7 +95,8 @@ export function diffTopology(before: readonly FederatedSeat[], after: readonly F
   const moved: TopologyDiff['moved'] = []
   for (const seat of after) {
     const old = prior.get(seat.seatId)
-    if (old && old.parentSeatId === seat.parentSeatId && old.displayName === seat.displayName && old.status === seat.status) continue
+    if (old && old.parentSeatId === seat.parentSeatId && old.displayName === seat.displayName &&
+      old.status === seat.status && old.roleId === seat.roleId) continue
     changes.push({ seatId: seat.seatId, before: old ?? null, after: seat })
     if (old?.status === 'active' && seat.status === 'active' && old.parentSeatId !== seat.parentSeatId)
       moved.push({ seatId: seat.seatId, from: old.parentSeatId, to: seat.parentSeatId })
@@ -114,7 +115,8 @@ export function buildUndoTopologyDraft(receipt: TopologyReceipt, currentSeats: r
   for (const { seatId, before, after } of receipt.diff.changes) {
     const current = seats.get(seatId)
     if (!current || current.currentGeneration !== after.currentGeneration || current.currentSessionId !== after.currentSessionId ||
-      current.status !== after.status || current.tenure !== after.tenure || current.parentSeatId !== after.parentSeatId) return undoConflict()
+      current.status !== after.status || current.tenure !== after.tenure || current.parentSeatId !== after.parentSeatId ||
+      current.roleId !== after.roleId) return undoConflict()
     if (!before || before.status !== after.status || before.displayName !== after.displayName) {
       if (current.displayName !== after.displayName) return undoConflict()
     }
@@ -124,6 +126,7 @@ export function buildUndoTopologyDraft(receipt: TopologyReceipt, currentSeats: r
       const restored = node(current)
       if (before.parentSeatId !== after.parentSeatId) restored.parentSeatId = before.parentSeatId
       if (before.displayName !== after.displayName) restored.displayName = before.displayName
+      if (before.roleId !== after.roleId) restored.roleId = before.roleId
       nodes.set(seatId, restored)
     }
   }
@@ -145,12 +148,13 @@ function materialize(runId: string, current: FederatedSeat[], draft: TopologyDra
       rows.set(next.seatId, { ...next, runId, status: 'active', tenure: 1, updatedAt: now })
       continue
     }
-    if (old.roleId !== next.roleId || old.currentSessionId !== next.currentSessionId || old.currentGeneration !== next.currentGeneration)
-      invalid('Topology edits cannot rebind a role, session or generation')
+    if (old.currentSessionId !== next.currentSessionId || old.currentGeneration !== next.currentGeneration)
+      invalid('Topology edits cannot rebind a session or generation')
     if (old.status === 'archived' && !undo?.diff.changes.some(c => c.seatId === old.seatId && c.before?.status === 'active'))
       invalid('Archived seat identity cannot be reused')
     const edgeChanged = old.parentSeatId !== next.parentSeatId || old.status !== 'active'
-    if (edgeChanged || old.displayName !== next.displayName)
+    const roleChanged = old.roleId !== next.roleId
+    if (edgeChanged || roleChanged || old.displayName !== next.displayName)
       rows.set(old.seatId, { ...old, ...next, status: 'active', tenure: old.tenure + Number(edgeChanged), updatedAt: now })
   }
   for (const old of current) {
@@ -161,7 +165,12 @@ function materialize(runId: string, current: FederatedSeat[], draft: TopologyDra
 }
 
 /** A first full draft at revision zero creates the run. Read live activity inside the serialized transaction. */
-export function applyTopology(store: FederationStore, input: TopologyRequest, activity: ReorgActivity | (() => ReorgActivity)) {
+export function applyTopology(
+  store: FederationStore,
+  input: TopologyRequest,
+  activity: ReorgActivity | (() => ReorgActivity),
+  extraLockedSeatIds?: ReadonlySet<string> | 'all',
+) {
   const request = topologyRequestSchema.parse(input)
   const { operationId, runId, change, expectedTopologyRevision } = request
   if (change.kind === 'draft') change.draft.seats.sort((a, b) => a.seatId < b.seatId ? -1 : a.seatId > b.seatId ? 1 : 0)
@@ -175,9 +184,6 @@ export function applyTopology(store: FederationStore, input: TopologyRequest, ac
     const { run, seats } = store.read(runId)
     const revision = run?.topologyRevision ?? 0
     if (revision !== expectedTopologyRevision) throw new FederationError('TOPOLOGY_REVISION_CONFLICT')
-    const { runningSeatIds, pendingApprovalSeatIds } = typeof activity === 'function' ? activity() : activity
-    const blocking = [...new Set([...runningSeatIds, ...pendingApprovalSeatIds])].sort()
-    if (blocking.length) throw new FederationError('TEAM_BUSY_REORG_BLOCKED', 'Team has active work or pending approval', blocking)
     const now = new Date().toISOString()
     let draft: TopologyDraft
     let undo: TopologyReceipt | undefined
@@ -208,6 +214,36 @@ export function applyTopology(store: FederationStore, input: TopologyRequest, ac
     }
     const nextSeats = materialize(runId, seats, draft, now, undo)
     const diff = diffTopology(seats, nextSeats, run?.leaderSeatId ?? null, draft.leaderSeatId)
+    const { runningSeatIds, pendingApprovalSeatIds } = typeof activity === 'function' ? activity() : activity
+    const blocking = [...new Set([...runningSeatIds, ...pendingApprovalSeatIds])].sort()
+    let requiredIdle: 'all' | Set<string>
+    if (extraLockedSeatIds === 'all' || (run && diff.promoted !== null)) {
+      requiredIdle = 'all'
+    } else {
+      requiredIdle = new Set<string>(extraLockedSeatIds)
+      for (const { seatId, before, after } of diff.changes) {
+        if (!before) continue // Brand-new seat: zero lock
+        const pureRename = before.status === 'active' && after.status === 'active' &&
+          before.parentSeatId === after.parentSeatId && before.roleId === after.roleId
+        if (pureRename) continue // Display-name rename: zero lock
+        requiredIdle.add(seatId)
+        if (before.parentSeatId !== after.parentSeatId) {
+          if (before.parentSeatId) requiredIdle.add(before.parentSeatId)
+          if (after.parentSeatId) requiredIdle.add(after.parentSeatId)
+        }
+        if (after.status === 'archived') {
+          const children = seats.filter(s => s.status === 'active' && s.parentSeatId === seatId)
+          if (children.length) {
+            if (before.parentSeatId) requiredIdle.add(before.parentSeatId)
+            for (const s of children) requiredIdle.add(s.seatId)
+          }
+        }
+      }
+    }
+    const matchedBlocking = requiredIdle === 'all'
+      ? blocking
+      : blocking.filter(seatId => requiredIdle.has(seatId))
+    if (matchedBlocking.length) throw new FederationError('TEAM_BUSY_REORG_BLOCKED', 'Team has active work or pending approval', matchedBlocking)
     const nextRun = federatedRunSchema.parse({ runId, maxDepth, engine: 'federated-roots-v1',
       leaderSeatId: draft.leaderSeatId, topologyRevision: revision + Number(diff.changes.length > 0), updatedAt: now })
     return commit({ nextRun, receipt: {

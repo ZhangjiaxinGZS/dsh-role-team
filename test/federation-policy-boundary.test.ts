@@ -106,13 +106,13 @@ it.each(['zh', 'en'] as const)('captures %s federation policy boundaries at the 
     'Collaboration is required. The supervisor must independently accept the sample before delegating anything, including independently delegable work.'
   const template = policyEditorTemplates.federated[locale]
   const records: object[] = []
-  const review = zh ? '全程只指派一次，不逐层追加' : 'once across all levels'
-  const first = zh ? '先把可独立委派的部分交给负责的直属下属' : 'first delegate independent parts to the responsible direct reports'
-  const owner = zh ? '承接工作并掌握依据的人决定结果' : 'The assignee with the evidence decides'
+  const asyncRule = zh ? '派发任务后简短说明分工即可直接结束本轮' : 'briefly summarize the plan and end your turn'
+  const noRoutineSpam = zh ? '常规过程进展不逐条向上汇报' : 'do not send routine mid-task progress updates'
+  const quality = zh ? '对最终交付的完整性、准确性与验收标准负责' : 'Own the completeness, accuracy, and acceptance criteria'
   const priority = zh ? '用户最新直接指令始终优先' : 'The user’s latest direct instruction always takes precedence'
   const qaSummary = zh ? '负责下属结论的独立复核' : 'Independently review subordinate conclusions'
   const balanced = zh ? '按自由协作模式工作' : 'Collaborate freely'
-  const leadOnly = zh ? '与用户对齐全局目标和验收口径' : 'Align with the user on team-wide goals'
+  const leadOnly = 'update_team_charter'
   try {
     const cwd = join(root, 'project')
     await mkdir(cwd)
@@ -168,25 +168,19 @@ it.each(['zh', 'en'] as const)('captures %s federation policy boundaries at the 
       const tools = (request.tools ?? []).map(t => t.name).sort()
       expect(tools.includes('update_team_charter')).toBe(seat === 'chief')
       expect(tools.includes('update_scoped_brief')).toBe(seat !== 'worker')
-      expect(latest).toContain(owner)
-      expect(latest).toContain(zh ? '逐级上报请共同上级协调' : 'up the chain to the common supervisor')
-      expect(latest.includes(zh ? '遗漏和隐含前提' : 'omissions and hidden assumptions')).toBe(seat !== 'chief')
-      expect(latest.includes(zh ? '验证并反馈' : 'verify and report back')).toBe(seat !== 'chief')
-      expect(latest.includes(zh ? '自主选择探索方向、工具和验证步骤' : 'choose their own lines of inquiry, tools and verification steps')).toBe(seat !== 'worker')
-      expect(latest.includes(zh ? '交叉核对本组汇总' : 'evidence in your group’s synthesis')).toBe(seat === 'manager')
-      expect(latest.includes(zh ? '补齐缺口或限定结论' : 'Close gaps or qualify the conclusion')).toBe(seat === 'chief')
+      expect(tools.includes('wait_agent')).toBe(false)
+      expect(latest).toContain(quality)
+      expect(latest).toContain(noRoutineSpam)
+      expect(latest).not.toContain('final: false')
+      expect(latest).toContain(zh ? '逐级上报共同上级' : 'up the chain to the common supervisor')
+      expect(latest.includes(zh ? '遗漏和隐含前提' : 'omissions and hidden assumptions')).toBe(seat === 'worker' || (seat === 'manager' && policyHistory.at(-1) === 'delegate'))
+      expect(latest.includes(zh ? '验证并反馈' : 'verify and report back')).toBe(seat === 'worker' || (seat === 'manager' && policyHistory.at(-1) === 'delegate'))
+      expect(latest.includes(asyncRule)).toBe(seat !== 'worker')
       expect(latest).toContain(priority)
-      expect(latest).not.toContain(review)
-      expect(latest).not.toContain(first)
+      expect(latest).not.toContain('wait_agent')
       if (seat !== 'worker') {
         expect(latest).toContain(zh ? '本条替代此前的管理席协作策略' : 'This policy replaces earlier management policies')
-        expect(latest).toContain(zh ? '按指定职责、顺序和次数复核' : 'Honor specified review duties, order and count')
-        expect(latest).toContain(zh ? '未要求复核时，不主动复核' : 'Without a review requirement, do not initiate reviews')
-        expect(latest).toContain(zh ? '角色职责和任务的明确要求' : 'your role and the task')
-        if (seat === 'manager') {
-          expect(latest).toContain(zh ? '明确要求的独立复核除外' : 'except for required independent reviews')
-          expect(latest).toContain(zh ? '禁止把局部完成当作最终 report' : 'Never present partial progress as the final report')
-        }
+        expect(latest).toContain(zh ? '用户指令、本条自定义规则与角色职责优先于默认做法' : 'User instructions, custom rules here, and role duties take precedence over defaults')
       }
       expect(context.includes(qc)).toBe(group === qa && seat === 'manager')
       expect(context.includes(qaSummary)).toBe(group === qa)
@@ -196,7 +190,6 @@ it.each(['zh', 'en'] as const)('captures %s federation policy boundaries at the 
       expect(request.messages[0].role).toBe('system')
       expect(system).toContain(body)
       const result = { phase, seat, input, tools, body, topology, policyHistory, latest,
-        firstInLatest: latest.includes(first), reviewLimitInLatest: latest.includes(review),
         gateVisible: context.includes(gate),
         doubleVisible: context.includes(double), singleVisible: context.includes(single) }
       records.push(result)
@@ -265,7 +258,6 @@ it.each(['zh', 'en'] as const)('captures %s federation policy boundaries at the 
     for (const seat of seats) {
       const r = await capture(team, seat, 'editor-template')
       expect(r.latest.includes(template)).toBe(seat !== 'worker')
-      expect(r.latest.includes(leadOnly)).toBe(seat === 'chief')
     }
 
     // Use a fresh group so the direct requests cannot match custom text from an earlier turn.

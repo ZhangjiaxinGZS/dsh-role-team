@@ -21,7 +21,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import type {} from '@deepseek-ai/dsh-agent/types'
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
-import { useUi, Notice, useLoad, useAction, type Seat, type SessionTarget } from '../ui.js'
+import { useUi, Notice, useLoad, useAction, friendlyError, type Seat, type SessionTarget } from '../ui.js'
 
 import type {} from '@deepseek-ai/dsh-subagent/client'
 import { SubagentPanel } from './SubagentPanel.js'
@@ -59,7 +59,7 @@ export function SessionPane(props: Pane) {
 }
 export function useRetainedSession(target: SessionTarget, draftOwner?: string) {
   const cache = useContext(SessionCache)
-  const { retain, sessionList } = useUi()
+  const { retain, sessionList, t } = useUi()
   const [reference, setReference] = useState<SessionReference>(),
     [error, setError] = useState(''),
     [attempt, retry] = useState(0)
@@ -83,7 +83,7 @@ export function useRetainedSession(target: SessionTarget, draftOwner?: string) {
           if (live) setReference(acquired)
         },
         (e) => {
-          if (live) setError(String(e))
+          if (live) setError(friendlyError(t, e))
         },
       )
     } catch (e) {
@@ -96,18 +96,18 @@ export function useRetainedSession(target: SessionTarget, draftOwner?: string) {
             unsubscribe?.()
             unsubscribe = undefined
             retry((v) => v + 1)
-          } else if (phase === 'ready') setError(String(e))
+          } else if (phase === 'ready') setError(friendlyError(t, e))
         }
         unsubscribe = sessionList.subscribe(onListChange)
         onListChange()
-      } else setError(String(e))
+      } else setError(friendlyError(t, e))
     }
     return () => {
       live = false
       unsubscribe?.()
       release?.()
     }
-  }, [id, parent, mode, retain, sessionList, attempt, cache, draftOwner])
+  }, [id, parent, mode, retain, sessionList, t, attempt, cache, draftOwner])
   return { reference, error, retry: () => retry((v) => v + 1) }
 }
 function parseFileUrlHref(href: string): { path: string; line?: number } | undefined {

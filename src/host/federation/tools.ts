@@ -14,12 +14,12 @@ import { inferScheduleScope, scheduleChange, scheduleDraft, scheduleScope } from
 import type { Input } from '../../shared/runtime.js'
 import { readToolRegistry, registerSeatTool } from '../isolation/index.js'
 import { scheduleTiming, timingFields, toolTiming } from '../team-runtime/schedules.js'
-import { isBarrierEdge, type ActiveDelegation, type FederationSettlement, type StragglerCheckpoint } from './settlement.js'
+import { isBarrierEdge, type ActiveDelegation, type FederationSettlement, type StagedReport, type StragglerCheckpoint } from './settlement.js'
 import { QUIESCENCE_WINDOW_MS, sameQuiescence, waitForStability, type QuiescenceSnapshot } from './quiescence.js'
 import type { FederationStore } from './store.js'
 import { mayManageTask, type TeamTaskStore } from './tasks.js'
 import type { ScopedBriefStore } from './briefs.js'
-import { isBufferedReport, messageIntent, rejectUpwardNotice, ReportNotReady, rootBinding, type FederationMessage, type DeliveryReceipt, type IdleNotice, type ScopeWarnings, type RootBinding } from './transport.js'
+import { isBufferedReport, messageIntent, rejectUpwardNotice, ReportNotReady, rootBinding, type FederationMessage, type DeliveryReceipt, type IdleNotice, type ScopeWarnings, type RootBinding, type StagedFlushReason } from './transport.js'
 import { isDescendantOf, projectNeighborhood } from './topology.js'
 
 type ScheduleEdit = Omit<Input<'changeTeamSchedule'>, 'runId' | 'expectedUpdatedAt'> & { expectedUpdatedAt?: string | null }
@@ -40,6 +40,8 @@ export interface FederatedToolServices {
   dutyOf?: (seat: FederatedSeat) => string
   delegations?: {
     activeOf(parent: RootBinding): Promise<ActiveDelegation[]>
+    stagedOf?(parent: RootBinding): Promise<readonly StagedReport[]>
+    flushStaged?(parent: RootBinding, reason: StagedFlushReason): Promise<boolean | 'running'>
     onChanged(listener: (event: { runId: string; parentSessionId: string; remaining: number }) => void): () => void
     onStragglerCheckpoint?(listener: (event: StragglerCheckpoint) => void): () => void
   }
@@ -75,6 +77,7 @@ const toolSpecs = {
   send_message: toolSpec('work', z.strictObject({
     agent: id, message: id, intent: messageIntent.optional(), scopes: z.array(z.string()).optional(),
     independent: z.boolean().optional(),
+    final: z.boolean().optional().describe('For intent "report" to parent only (default true). Reserve final: false strictly for an explicitly requested interim milestone while sub-tasks stay open; never use for routine progress updates.'),
   })),
   list_agents: toolSpec('non-work', z.strictObject({}), true),
   interrupt_agent: toolSpec('work', z.strictObject({ agent: id, expectedTurn: z.int().positive(), expectedGeneration: revision })),
@@ -137,7 +140,8 @@ function isWakingInboxMessage({ source }: UserMessage, hasOpenDelegations: boole
   return ('intent' in source && source.intent === 'question') ||
     ('urgent' in source && source.urgent === true) ||
     ('abnormal' in source && source.abnormal === true) ||
-    ('reason' in source && typeof source.reason === 'string' && source.reason !== 'completed')
+    ('reason' in source && typeof source.reason === 'string' &&
+      source.reason !== 'completed' && source.reason !== 'straggler' && source.reason !== 'reconcile')
 }
 
 type WaitMode = 'barrier' | 'any' | 'all'
@@ -255,7 +259,9 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
       let waking = wakingStepInputs(active.length > 0)
       let queued = wakingNextTurnInputs(active.length > 0)
       let anyReports = mode === 'any' ? unreadBuffered() : []
-      if (!waking.length && !queued.length && (!openTarget || (mode === 'any' && partialSettled)) && !fanIn && services.waitForDeliveries) {
+      let stagedReports = mode === 'any' ? ((await services.delegations?.stagedOf?.(parent)) ?? []) : []
+      if (done || revision !== checking) return
+      if (!waking.length && !queued.length && (!openTarget || (mode === 'any' && (partialSettled || stagedReports.length > 0))) && !fanIn && services.waitForDeliveries) {
         // The ledger can reach zero before the final report is put in the inbox.
         await services.waitForDeliveries(agent.id)
         active = await activeOf()
@@ -267,8 +273,10 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
         waking = wakingStepInputs(active.length > 0)
         queued = wakingNextTurnInputs(active.length > 0)
         anyReports = mode === 'any' ? unreadBuffered() : []
+        stagedReports = mode === 'any' ? ((await services.delegations?.stagedOf?.(parent)) ?? []) : []
+        if (done || revision !== checking) return
       }
-      const readyForAny = mode === 'any' && (partialSettled || anyReports.length > 0)
+      const readyForAny = mode === 'any' && (partialSettled || anyReports.length > 0 || stagedReports.length > 0)
       if (!waking.length && !queued.length && !readyForAny && (openTarget || fanIn?.delivered === false)) return
       if (!waking.length && !queued.length && readyForAny && fanIn?.delivered === false) return
       const hasNative = active.length === 0 && await hasNativeSubagents(signal)
@@ -280,7 +288,11 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
       else if (waking.length) complete('input_arrived', active)
       else if (queued.length) complete('queued_input_waiting', active)
       else if (mode === 'barrier' && initialBarrier && !active.some(isBarrierEdge)) complete('barrier_settled', active)
-      else if (readyForAny) complete('partial_settled', active)
+      else if (readyForAny) {
+        if (stagedReports.length > 0) await services.delegations?.flushStaged?.(parent, 'partial')
+        if (done || revision !== checking) return
+        complete('partial_settled', active)
+      }
     }
     const offInbox = scope.on('agent/inbox/inserted', ({ agent: recipient, message }) => {
       if (recipient !== agent || done || seen.has(message.id)) return
@@ -317,7 +329,11 @@ function waitForAgent(scope: Context, agent: Agent, services: FederatedToolServi
           complete('barrier_settled', active)
           return
         }
-        if (active.some(isBarrierEdge)) complete('straggler_checkpoint', active)
+        if (active.some(isBarrierEdge)) {
+          await services.delegations?.flushStaged?.(parent, 'partial')
+          if (done) return
+          complete('straggler_checkpoint', active)
+        }
       })().catch(fail)
     }) : undefined
     const offDelegations = services.delegations?.onChanged(event => {
@@ -356,7 +372,9 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
   scope: Context = agent.ctx) {
   const { topology, tasks, briefs } = services
   const language = services.locale ?? 'en'
+  const lifetime = new AbortController()
   const activeState = (): ToolState | undefined => {
+    if (lifetime.signal.aborted) return
     const { run, seats } = topology.read(runId)
     const self = seats.find(s => s.runId === runId && s.seatId === seatId && s.status === 'active' && s.currentSessionId === agent.id)
     if (!run || !self) return
@@ -427,7 +445,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       case 'update_team_charter': return current.leaderSeatId === seatId && hasReports(current.seats)
       case 'update_scoped_brief':
       case 'interrupt_agent': return hasReports(current.seats)
-      case 'wait_agent': return hasReports(current.seats) || canSpawnPrivate || nativeRunning()
+      case 'wait_agent': return canSpawnPrivate || nativeRunning()
       default: return true
     }
   }
@@ -441,7 +459,6 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     if (event.type === 'assistant/message') sends = event.data.message.content.flatMap(block =>
       block.type === 'tool-call' && block.name === 'send_message' ? [block] : [])
   })
-  const lifetime = new AbortController()
   scope.effect?.(() => () => {
     ++probeVersion
     privateRuns.clear()
@@ -522,7 +539,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     }) }
   }
   // Read only the caller's direct edges and inbox. Never cache activity in topology or the system prefix.
-  function projectLoad(active: readonly ActiveDelegation[]) {
+  function projectLoad(active: readonly ActiveDelegation[], staged: readonly StagedReport[] = []) {
     const current = activeState()
     const children = current?.seats.filter(s => s.runId === runId && s.status === 'active' && s.parentSeatId === seatId)
     if (!children?.length) return
@@ -550,6 +567,11 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
         if (edge.independent) row.independentDelegations = (row.independentDelegations ?? 0) + 1
       }
     }
+    for (const report of staged) {
+      const child = bySession.get(report.from.sessionId)
+      if (child && child.seatId === report.from.seatId && child.currentGeneration === report.from.generation)
+        rows.get(child.seatId)!.unreadBufferedReports++
+    }
     for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
       const { source } = message
       if (!isBufferedReport(message) || source.kind !== 'agent-message' ||
@@ -564,8 +586,12 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
   async function readLoad(self: FederatedSeat) {
     if (!services.delegations) return
     // A failed diagnostic read must not turn an acknowledged send or saved brief into a retry.
-    const active = await services.delegations.activeOf(rootBinding(self)).catch(() => undefined)
-    if (active) return projectLoad(active)
+    const parent = rootBinding(self)
+    const [active, staged] = await Promise.all([
+      services.delegations.activeOf(parent).catch(() => undefined),
+      services.delegations.stagedOf?.(parent).catch(() => []) ?? Promise.resolve([] as readonly StagedReport[]),
+    ])
+    if (active) return projectLoad(active, staged)
   }
   const loadTail = (rows: ReturnType<typeof projectLoad>) => rows && { directReportsLoad: [...rows.values()] }
 
@@ -576,16 +602,16 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     return turn.openTurnStartSeq === null ? null : { live, turn: turn.lastTurn }
   }
 
-  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to request an answer or unblock work, handoff to transfer work, and report to relay results. Use notice only for non-actionable updates to running peers or direct reports. Never send notice to your parent. Peer questions are for short consultations. Transfer work via handoff or have the common supervisor assign it. Optional scopes on assign/handoff share paths or resource IDs with the recipient and check for overlap. Omit scopes for question, notice, report, or read-only work. Set independent: true only on assign/handoff for a long-running or standalone task decoupled from the current batch barrier. For your parent, ask a question or finish your turn for automatic delivery. Omitted intent defaults to assign for direct reports and question for other neighbors.',
+  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to ask or unblock, handoff to transfer work, and report to relay results. Use notice only for passive updates to running peers or direct reports; never send notice to your parent. Optional scopes on assign/handoff may list workspace paths when multiple seats edit the same files concurrently. Set independent: true only on assign/handoff for a standalone/long-running task decoupled from the current batch barrier. After delegating, end your turn; completion reports arrive automatically. Omitted intent defaults to assign for direct reports and question for other neighbors.',
     async (args, { seats, self }, exec) => {
       const { parent, siblings, children } = projectNeighborhood(seats, seatId)
       const toSeatId = resolveAddress(args.agent, parent ? [parent, ...siblings, ...children] : children)
       if (args.intent === 'notice' && parent?.seatId === toSeatId) rejectUpwardNotice(language)
       const mode = args.intent === 'notice' ? 'inject'
-        : siblings.some(seat => seat.seatId === toSeatId) ? 'followup' : 'steer'
+        : children.some(seat => seat.seatId === toSeatId) ? 'steer' : 'followup'
       let receipt
       try {
-        if (args.intent === 'report' && parent?.seatId === toSeatId && sends.some(call => call.id === exec.callId) &&
+        if (args.intent === 'report' && args.final !== false && parent?.seatId === toSeatId && sends.some(call => call.id === exec.callId) &&
           sends.some(call => {
             if (call.id === exec.callId) return false
             try {
@@ -597,11 +623,12 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
           turn: scope.agents.turnBoundaryOf(agent.session).lastTurn, senderSeq: agent.session.seq - 1,
           deliveryId: exec.callId, ...(args.scopes && { scopes: args.scopes }),
           ...(args.independent !== undefined && { independent: args.independent }),
+          ...(args.final !== undefined && { final: args.final }),
           ...(args.intent ? { intent: args.intent } : {}) }, exec.signal)
       } catch (error) {
         if (!(error instanceof ReportNotReady)) throw error
         return { accepted: false, status: 'not_sent', reason: 'delegations_pending',
-          guidance: 'Do not retry now. Wait for and review child results, then deliver one consolidated final. Use question for blockers.' }
+          guidance: 'Do not retry a final report while child delegations remain open. Wait for child results to arrive automatically; only use final: false if your supervisor explicitly requested an interim milestone, or question for blockers.' }
       }
       if (receipt.status === 'not_sent') return receipt
       const accepted = receipt.status === 'confirmed'
@@ -618,8 +645,8 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
         ...(down && loadTail(await readLoad(self))) }
     })
   tool('list_agents', language === 'zh'
-    ? '查看当前邻域地址和用于打断的运行标记。直属下属的完成回报由宿主自动送达，无需轮询 list_agents 盯下属或同级。可用 wait_agent 等待（若可用），或结束本轮等待回报。'
-    : 'Read current local addresses and interrupt stamps for active work. Completion reports from direct reports arrive automatically. Do not poll list_agents to monitor reports or peers. Use wait_agent if available, or end the turn and wait for delivery.',
+    ? '查看当前邻域地址和用于打断的运行标记。直属下属的完成回报由宿主自动送达，严禁轮询 list_agents 盯下属或同级；派单后请直接结束本轮等待自动唤醒。'
+    : 'Read current local addresses and interrupt stamps for active work. Completion reports from direct reports arrive automatically. Do not poll list_agents to monitor reports or peers; end your turn after delegating and wait for automatic wakeup.',
     async (_, { seats, self }) => {
       const n = neighborhoodWithDuties(seats, self, services.dutyOf)
       const load = n.children.length ? await readLoad(self) : undefined
@@ -650,14 +677,15 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
       return { accepted: true }
     })
   tool('wait_agent', language === 'zh'
-    ? '仅等待直属下属和私有子代理完成工作，不等待上级或同级的答复。叶席可等待自己启动的原生私有子代理。向上级或同级提问后，直接结束本轮等待来信，不要调用 wait_agent。全部结单即返回。默认 mode="barrier" 等当前普通委派全部结单（若仅有独立委派则等独立委派结单）；mode="any" 任一下属交卷即返回；mode="all" 等含独立委派在内的全部任务结单。上级指令、下属请示、异常或用户插话会打断等待。delegations_idle 表示仍有委派但全员停工，请向列出的下属确认阻塞。'
-    : 'Wait only for direct reports and private subagents to finish. Leaf seats can wait for their own native subagents. This tool does not wait for replies from your supervisor or peers. After asking them a question, end the turn and await their reply without calling wait_agent. Returns when all work settles. Default mode="barrier" waits for all regular delegations (or remaining independent ones if none); mode="any" returns as soon as any report finishes; mode="all" waits for every delegation including independent ones. Supervisor instructions, child questions, failures and user input interrupt the wait. On delegations_idle, check blockers with the listed reports.',
+    ? '仅等待自己启动的原生私有子代理完成工作；联邦直属下属的结果会由宿主在回合结束后自动唤醒送达，请直接结束本轮。'
+    : 'Wait only for your own native private subagents to finish. Federated direct report results wake you automatically after you end your turn.',
     async (args, { self }, exec) => {
       if (!reportedInput || reportedInput.rootCallId !== exec.rootCallId)
         reportedInput = { rootCallId: exec.rootCallId, ids: new Set() }
       const { result, active } = await waitForAgent(scope, agent, services, rootBinding(self), hasNativeSubagents,
         reportedInput.ids, AbortSignal.any([exec.signal, lifetime.signal]), args.mode ?? 'barrier')
-      return { ...result, ...loadTail(projectLoad(active)) }
+      const staged = (await services.delegations?.stagedOf?.(rootBinding(self)).catch(() => [])) ?? []
+      return { ...result, ...loadTail(projectLoad(active, staged)) }
     })
   tool('team_task_create', 'Create a pending task with optional description, visible dependencies, and writeScopes listing files or directories this task owns. Address the owner by seat ID or unique display name. The board revision is optional.',
     async (args, { seats }) => {

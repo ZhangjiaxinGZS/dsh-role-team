@@ -32,6 +32,7 @@ export interface DeliveryBoundaryState {
   hasOpenParentEdge: boolean
   openParentEdgeIds?: ReadonlySet<string>
   parentToSiblingSessionIds?: ReadonlySet<string>
+  hasPendingScheduleReport?: boolean
   isReportableSchedule?: (scheduleIds: readonly string[]) => Promise<boolean>
 }
 export interface RoleUpgradeState {
@@ -90,8 +91,8 @@ export function buildStaticSeatPrefix(roleSnapshot: Pick<Snapshot, 'role'>, _sea
       ? 'Later host <role-upgrade-delta> notices supersede any conflicting rules in this initial role prompt.'
       : '后续宿主下发的 <role-upgrade-delta> 增量通知可覆盖本初始角色设定中的冲突条款。',
     locale === 'en'
-      ? 'Use the latest team-topology notice for local addresses and authority. The latest direct user instruction overrides older briefs and assignments. When redirecting work or changing hard constraints, supervisors must correct any conflicting group brief with update_scoped_brief before assigning via send_message. End the turn with your complete final report. The host delivers it to your direct supervisor automatically, so do not send it again. Use send_message for assignments, substantive peer handoffs (intent: "handoff"), or interim blockers and questions (intent: "question"). Upward messages default to questions and leave the delegation open. If waiting for an answer, end without a final text. A different closing message counts as your report. The team lead may use wait_agent to gather results in the same turn or end the turn for asynchronous Fan-In. Interrupt only on a stop, redirection or confirmed stall.'
-      : '按最新组织通知的地址和职权协作。用户最新直接指令优先于旧简报和旧派单。主管改向或变更硬约束时，若小组简报有冲突，先用 update_scoped_brief 更正，再用 send_message 派单。用完整终稿结束本轮，宿主会自动送达直属上级，无需重复发送。用 send_message 派单、同级实质交接（intent: "handoff"）或中途上报阻塞和请示（intent: "question"）。向上的消息默认是请示，不关闭委派。仅等待答复时以空正文结束，另写不同的终稿即视为交付。总队长可用 wait_agent 在同一轮收齐结果，也可结束本轮并等待宿主异步汇合。仅在叫停、改向或确认卡死时打断。',
+      ? 'Use the latest team-topology notice for local addresses and authority. The latest direct user instruction overrides older briefs and assignments. When redirecting work or changing hard constraints, supervisors must correct any conflicting group brief with update_scoped_brief before assigning via send_message. End the turn with your complete final report. The host delivers it to your direct supervisor automatically, so do not send it again. Use send_message for assignments, substantive peer handoffs (intent: "handoff"), or interim blockers and questions (intent: "question"). Upward messages default to questions and leave the delegation open until your supervisor replies. After delegating, end your turn and let the host wake you automatically when results arrive. Interrupt only on a stop, redirection or confirmed stall.'
+      : '按最新组织通知的地址和职权协作。用户最新直接指令优先于旧简报和旧派单。主管改向或变更硬约束时，若小组简报有冲突，先用 update_scoped_brief 更正，再用 send_message 派单。用完整终稿结束本轮，宿主会自动送达直属上级，无需重复发送。用 send_message 派单、同级实质交接（intent: "handoff"）或中途上报阻塞和请示（intent: "question"）。向上的消息默认是请示，在直属上级答复前保持委派挂起不结单。派单后直接结束本轮，等待宿主在结果到达时自动唤醒。仅在叫停、改向或确认卡死时打断。',
     dispatchDeliveryRule[locale],
   ].filter(Boolean).join('\n')
 }
@@ -464,12 +465,16 @@ export class SeatPromptJournal {
       return this.hasInboxEvents && this.inboxIds.has(message.id)
     }
     const human = inputs.some(m => isHumanInputSource(m.source))
-    const relays = inputs.flatMap(m => isRelayInputSource(m.source) && !isDirectNoticeSource(m.source) ? [m.source] : [])
+    const allRelays = inputs.flatMap(m => isRelayInputSource(m.source) && !isDirectNoticeSource(m.source) ? [m.source] : [])
+    const relays = allRelays.filter(source => !('causality' in source && source.causality === 'notice'))
     const relay = relays.length > 0
     const scheduleIds = !human && !relay ? inputs.flatMap(m => scheduleReminderIds(m)) : []
     const hasOpenParentEdge = boundary?.hasOpenParentEdge ?? false
-    if (!human && relay && relays.every(source => 'causality' in source && source.causality === 'notice')) return false
-    if (!human && !relay && !scheduleIds.length && !hasOpenParentEdge &&
+    const hasPendingScheduleReport = boundary?.hasPendingScheduleReport === true
+    if (!human && !relay && !scheduleIds.length && allRelays.length > 0) {
+      if (!inputs.some(m => !isRelayInputSource(m.source) && isInboundWork(m))) return false
+    }
+    if (!human && !relay && !scheduleIds.length && !hasOpenParentEdge && !hasPendingScheduleReport &&
       inputs.some(m => m.source.kind === 'subagent-settled' && m.source.form === 'notice')) {
       if (!inputs.some(m => m.source.kind !== 'subagent-settled' && isInboundWork(m))) return false
     }
@@ -480,7 +485,7 @@ export class SeatPromptJournal {
       if (!inputs.some(isInboundWork)) return false
     }
     if (human) return relay
-    if (!relay) return inputs.some(isInboundWork)
+    if (!relay) return hasPendingScheduleReport || inputs.some(isInboundWork)
     const relaySenders = relays.map(source => {
       const senderSeatId = 'senderSeatId' in source ? source.senderSeatId : undefined
       const senderSessionId = 'senderSessionId' in source ? source.senderSessionId : undefined
@@ -507,7 +512,7 @@ export class SeatPromptJournal {
     const fromNonParentRelaysOnly = relaySenders.every(s => !s.parent && (s.child || s.sibling))
     const hasInboundHandoff = relaySenders.some(s => s.inboundHandoff)
     if (fromSiblingOnly && !hasInboundHandoff) return false
-    if (fromNonParentRelaysOnly && !owesParent && !hasInboundHandoff) return false
+    if (fromNonParentRelaysOnly && !owesParent && !hasInboundHandoff && !hasPendingScheduleReport) return false
     return true
   }
 
@@ -736,7 +741,10 @@ export async function installFederatedPrompt(agent: Agent, runId: string, seatId
     for (const e of backlog) if (e.seq > cut.cursor) journal.observe(e)
     backlog = undefined
   } catch (error) { stop(); throw error }
+  let disposed = false
+  scope.effect(() => () => { disposed = true })
   const readActive = () => {
+    if (disposed) return null
     const { run, seats } = topology.read(runId)
     const seat = seats.find(s => s.seatId === seatId && s.status === 'active' && s.currentSessionId === agent.id)
     return run && seat ? { run, seats, generation: seat.currentGeneration } : null

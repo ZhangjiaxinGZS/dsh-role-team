@@ -30,6 +30,10 @@ export type Run = IndexRecord<'team_runs'> & {
   memberCount?: number
   memberSessionIds?: string[]
   hiddenSessionIds?: string[]
+  busySessionIds?: string[]
+  activeDelegationCount?: number
+  pendingApprovalCount?: number
+  pendingApprovalSeatIds?: string[]
 }
 export type Training = IndexRecord<'training_sessions'>
 export type Team = { engine?: 'native-tree-v1' | 'federated-roots-v1'; run: Run; seats: Seat[]; formalSessionIds?: string[]; capabilities?: { schedules: boolean } }
@@ -97,6 +101,8 @@ export function teamError(t: Ui['t'], code?: string, details?: unknown): string 
   if (code === topologyConflictCode) return t('orgTreeRevisionConflict')
   if (code === 'BRIEF_TARGET_MUST_HAVE_REPORTS') return t('orgTreeLeafBriefReject')
   if (code === 'ADDRESS_UNAVAILABLE') return t('teamAddressUnavailable')
+  if (code === 'TURN_OR_GENERATION_CHANGED') return t('errorTurnChanged')
+  if (code === 'RUN_ARCHIVED') return t('errorTeamArchived')
   if (code === 'TEAM_BUSY_REORG_BLOCKED') {
     const names = details && typeof details === 'object' && 'blockingSeatNames' in details && details.blockingSeatNames
     const list = Array.isArray(names) ? names.filter(n => typeof n === 'string' && n.trim()) : []
@@ -113,11 +119,43 @@ export function teamError(t: Ui['t'], code?: string, details?: unknown): string 
   }
 }
 
+export function friendlyError(t: Ui['t'], error: unknown): string {
+  const cause = error instanceof Error ? error.cause : undefined
+  for (const source of [error, cause]) {
+    if (source && typeof source === 'object' && 'code' in source && typeof source.code === 'string') {
+      const details = 'details' in source ? source.details : undefined
+      const mapped = teamError(t, source.code, details)
+      if (mapped) return mapped
+      if (source.code === 'gateway/input-invalid') return `${t('errorInvalidInput')} (${source.code})`
+    }
+  }
+  const raw = (error instanceof Error ? error.message : String(error ?? ''))
+    .replace(/^(?:Error|TypeError|RangeError):\s*/u, '')
+    .split(/\r?\n/u)[0]
+    .trim()
+  if (!raw) return t('errorConnectionLost')
+  const direct = teamError(t, raw)
+  if (direct) return `${direct} (${raw})`
+  if (/^sessions\.retain:\s*unknown session\b/i.test(raw)) {
+    const detail = raw.replace(/^sessions\.retain:\s*/i, '')
+    return `${t('errorSessionNotFound')} (${detail})`
+  }
+  if (/^Team is archived\b/i.test(raw)) return t('errorTeamArchived')
+  if (/Failed to fetch|ECONNREFUSED|ECONNRESET|ENOTFOUND|NetworkError|ERR_NETWORK|WebSocket/i.test(raw)) {
+    const detail = raw.length > 60 ? raw.slice(0, 59).trimEnd() + '…' : raw
+    return `${t('errorConnectionLost')} (${detail})`
+  }
+  if (/AbortError|timed?\s*out|ETIMEDOUT/i.test(raw)) return t('errorRequestTimeout')
+  if (/gateway\/input-invalid|Invalid input/i.test(raw)) return t('errorInvalidInput')
+  return raw.length > 180 ? raw.slice(0, 179).trimEnd() + '…' : raw
+}
+
 export function unwrap<T>(r: RemoteResult<T>, t?: Ui['t']): T {
   if (!r.ok) throw new Error((t && teamError(t, r.error.code, r.error.details)) ?? r.error.message, { cause: r.error })
   return r.value
 }
 export function useAction() {
+  const ui = useContext(Client)
   const lock = useRef(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState('')
@@ -129,7 +167,7 @@ export function useAction() {
     try {
       await work()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(ui ? friendlyError(ui.t, e) : e instanceof Error ? e.message : String(e))
     } finally {
       lock.current = false
       setBusy(false)
@@ -139,7 +177,8 @@ export function useAction() {
 }
 /** Keep only results for the visible identity. Overlapping refreshes cannot publish stale data. */
 export function useLoad<T>(key: string, read: () => Promise<T>, interval = 0, revision?: string, cacheKey?: string) {
-  const sharedCache = useContext(Client)?.cache
+  const ui = useContext(Client)
+  const sharedCache = ui?.cache
   const cache = cacheKey && key ? sharedCache : undefined
   type LoadState = { key: string; data?: T; error?: string }
   const cached = (): LoadState | undefined => cacheKey && cache?.has(cacheKey)
@@ -167,7 +206,7 @@ export function useLoad<T>(key: string, read: () => Promise<T>, interval = 0, re
           setState((last) => ({
             key,
             data: last.key === key ? last.data : cached()?.data,
-            error: String(e instanceof Error ? e.message : e),
+            error: ui ? friendlyError(ui.t, e) : String(e instanceof Error ? e.message : e),
           }))
       } finally {
         pending = false
@@ -248,6 +287,14 @@ function StopIcon({ size = 16 }: { size?: number }) {
     </svg>
   )
 }
+function RestoreIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <path d="M3.5 7.8A4.8 4.8 0 1 1 5 11.4" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      <path d="M2.6 5.2v2.9h2.9" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
 export function StopTeamModal({
   runId,
   teamName,
@@ -290,11 +337,12 @@ export function StopTeamModal({
     </Modal>
   )
 }
-type MenuAction = 'deleteRole' | 'renameTeam' | 'copyTeamLineup' | 'stopTeam' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
+type MenuAction = 'deleteRole' | 'renameTeam' | 'copyTeamLineup' | 'stopTeam' | 'unarchiveTeam' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
 const actionIcons = {
   renameTeam: IconEditOutlineRegular,
   copyTeamLineup: IconCopyOutlineRegular,
   stopTeam: StopIcon,
+  unarchiveTeam: RestoreIcon,
   deleteRole: IconTrashOutlineRegular,
   deleteTeam: IconTrashOutlineRegular,
   archiveTeam: IconArchiveOutlineRegular,

@@ -474,12 +474,14 @@ it.each([[human, 'silent'], [relay, 'wake']] as const)('classifies scheduled wor
 })
 it('coalesces simultaneous child completions and duplicate end notifications into a single parent wake', async () => {
   const results = await Promise.all(['x', 'y', 'x'].map(id => settle(id, [start(), assistant(2, [text(id)])])))
-  expect(calls.map(c => c.mode)).toEqual(['inject', 'followup'])
+  expect(calls.map(c => c.mode)).toEqual(['followup'])
+  expect(messages()[0]).toContain('\nx')
+  expect(messages()[0]).toContain('\ny')
   expect(new Set(results.map(r => r?.key)).size).toBe(2)
   expect(results.every(r => r?.status === 'confirmed')).toBe(true)
   restart()
   await settle('x', [start(), assistant(2, [text('rewritten source')])])
-  expect(calls).toHaveLength(2)
+  expect(calls).toHaveLength(1)
 })
 it('reconciles a claimed settlement after failed flush and never reroutes a sealed report to a new parent', async () => {
   flush.mockResolvedValueOnce(false)
@@ -523,19 +525,19 @@ it('observes a managed session through startup replay, concurrent publication, l
   } as unknown as Context
   const onError = vi.fn()
   await settlement.bind(scope, binding('x'), s, onError)
-  expect(messages()).toHaveLength(2)
+  expect(messages()).toHaveLength(1)
   expect(messages().join(' ')).toMatch(/first.*second/s)
   expect(messages().join(' ')).not.toContain('inherited')
   notify!(native('private').session as unknown as Session, start(10, 3))
   notify!(s, start(10, 3))
   notify!(s, assistant(11, [text('live')], 3))
   notify!(s, end('completed', 12, 3))
-  await vi.waitFor(() => expect(messages()).toHaveLength(3))
+  await vi.waitFor(() => expect(messages()).toHaveLength(2))
   // The recipient observes the message before the sender finishes its journal write.
   await settlement.flush()
   restart()
   await settlement.bind(scope, binding('x'), s, onError)
-  expect(calls).toHaveLength(3)
+  expect(calls).toHaveLength(2)
   expect(onError).not.toHaveBeenCalled()
 })
 
@@ -660,7 +662,12 @@ it.each([true, false])('routes settlement wake based on parent running=%s', asyn
   await dispatch('a', 'x', 'work')
   if (isRunning) running.add(binding('a').sessionId)
   await finish('x', 1, inbound('x'), 'result')
-  expect(received('a')).toMatchObject([{ mode: isRunning ? 'steer' : 'followup' }])
+  expect(received('a')).toMatchObject([{ mode: 'followup' }])
+  if (isRunning) {
+    await dispatch('a', 'x', 'urgent-work', 2)
+    await finish('x', 2, inbound('x'), 'partial failure', 'error')
+    expect(received('a').at(-1)).toMatchObject({ mode: 'steer' })
+  }
 })
 
 it('serializes overlapping drains for one run and coalesces three child completions into one wake', async () => {
@@ -689,7 +696,11 @@ it('serializes overlapping drains for one run and coalesces three child completi
   }
   expect((await first)?.status).toBe('confirmed')
   expect((await Promise.all(second)).map(r => r?.status)).toEqual(['confirmed', 'confirmed', 'confirmed'])
-  expect(received('a').map(c => c.mode)).toEqual(['inject', 'inject', 'followup'])
+  expect(received('a').map(c => c.mode)).toEqual(['followup'])
+  const packed = received('a')[0].msg.content.flatMap(b => b.type === 'text' ? [b.text] : []).join('\n')
+  expect(packed).toContain('result x')
+  expect(packed).toContain('result y')
+  expect(packed).toContain('result w')
 })
 
 it('reconciles a child that finishes before the delegation receipt is confirmed', async () => {
@@ -781,18 +792,32 @@ it('keeps historical intentless report receipts idempotent and honors their refe
 })
 
 
-it('delivers a distinct final after a question without requiring another tool call', async () => {
+it('keeps delegation open after an upward question even with non-empty waiting text, and settles normally once subsequent work runs', async () => {
   await dispatch('a', 'x', 'verify prompt')
   await dispatch('a', 'y', 'verify replay')
   await bus.send(message('a', { text: 'Should we retain caller mutation?', intent: 'question' }))
-  const history = [start(), ev('user/message', 2, inbound('x')), ev('tool/call', 4, { name: 'send_message' }),
-    ev('tool/result', 5, {}), assistant(6, [text('Prompt checks passed. Evidence attached.')])]
-  const report = await settle('x', history)
-  expect(report).toMatchObject({ action: 'wake', deliveryMode: 'inject', closedDelegations: ['verify prompt'] })
-  expect(inbound('a').content).toMatchObject([{ text: expect.stringContaining('Prompt checks passed.') }])
+  // Non-empty filler/waiting text with zero subsequent work tools and no supervisor reply MUST NOT prematurely close the delegation!
+  const waitingHistory = [start(), ev('user/message', 2, inbound('x')), ev('tool/call', 4, { name: 'send_message' }),
+    ev('tool/result', 5, {}), assistant(6, [text('已发送，等待答复。')])]
+  const held = await settle('x', waitingHistory)
+  expect(held).toMatchObject({ action: 'silent', reference: 'call-1', closedDelegations: [] })
+  expect(await settlement.stagedReportsOfParent(run.runId, binding('a'))).toEqual([])
+  expect(await settlement.activeDelegationsOf(run.runId, binding('a'))).toMatchObject([
+    { id: 'verify prompt' },
+    { id: 'verify replay' },
+  ])
+  // Once a subsequent work tool runs after the question (or supervisor replies), normal settlement closes & stages the report!
+  await bus.send(message('a', { deliveryId: 'call-2', text: 'Confirmed?', intent: 'question', turn: 2, senderSeq: 14 }))
+  const workHistory = [start(10, 2), ev('user/message', 11, inbound('x')), ev('tool/call', 14, { name: 'send_message' }),
+    ev('tool/result', 15, {}), ev('tool/call', 16, { name: 'write' }), assistant(17, [text('Prompt checks passed. Evidence attached.')], 2)]
+  const report = await settle('x', workHistory, end('completed', 19, 2))
+  expect(report).toMatchObject({ action: 'wake', status: 'confirmed', closedDelegations: ['verify prompt'] })
+  const staged = await settlement.stagedReportsOfParent(run.runId, binding('a'))
+  expect(staged).toHaveLength(1)
+  expect(staged[0].text).toContain('Prompt checks passed.')
   restart()
-  await settle('x', history)
-  expect(received('a').map(c => c.mode)).toEqual(['steer', 'inject'])
+  await settle('x', workHistory, end('completed', 19, 2))
+  expect(received('a').map(c => c.mode)).toEqual(['steer', 'steer'])
   expect(await settlement.activeDelegationsOf(run.runId, binding('a'))).toMatchObject([{ id: 'verify replay' }])
 })
 
@@ -827,9 +852,11 @@ it('buffers empty failed attempts and stops a second upward wake once the manage
       ev('step/start', seq + 2, { turn, step: 1 }), ev('assistant/attempt', seq + 3, { turn, step: 1, stream: [] }),
       ev('step/end', seq + 4, { turn, step: 1 })], end('error', seq + 5, turn))
   }
-  expect(await exhausted('x', 1)).toMatchObject({ deliveryMode: 'inject', closedDelegations: ['first'] })
+  expect(await exhausted('x', 1)).toMatchObject({ status: 'confirmed', closedDelegations: ['first'] })
+  expect(await settlement.stagedReportsOfParent(run.runId, binding('a'))).toHaveLength(1)
+  expect(received('a')).toHaveLength(1) // only the original 'group' assignment from root; x's report is staged
+  expect(await exhausted('y', 1)).toMatchObject({ status: 'confirmed', closedDelegations: ['second'] })
   expect(inbound('a').source).not.toHaveProperty('urgent')
-  expect(await exhausted('y', 1)).toMatchObject({ deliveryMode: 'wake', closedDelegations: ['second'] })
   expect(await exhausted('a', 1)).toMatchObject({ action: 'wake', closedDelegations: ['group'] })
   expect(inbound('root').source).not.toHaveProperty('urgent')
   expect(await exhausted('a', 2)).toMatchObject({ action: 'silent' })
@@ -975,7 +1002,7 @@ it('keeps ownership across idle Fan-In and restart, releases on the final turn, 
   await bus.send(message('root', { from: binding('a'), intent: 'report', deliveryId: 'return' }))
   await settle('root', [start(10, 2), human(11)], end('completed', 15, 2))
   restart()
-  expect(await ownership('root')).toEqual({ ownScopes: [], active: [] })
+  expect(await ownership('root')).toEqual({ ownScopes: [], active: [], buffered: false })
   await claimScope('root', ['new'], 20)
   await settle('root', [start(10, 2), human(11)], end('completed', 15, 2))
   expect((await ownership('root')).ownScopes).toEqual(['new'])
@@ -1005,7 +1032,7 @@ it.each(['reset', 'remove', 'shrink', 'archive', 'archive-run'])('prunes claims 
   await settlement.reconcile('org')
   team = original
   restart()
-  expect(await ownership('a')).toEqual({ ownScopes: [], active: [] })
+  expect(await ownership('a')).toEqual({ ownScopes: [], active: [], buffered: false })
   expect(await claimScope('b', ['doc', 'src'])).toEqual({ ownScopes: ['doc', 'src'] })
 })
 
@@ -1027,7 +1054,7 @@ it('keeps Commit0 C main.py pending across retries and a new narrower assignment
     await bus.send(message('I', { from: binding('E1'), intent: 'question', deliveryId }))
     check(await assign('T49'))
   }
-  expect(await settle('E1', [start(), ev('user/message', 2, inbound('E1')), assistant(164, [text('Done.')])],
+  expect(await settle('E1', [start(), ev('user/message', 2, inbound('E1')), ev('tool/call', 100, { name: 'write' }), assistant(164, [text('Done.')])],
     end('completed', 165))).toMatchObject({ closedDelegations: ['I45', 'I96'] })
   const released = await assign('T49')
   expect(calls.filter(c => c.id === binding('G').sessionId)).toHaveLength(2)
@@ -1070,8 +1097,8 @@ it.each(['D', 'C'])('replays v6 %s ownership ordering and permits the settled ZI
   expect(await claimScope('R', modules('zipfile'), 289)).toEqual({ ownScopes: modules('zipfile') })
 })
 
-it('routes wake deliveries by causal authority: sibling always followup, running vertical steer, idle followup, and idempotent retries', async () => {
-  // Running targets: sibling question/handoff -> followup; parent & child -> steer; notice -> inject
+it('routes wake deliveries by causal authority: downward child steers, upward/sibling followup, idle followup, and idempotent retries', async () => {
+  // Running targets: downward child assign -> steer; upward non-urgent & sibling -> followup; notice -> inject
   running.add('session-y').add('session-a').add('session-x')
   await bus.send(message('y', { deliveryId: 'sib-q-run', mode: 'wake', intent: 'question' }))
   await bus.send(message('y', { deliveryId: 'sib-h-run', mode: 'wake', intent: 'handoff' }))
@@ -1081,7 +1108,7 @@ it('routes wake deliveries by causal authority: sibling always followup, running
   expect(calls.map(c => [c.msg.source.kind === 'agent-message' && 'deliveryId' in c.msg.source ? c.msg.source.deliveryId : '', c.mode])).toEqual([
     ['sib-q-run', 'followup'],
     ['sib-h-run', 'followup'],
-    ['up-q-run', 'steer'],
+    ['up-q-run', 'followup'],
     ['down-a-run', 'steer'],
     ['sib-notice-run', 'inject'],
   ])

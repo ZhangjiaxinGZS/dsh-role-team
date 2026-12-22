@@ -29,7 +29,7 @@ import type { FederatedSeat, TopologyRequest } from '../src/shared/federation.js
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 
 const role = { role: { meta: { id: 'review', name: 'Reviewer', summary: 'Review results.' }, body: 'Frozen role body.' } }
-const names = ['send_message', 'list_agents', 'interrupt_agent', 'wait_agent', 'team_task_create', 'team_task_list',
+const names = ['send_message', 'list_agents', 'interrupt_agent', 'team_task_create', 'team_task_list',
   'team_task_get', 'team_task_update', 'update_scoped_brief', 'update_team_charter',
   'team_schedule_list', 'team_schedule_create', 'team_schedule_change']
 class LocalQuery extends Query {
@@ -552,7 +552,7 @@ it('anchors Chinese load notices without pushing the charter below the first lev
   for (const [rows, kind] of [[first, 'team-charter'], [first, 'team-scoped-brief'], [leaf, 'team-scoped-brief']] as const) {
     const msg = rows.find(m => m.source.kind === kind)
     expect(JSON.stringify(msg?.content)).toContain(kind === 'team-charter'
-      ? '以本轮用户最新直接指令或直属上级最新派单为准' : '同一直属上级的较新指令或简报可明确解除其先前的暂停')
+      ? '以本轮用户最新直接指令或直属上级最新派单为准' : '用户最新直接指令优先于旧简报和旧派单')
   }
   expect(leaf.some(m => m.source.kind === 'team-charter')).toBe(false)
 })
@@ -575,7 +575,7 @@ it('delivers charter and parent brief independently, restores once, and withdraw
   for (const kind of ['team-scoped-brief', 'team-charter']) {
     const loaded = messages(b).find(e => e.data.source.kind === kind)!
     expect(JSON.stringify(loaded.data.content)).toContain(kind === 'team-charter'
-      ? 'latest direct user instruction or assignment from your direct supervisor' : 'brief from the same direct supervisor can explicitly lift their earlier pause')
+      ? 'latest direct user instruction or assignment from your direct supervisor' : 'latest direct user instruction overrides older briefs and assignments')
   }
   expect(JSON.stringify(planTopologySuffix(null, snapshot(), 'E', 'en').notice)).toContain('No team delegation, brief-writing or interrupt authority.')
   expect(JSON.stringify(planTopologySuffix(null, snapshot(), 'E', 'zh').notice)).toContain('无团队派单、写简报或打断团队成员的权限。')
@@ -690,10 +690,10 @@ it('suggests an empty group brief once per tenure on agent messages and reviews 
   expect(JSON.stringify(reminders()[2].data.content)).toContain('Review milestone')
 })
 
-it.each(['zh', 'en'] as const)('preserves the %s dispatch and courtesy acknowledgment rules', locale => {
+it.each(['zh', 'en'] as const)('preserves the %s dispatch, pure-async and courtesy acknowledgment rules', locale => {
   const acknowledgment = locale === 'zh'
-    ? '无需礼貌性回复“收到”。'
-    : 'Skip courtesy replies.'
+    ? '无需礼貌回复“收到”；收到上级的转达或协调指令直接落给下属执行，无需再发 question 回报“已转达/已安排”。'
+    : 'Skip courtesy replies; when your supervisor relays a coordination note, act on it directly without sending a question back just to say “acknowledged” or “relayed”.'
   const fallback = locale === 'zh' ? '严禁因此越界自行写代码、改文件或拼临时脚本' : 'never cross boundaries to write code, edit files, or run ad-hoc scripts'
   const deliveryRule = locale === 'zh'
     ? '若联系或派发工具报错、缺失或未确认送达，必须如实汇报失败，严禁宣称已通知或对方正在执行。'
@@ -716,23 +716,23 @@ it.each(['zh', 'en'] as const)('preserves the %s dispatch and courtesy acknowled
     expect(supervisor).toMatchObject({ tag: 'group-supervisor-policy', mode: policy.mode })
     for (const rules of [leader.text, supervisor.text]) {
       expect(rules).toContain(acknowledgment)
+      expect(rules).toContain(deliveryRule)
       expect(rules).not.toContain('update_team_brief')
-      for (const part of [fallback, ...failureCases, 'update_scoped_brief', 'team-topology', 'list_agents', 'team_task_*', 'send_message'])
-        expect(rules).toContain(part)
+      expect(rules).not.toContain('wait_agent')
+      expect(rules).not.toContain('final: false')
+      expect(rules).toContain('list_agents')
       if (policy.mode === 'balanced') expect(rules).toContain(locale === 'zh' ? '简单问题直接答复' : 'Answer simple questions directly')
       if (policy.mode === 'custom') expect(rules).toContain('\nshared rule\n')
     }
-    expect(leader.text).toContain('update_team_charter')
-    expect(supervisor.text).not.toMatch(/update_team_charter|队长|向用户澄清|the leader|wait for confirmation/)
-    const groupBoundaries = locale === 'zh'
-      ? ['向直属上级确认', '用户指令永远优先级最高', '空闲时用户直接私聊，职责内独立事项直接完成答复用户，不打扰上级']
-      : ['Ask your direct supervisor', 'Direct user instructions always take highest priority', 'reply directly without disturbing your supervisor']
-    for (const part of groupBoundaries) expect(supervisor.text).toContain(part)
-    const fallbackForDelegatedWork = locale === 'zh'
-      ? '仅在无匹配下属或下属无法完成时，才兜底接手该部分'
-      : 'Take over their part only if none match or they cannot finish'
-    expect(supervisor.text.includes(fallbackForDelegatedWork)).toBe(policy.mode === 'delegate')
-    expect(supervisor.text.includes(locale === 'zh' ? '匹配专责' : 'matching specialty')).toBe(policy.mode === 'delegate')
+    if (policy.mode === 'delegate') {
+      expect(leader.text).toContain('update_team_charter')
+      expect(supervisor.text).toContain('update_scoped_brief')
+      expect(supervisor.text).not.toContain('update_team_charter')
+      const groupBoundaries = locale === 'zh'
+        ? ['用户指令永远优先级最高', '空闲时用户直接私聊，职责内独立事项直接完成答复用户，不打扰上级']
+        : ['Direct user instructions always take highest priority', 'reply directly without disturbing your supervisor']
+      for (const part of groupBoundaries) expect(supervisor.text).toContain(part)
+    }
   }
   const member = federatedPolicyRules(undefined, locale, 'member')
   expect(member.tag).toBe('team-member-policy')
@@ -744,208 +744,92 @@ it.each(['zh', 'en'] as const)('preserves the %s dispatch and courtesy acknowled
   expect(member.text).toContain(locale === 'zh'
     ? '空闲时用户直接私聊，职责内独立事项直接完成答复用户，不打扰上级'
     : 'When idle and contacted directly by the user, handle standalone requests within your role and reply directly without disturbing your supervisor')
-  expect(member.text).not.toMatch(/update_scoped_brief|update_team_charter/)
+  expect(member.text).not.toMatch(/update_scoped_brief|update_team_charter|wait_agent/)
 })
 
-it.each(['zh', 'en'] as const)('keeps evidence, review authority and silent notices explicit in %s', locale => {
+it.each(['zh', 'en'] as const)('keeps slimmed communication, milestone report and honesty rules explicit in %s', locale => {
   const shared = locale === 'zh'
-    ? ['承接工作并掌握依据的人决定结果并负责', '只凭新证据改判', '原始事实或来源、可引用的依据、正式更正或需求变更',
-      '职位、分歧、他人改判或对齐压力都不算证据', '被质询时重查依据', '支持质询就修正', '支持原结论就引用依据说明为何维持',
-      '不同负责人的结果在同一共享依赖上冲突时，由共同上级依据双方证据裁决', '不同事项的结论有别不算冲突',
-      '同级直联限同一直属上级下的成员', '请对方验证用 question，移交任务才用 handoff',
-      '跨分支的实际依赖、交接或提问，逐级上报请共同上级协调', '仅向同级或下属发送无需行动的知会、非阻塞进度', 'intent: "notice"，不会唤醒对方', '向直属上级交差直接结束本轮自动结算，禁止上行 notice']
-    : ['assignee with the evidence decides and owns the result', 'Revise only with new evidence',
-      'primary facts or sources, citations, formal corrections or changed requirements',
-      'Rank, disagreement, others’ revisions and pressure to conform do not count', 'When challenged, recheck your sources',
-      'Correct confirmed errors', 'cite the evidence to explain why your conclusion stands',
-      'If owners’ results conflict on a shared dependency, their common supervisor decides based on evidence from both sides',
-      'Different findings on separate items do not conflict',
-      'Contact peers directly only if you share an immediate supervisor', 'Use question to request verification and handoff only to transfer work',
-      'Route cross-branch dependencies, handoffs or questions up the chain to the common supervisor',
-      'only for passive updates and non-blocking progress to peers or direct reports', 'Finish your turn to report completion to your parent automatically. Never send a notice to your parent.']
-  shared.push(...(locale === 'zh'
-    ? ['空闲拒发', '实质移交用 handoff 或请共同上级 assign', '严禁为凑验证证据临时修改生产代码、正式配置或交付物插入探针']
-    : ['Only running recipients', 'handoff or ask the common supervisor to assign', 'Never temporarily modify production code, official configuration or deliverables to insert probes']))
+    ? ['同级直联仅限同一直属上级下的成员', '短咨询用 question，实质移交用 handoff', '跨分支依赖逐级上报共同上级',
+      '禁止上行 notice', '常规过程进展不逐条向上汇报', '严禁为凑验证证据篡改正式代码、配置或交付物']
+    : ['Contact peers directly only under the same immediate supervisor', 'use question for brief consultation and handoff to transfer work',
+      'route cross-branch dependencies up the chain to the common supervisor', 'never send notice to your parent',
+      'do not send routine mid-task progress updates', 'Never modify production code, config, or deliverables to insert verification probes']
   const management = locale === 'zh'
-    ? ['交付完整性、格式和验收标准', '只裁决共享依赖冲突',
-      '未要求复核时，不主动复核成员结论或要求对齐', '向负责人定向追问一次，由其决定', '严禁代改或用职位施压',
-      '本条替代此前的管理席协作策略', '用户指令、本条自定义规则、角色职责和任务的明确要求',
-      '按指定职责、顺序和次数复核', '未指定次数时，每项要求的复核默认一次，不逐层追加']
-    : ['completeness, format and acceptance criteria',
-      'Resolve only shared dependency conflicts', 'Without a review requirement, do not initiate reviews or force agreement',
-      'Ask the owner once only about a falsifiable spec violation', 'They decide. Never overrule them or use rank to pressure them',
-      'This policy replaces earlier management policies', 'the user, this policy’s custom rules, your role and the task',
-      'Honor specified review duties, order and count', 'Unless specified, perform each required review once without repeating it at every level']
+    ? ['本条替代此前的管理席协作策略', '用户指令、本条自定义规则与角色职责优先于默认做法', '派发任务后简短说明分工即可直接结束本轮', '严禁 sleep 干等或轮询 list_agents 查岗']
+    : ['This policy replaces earlier management policies', 'User instructions, custom rules here, and role duties take precedence over defaults',
+      'After delegating, briefly summarize the plan and end your turn', 'Never sleep-wait or poll list_agents']
   for (const policy of [undefined, { mode: 'balanced' }, { mode: 'custom', customText: 'shared rule' }] as const) {
     for (const role of ['leader', 'supervisor', 'member'] as const) {
       const { text } = federatedPolicyRules(policy, locale, role)
       for (const clause of shared) expect(text).toContain(clause)
-      const zh = locale === 'zh'
-      for (const phrase of zh ? ['首次派单未列项属于未核实', '并行向相关直属核实承接', '下属明确受阻或显式交回']
-        : ['unknown ownership', 'Check coverage in parallel', 'reports a blocker or explicitly hands the work back'])
-        expect(text.includes(phrase)).toBe(role === 'leader' && !policy)
-      expect(text.includes(zh ? '可承担跨组衔接' : 'Supervisors may handle integration glue')).toBe(role === 'supervisor')
-      expect(text.includes('ownScopes')).toBe(role !== 'member')
-      for (const clause of locale === 'zh'
-        ? ['各级管理席（含 L0）', '权限内可修', 'question 或二次 assign', '环境、沙箱、权限或外部不可达', '必须结案并向用户如实披露',
-          '明确承担复核职责的席位仍应完成所指派的复核', '用户可直接解除的外部阻塞', '勿盲目放弃', '声明唯一归属', '无人认领的公共模块']
-        : ['At every level including L0', 'fixable within current permissions', 'question or a second assign', 'environment, sandbox, permission or external access',
-          'disclose those limits to the user', 'seats explicitly assigned to review must still perform their assigned review',
-          'external blocker is user-resolvable', 'instead of blindly giving up', 'declaring sole ownership', 'unclaimed shared modules'])
-        expect(text.includes(clause)).toBe(role !== 'member')
-      expect(text.includes(locale === 'zh' ? '不逐项复核' : 'without item-by-item review')).toBe(role === 'supervisor')
       for (const clause of management) expect(text.includes(clause)).toBe(role !== 'member')
-      expect(text).not.toMatch(/协调跨直属复核|对齐不同负责人结论|有分歧报共同上级|关键结论存疑|Verify their work|doubtful conclusions|align owners’ conclusions|cross-branch review/i)
-      if (role === 'leader') expect(text.includes(locale === 'zh'
-        ? '仅对自己负责且能访问的交付物和原件' : 'deliverables and originals you own and can access')).toBe(!policy)
+      // Slimmed RC2 policies stay concise and never re-introduce benchmark-overfitted clauses
+      expect(text.length).toBeLessThan(locale === 'zh' ? 950 : 2800)
+      expect(text).not.toMatch(/wait_agent|ownScopes|pending_release|未要求复核时不主动复核/)
     }
-  }
-})
-
-it.each(['zh', 'en'] as const)('injects scoped ownership, handoffs and review stop conditions in %s', async locale => {
-  const zh = locale === 'zh'
-  const management = zh
-    ? ['派单时直接交给职责匹配的直属下属', '先确认新负责人已接手', '只暂停重叠部分',
-      '已覆盖验收标准且无具体缺口就放行', '禁止预防性追问', '可证伪的规格违背、遗漏分支或反例',
-      '无新跨组反证不逐层复核', '简单或独立协作', '多人共写代码库或文档树']
-    : ['Assign work directly to matching direct reports', 'Confirm the new owner has accepted', 'Pause only the overlapping scope',
-      'Accept verifiable passing evidence', 'Never ask just in case', 'falsifiable spec violation, missing branch or counterexample',
-      'without new cross-group counterevidence', 'simple or independent work', 'shared repositories or document trees']
-  for (const seat of ['A', 'B', 'E']) {
-    const notices = await new SeatPromptJournal().plan(snapshot(), seat, locale, briefs, 'user')
-    const policy = JSON.stringify(notices.find(m => m.source.kind === 'team-policy')?.content)
-    expect(policy).toContain(zh ? '不得用同级 question 绕过主管' : 'Never use peer questions to bypass the supervisor')
-    for (const phrase of [...management, 'team_task_*', 'writeScopes', 'writeScopeWarnings', 'externalWriteConflict'])
-      expect(policy.includes(phrase)).toBe(seat !== 'E')
-    if (seat === 'A') expect(policy).toContain(zh ? '默认不替代专责成员亲自下场执行'
-      : 'By default, do not execute specialist work yourself in place of a matching member.')
-    if (seat === 'B') {
-      expect(policy).toContain(zh ? '仅限集成、契约和无人认领的事项' : 'limited to integration, contracts and unclaimed items')
-      expect(policy).toContain(zh ? '未经交接确认不得改动' : 'without a confirmed handoff')
-      expect(policy).not.toMatch(/缺口向负责人求证|Ask owners about gaps/)
-    }
-    if (seat !== 'A') expect(policy).toContain(zh ? '仅恢复明确放行的范围' : 'Resume only the scope they release')
-    expect(buildStaticSeatPrefix(role, seat, locale)).toContain(zh ? '仅等待答复时以空正文结束' : 'end without a final text')
   }
 })
 
 function expectSupervisorWorkflow(text: string | undefined, locale: 'zh' | 'en') {
   const clauses = locale === 'zh'
-    ? ['并行推进职责内不依赖待回结果的工作', '不重复下属工作，明确要求的独立复核除外',
-      '仅在仍缺必要结果且无事可推进时结束本轮，等待宿主 Fan-In 唤醒', '此时仅暂停，不交终稿', '收到新输入就重新判断依赖',
-      '收齐必要结果并完成本组验收（交付完整性、格式和验收标准）后，才向直属上级交付汇总终稿', '禁止把局部完成当作最终 report',
-      '收到 delegations_pending 时按依赖继续工作或等待，勿当作通信故障重试或声称已送达']
-    : ['In parallel, do your own work that does not depend on pending results',
-      'Avoid duplicating delegated work except for required independent reviews',
-      'End the turn to await host Fan-In only when required results are pending and nothing can progress',
-      'Pause without a final report', 'Reassess dependencies on new input', 'Deliver the consolidated report to your supervisor only after all required results arrive',
-      'and your group checks completeness, format and acceptance criteria', 'Never present partial progress as the final report',
-      'On delegations_pending, continue independent work or wait',
-      'Do not retry it as a delivery failure or claim delivery']
+    ? ['派发任务后简短说明分工即可直接结束本轮', '严禁 sleep 干等或轮询 list_agents 查岗', '常规过程进展不逐条向上汇报']
+    : ['After delegating, briefly summarize the plan and end your turn', 'Never sleep-wait or poll list_agents', 'do not send routine mid-task progress updates']
   for (const clause of clauses) expect(text).toContain(clause)
-  expect(text).not.toMatch(/派发给直属下属后结束本轮|默认派发、等待、汇总|End the turn after dispatching|delegate, wait, consolidate/)
+  expect(text).not.toMatch(/wait_agent|final: false|默认派发、等待、汇总|delegate, wait, consolidate/)
 }
 
-it.each(['zh', 'en'] as const)('limits dependency-based parallel work to federated supervisors in %s', locale => {
+it.each(['zh', 'en'] as const)('keeps pure-async workflow concise for federated supervisors while preserving legacy template in %s', locale => {
   const leadFlow = locale === 'zh' ? '默认派发、等待、汇总' : 'By default, delegate, wait, consolidate'
-  const parallel = locale === 'zh' ? '并行推进职责内' : 'In parallel, do your own work'
   expect(delegationTemplate[locale]).toContain(leadFlow)
-  expect(delegationTemplate[locale]).not.toContain(parallel)
   for (const policy of [undefined, { mode: 'balanced' }, { mode: 'custom', customText: 'shared rule' }] as const) {
     const supervisor = federatedPolicyRules(policy, locale, 'supervisor').text
     expectSupervisorWorkflow(supervisor, locale)
-    expect(supervisor.includes(locale === 'zh' ? '无明确前置要求时，优先用 send_message'
-      : 'Unless prerequisites are specified, use send_message')).toBe(!policy)
     const leader = federatedPolicyRules(policy, locale, 'leader').text
-    expect(leader).not.toContain(leadFlow)
-    expect(leader).not.toContain(parallel)
-    expect(federatedPolicyRules(policy, locale, 'member').text).not.toContain(parallel)
+    expectSupervisorWorkflow(leader, locale)
+    expect(federatedPolicyRules(policy, locale, 'member').text).not.toContain(
+      locale === 'zh' ? '派发任务后简短说明分工' : 'After delegating, briefly summarize')
   }
 })
 
-it.each(['zh', 'en'] as const)('puts direct work, final delivery and authorized fallback before brief upkeep in %s', locale => {
-  const clauses = locale === 'zh'
-    ? ['事实快问和单步确认', '没有匹配专责的简单单步任务自行完成', '无需为这些事项建立总纲或简报',
-      '亲自核对并提交你负责的汇总终稿', '匹配的成员实际尝试后，若明确回报因权限或职责范围受限',
-      '由你在自己的权限和职责范围内补齐']
-    : ['quick facts and one-step confirmations', 'Handle simple one-step work with no matching specialist yourself',
-      'These cases need no charter or brief', 'Verify and submit leader-owned final deliverables',
-      'If a matched member tries the work and explicitly reports a permission or scope blocker',
-      'finish the blocked step within your authority']
-  const delegateFirst = locale === 'zh' ? '优先把专项工作交给匹配成员' : 'Delegate specialist work to matching members first'
-  expect(delegationTemplate[locale]).toContain(delegateFirst)
-  for (const clause of clauses) expect(delegationTemplate[locale].split('update_team_brief')[0]).toContain(clause)
-  for (const policy of [{ mode: 'delegate' }, { mode: 'balanced' }, { mode: 'custom', customText: 'shared rule' }] as const) {
-    const leader = federatedPolicyRules(policy, locale, 'leader').text
-    const beforeCharter = leader.split('update_team_charter')[0]
-    for (const clause of clauses.slice(3)) expect(beforeCharter).toContain(clause)
-    for (const clause of clauses.slice(0, 3)) expect(beforeCharter.includes(clause)).toBe(policy.mode === 'delegate')
-    if (policy.mode === 'delegate') expect(beforeCharter).toContain(delegateFirst)
-    expect(federatedPolicyRules(policy, locale, 'supervisor').text).not.toContain(clauses[3])
-  }
-})
-
-it.each(['zh', 'en'] as const)('limits %s wait_agent guidance to downward work, not replies', async locale => {
-  const create = await host()
-  const supervisor = await create('B')
-  installFederatedTools(supervisor, runId, 'B', { topology, briefs, tasks, send, schedules: scheduleServices(), locale })
-  const wait = ctx.tools.getAll(supervisor).find(tool => tool.name === 'wait_agent')
-  expect(wait?.parameters).toMatchObject({ properties: {}, additionalProperties: false })
-  expect(wait?.parameters).not.toHaveProperty('properties.timeout_ms')
-  const description = wait?.description
-  expect(description).not.toMatch(/timeout|超时/i)
-  const clauses = locale === 'zh'
-    ? ['仅等待直属下属和私有子代理', '不等待上级或同级的答复', '向上级或同级提问后，直接结束本轮等待来信，不要调用 wait_agent']
-    : ['Wait only for direct reports and private subagents', 'does not wait for replies from your supervisor or peers',
-      'After asking them a question, end the turn and await their reply without calling wait_agent']
-  for (const clause of clauses) expect(description).toContain(clause)
-})
-
-it.each(['zh', 'en'] as const)('describes automatic final delivery and waiting in %s', async locale => {
+it.each(['zh', 'en'] as const)('describes automatic final delivery, pure async and tool hints in %s', async locale => {
   const create = await host(), a = await create('A')
   installFederatedTools(a, runId, 'A', { topology, briefs, tasks, send, schedules: scheduleServices(), locale })
+  // Federated seats without native subagent do NOT expose wait_agent
+  expect(ctx.tools.getAll(a).find(t => t.name === 'wait_agent')).toBeUndefined()
   const description = ctx.tools.getAll(a).find(t => t.name === 'list_agents')?.description
   const expected = locale === 'zh' ? {
     final: '用完整终稿结束本轮，宿主会自动送达直属上级，无需重复发送。',
-    action: '向上的消息默认是请示，不关闭委派。',
-    wait: '总队长可用 wait_agent 在同一轮收齐结果，也可结束本轮并等待宿主异步汇合。',
-    leader: ['并行派发短、中程任务后', '用 wait_agent 在同一轮收齐结果', '只向用户交付一次最终答复', '长程任务可直接结束本轮'],
-    list: '直属下属的完成回报由宿主自动送达，无需轮询 list_agents 盯下属或同级。',
+    action: '向上的消息默认是请示，在直属上级答复前保持委派挂起不结单。',
+    asyncWait: '派单后直接结束本轮，等待宿主在结果到达时自动唤醒。',
+    list: '直属下属的完成回报由宿主自动送达，严禁轮询 list_agents 盯下属或同级；派单后请直接结束本轮等待自动唤醒。',
   } : {
     final: 'End the turn with your complete final report. The host delivers it to your direct supervisor automatically, so do not send it again.',
-    action: 'Upward messages default to questions and leave the delegation open.',
-    wait: 'The team lead may use wait_agent to gather results in the same turn or end the turn for asynchronous Fan-In.',
-    leader: ['For short or medium tasks delegated in parallel', 'prefer wait_agent to collect results in the same turn',
-      'Give the user one final answer', 'For long work, end the turn directly'],
-    list: 'Completion reports from direct reports arrive automatically. Do not poll list_agents to monitor reports or peers.',
+    action: 'Upward messages default to questions and leave the delegation open until your supervisor replies.',
+    asyncWait: 'After delegating, end your turn and let the host wake you automatically when results arrive.',
+    list: 'Completion reports from direct reports arrive automatically. Do not poll list_agents to monitor reports or peers; end your turn after delegating and wait for automatic wakeup.',
   }
   for (const seatId of ['A', 'B', 'E']) {
     const prefix = buildStaticSeatPrefix(role, seatId, locale)
     expect(prefix).toContain(locale === 'zh' ? '用户最新直接指令优先于旧简报和旧派单' : 'latest direct user instruction overrides older briefs and assignments')
     expect(prefix).toMatch(/update_scoped_brief.*send_message/)
-    for (const part of [expected.final, expected.action, expected.wait, 'intent: "question"', 'intent: "handoff"'])
+    for (const part of [expected.final, expected.action, expected.asyncWait, 'intent: "question"', 'intent: "handoff"'])
       expect(prefix).toContain(part)
-  }
-  for (const policy of [{ mode: 'delegate' }, { mode: 'balanced' }, { mode: 'custom', customText: 'shared rule' }] as const) {
-    for (const level of ['member', 'supervisor'] as const) {
-      const rule = federatedPolicyRules(policy, locale, level).text
-      expect(rule).toContain(locale === 'zh' ? '用户最新直接指令优先于旧简报和旧派单' : 'latest direct user instruction overrides older briefs and assignments')
-      if (level === 'supervisor') expect(rule).toMatch(/update_scoped_brief.*send_message/)
-    }
-    const leader = federatedPolicyRules(policy, locale, 'leader').text
-    for (const clause of expected.leader) expect(leader).toContain(clause)
-    expect(leader).not.toMatch(/On timeout with work pending|超时且仍有人执行/)
-    expect(federatedPolicyRules(policy, locale, 'supervisor').text).not.toContain('wait_agent')
+    expect(prefix).not.toContain('wait_agent')
+    expect(prefix).not.toContain('final: false')
   }
   expect(delegationTemplate[locale]).not.toMatch(/wait_agent|Fan-In|intent:/)
   expect(description).toContain(expected.list)
-  expect(description).toContain('wait_agent')
-  const sendDescription = ctx.tools.getAll(a).find(t => t.name === 'send_message')?.description
-  expect(sendDescription).toContain('Never send notice to your parent.')
-  expect(sendDescription).toContain('Omit scopes for question, notice, report, or read-only work.')
+  expect(description).not.toContain('wait_agent')
+  const sendTool = ctx.tools.getAll(a).find(t => t.name === 'send_message')
+  const sendDescription = sendTool?.description
+  expect(sendDescription).toContain('never send notice to your parent.')
+  expect(sendDescription).toContain('Optional scopes on assign/handoff')
+  expect(sendDescription).not.toContain('final: false')
+  const finalProp = (sendTool?.parameters as { properties?: Record<string, { description?: string }> })?.properties?.final
+  expect(finalProp?.description).toContain('never use for routine progress updates')
 })
 
-it.each(['zh', 'en'] as const)('limits charter and group brief writes to substantive changes in %s', async locale => {
+it.each(['zh', 'en'] as const)('limits charter and group brief tool descriptions to substantive changes in %s', async locale => {
   const create = await host(), a = await create('A')
   installFederatedTools(a, runId, 'A', { topology, briefs, tasks, send, schedules: scheduleServices(), locale })
   const descriptions = new Map(ctx.tools.getAll(a).map(tool => [tool.name, tool.description]))
@@ -957,58 +841,13 @@ it.each(['zh', 'en'] as const)('limits charter and group brief writes to substan
     ? ['任务分工、归属边界、交付形式、交接规则或执行要求实际变化时', '不要在每轮确认时重写简报']
     : ['group assignments, ownership, deliverable formats, handoffs, or requirements change', 'Skip routine confirmations']
   const translation = locale === 'zh'
-    ? ['直属下属看不到全队总纲', '本组直接相关的红线、规格文件路径、验收口径与交接约定', '勿只写“见总纲”']
-    : ['direct reports cannot see the charter', 'constraints, spec file paths, acceptance criteria and handoffs', 'Do not just write “see the charter”']
-  const optional = locale === 'zh'
-    ? ['严禁复写其中的全局阶段、参数或红线', '两层团队或简单任务', '只维护总纲，不要空壳双写', '多分支或确有直属交接细则时']
-    : ['team-wide phases, parameters, and constraints without copying them', 'a two-level team or simple task', 'maintain only the charter', 'as needed for multiple branches or specific handoffs']
+    ? ['直属下属看不到全队总纲', '只把本组直接相关的红线', '勿只写“见总纲”']
+    : ['Your direct reports cannot see the charter', 'Translate only your group’s relevant constraints', 'Do not just write “see the charter”']
   const staleRefresh = locale === 'zh' ? '派发新一波并行任务前，若简报滞后先刷新' : 'Refresh a stale brief before the next parallel batch'
   expect(delegationTemplate[locale]).toContain(staleRefresh)
-  for (const policy of [{ mode: 'delegate' }, { mode: 'balanced' }, { mode: 'custom', customText: 'shared rule' }] as const) {
-    const leader = federatedPolicyRules(policy, locale, 'leader').text
-    const supervisor = federatedPolicyRules(policy, locale, 'supervisor').text
-    expect(leader).not.toContain(staleRefresh)
-    for (const part of charter) expect(leader).toContain(part)
-    for (const part of optional) {
-      expect(leader).toContain(part)
-      expect(supervisor).not.toContain(part)
-    }
-    for (const part of translation) {
-      expect(supervisor).toContain(part)
-      expect(leader).not.toContain(part)
-      expect(descriptions.get('update_scoped_brief')).toContain(part)
-    }
-    for (const part of group) {
-      expect(leader).toContain(part)
-      expect(supervisor).toContain(part)
-    }
-  }
   for (const part of charter) expect(descriptions.get('update_team_charter')).toContain(part)
   for (const part of group) expect(descriptions.get('update_scoped_brief')).toContain(part)
-  for (const part of optional) expect(descriptions.get('update_scoped_brief')).toContain(part)
-})
-
-it.each(['zh', 'en'] as const)('prioritizes SOP gates over routine progress and matches capacity to duties (%s)', locale => {
-  const safety = locale === 'zh'
-    ? ['角色 SOP 优先', '审批、首样确认、写前核验最新状态及独立合规复核', '真实跨支阻塞或范围冲突', '立即向直属上级发 question',
-      '禁止用上行 question 报进度', '无新事实或待决项不重复转述', '仅可只读准备', '旧委派结单', '用户显式覆盖']
-    : ['role SOPs take priority', 'approvals, first-sample sign-off, fresh pre-write checks and independent compliance reviews',
-      'actual cross-branch blockers or scope conflicts', 'immediately send a question', 'Never use upward questions for progress',
-      'without new facts or decisions needed', 'only prepare read-only', 'old delegation closes', 'user explicitly overrides']
-  const scheduling = locale === 'zh'
-    ? ['优先读取最近调度回执中的 directReportsLoad，首次正常派发无需专门调用 list_agents', '自领 ownScopes 或给忙席叠派前', '职责匹配', '勿为用空闲席而错派专岗', '待审批或待决', '次级阻塞记入 update_scoped_brief']
-    : ['Prefer directReportsLoad from recent dispatch receipts; normal initial dispatch does not require calling list_agents', 'Before claiming ownScopes or stacking work', 'matching duties', 'Never misassign specialist work',
-      'awaiting approval or a decision', 'verified deferred blockers as todos in update_scoped_brief']
-  for (const policy of [{ mode: 'delegate' }, { mode: 'balanced' }, { mode: 'custom', customText: 'audit' }] as const) {
-    for (const seat of ['leader', 'supervisor', 'member'] as const) {
-      const { text } = federatedPolicyRules(policy, locale, seat)
-      for (const phrase of [...safety, 'pending_release']) expect(text).toContain(phrase)
-      if (seat === 'member') expect(text).not.toContain('directReportsLoad')
-      else for (const phrase of [...scheduling, 'directReportsLoad', 'openDelegations>0', 'unreadBufferedReports'])
-        expect(text).toContain(phrase)
-    }
-  }
-  expect(buildStaticSeatPrefix(role, 'R', locale)).not.toMatch(/directReportsLoad|pending_release/)
+  for (const part of translation) expect(descriptions.get('update_scoped_brief')).toContain(part)
 })
 
 function setReportingLines(lines: Record<string, string[]>) {
@@ -1219,7 +1058,7 @@ it.each(['zh', 'en'] as const)('switches %s role policies on promotion and demot
   for (const agent of [a, b, e]) await human(agent)
   for (const agent of [a, b]) {
     expect(policies(agent)).toMatchObject([{ source: { form: 'notice', mode: 'delegate' } }])
-    expect(JSON.stringify(policies(agent)[0].content)).toContain(en ? 'never cross boundaries to write code' : '严禁因此越界自行写代码')
+    expect(JSON.stringify(policies(agent)[0].content)).toContain(en ? 'end your turn' : '直接结束本轮')
   }
   const policyText = (agent: Agent) => policies(agent).at(-1)?.content
     .flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
@@ -1237,7 +1076,7 @@ it.each(['zh', 'en'] as const)('switches %s role policies on promotion and demot
   await human(b)
   expect(policies(b).at(-1)?.source.mode).toBe('balanced')
   expectSupervisorWorkflow(policyText(b), locale)
-  expect(JSON.stringify(policies(b).at(-1)?.content)).toContain('unconfirmed')
+  expect(JSON.stringify(policies(b).at(-1)?.content)).toContain(en ? 'unconfirmed' : '未确认送达')
   current = { mode: 'custom', customText: '  审阅后交付  ' }
   await human(b)
   const custom = policies(b)[2]

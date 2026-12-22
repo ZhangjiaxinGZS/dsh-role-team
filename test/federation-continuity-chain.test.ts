@@ -257,8 +257,7 @@ it('keeps a corrected order live through a peer handoff and late evidence, then 
   const correction = 'V2: book 105'
   root.followup(input(first))
   await step(root, { calls: [hostMessage('Stock', first, 'assign')] }, first)
-  await step(root, { calls: [hostWait] })
-  await vi.waitFor(() => expect(root.session.ownEvents().some(e => e.type === 'tool/call' && e.data.name === 'wait_agent')).toBe(true))
+  await step(root, { text: 'Assigned to Stock.' })
   await step(stock, { calls: [hostMessage('Source', 'Check reserve', 'assign'), hostMessage('Slow', first, 'assign')] }, first)
   await step(stock, { text: 'Both checks pending.' })
   await pending(slow)
@@ -286,20 +285,27 @@ it('keeps a corrected order live through a peer handoff and late evidence, then 
   await expect(move('busy')).rejects.toMatchObject({ code: 'TEAM_BUSY_REORG_BLOCKED' })
   expect((await service.getFederatedTeam({ runId })).run.topologyRevision).toBe(topologyRevision)
   trace('busy reorg rejected', { peer: peer.status, slow: slow.status, topologyRevision })
-  root.steer(input(correction))
-  await step(root, { calls: [hostMessage('Stock', correction, 'question')] }, correction, 'input_arrived')
+  root.followup(input(correction))
+  await step(root, { calls: [hostMessage('Stock', correction, 'question')] }, correction)
   await step(root, { text: 'Recheck requested.' })
   await step(stock, { text: 'Holding for results.' }, correction)
   await assertOpen('correction', ['peer', 'slow'])
-  const receipts = await federationRuntime().transport.directReceipts(rootBinding(seat('chief')), 1)
+  const receipts = [
+    ...(await federationRuntime().transport.directReceipts(rootBinding(seat('chief')), 1)),
+    ...(await federationRuntime().transport.directReceipts(rootBinding(seat('chief')), 2)),
+  ]
   expect(receipts.map(r => [r.to.seatId, r.intent])).toEqual([['stock', 'assign'], ['stock', 'question']])
   expect((await active('chief')).map(edge => edge.id).sort()).toEqual(receipts.map(r => r.deliveryId).sort())
   trace('distinct open receipts', receipts.map(r => ({ target: r.to.seatId, intent: r.intent, id: r.deliveryId })))
   await step(peer, { text: 'Reserve=10' }, transfer)
   await assertOpen('partial', ['slow'])
   expect(stock.status).toBe('idle')
-  expect(stock.inbox.nextStep.find(m => hostText(m.content).includes('Reserve=10'))?.source)
-    .toMatchObject({ senderSeatId: 'peer', deliveryMode: 'inject' })
+  expect(stock.inbox.nextStep).toEqual([])
+  expect(await federationRuntime().settlement.stagedReportsOfParent(runId, rootBinding(seat('stock'))))
+    .toContainEqual(expect.objectContaining({
+      from: expect.objectContaining({ seatId: 'peer' }),
+      text: expect.stringContaining('Reserve=10'),
+    }))
   expect(JSON.stringify((await pending(slow)).request.messages)).not.toContain(correction)
   await step(slow, { text: 'Late V1 available=100' }, first)
   await assertOpen('late V1 before recheck', [])
@@ -307,7 +313,11 @@ it('keeps a corrected order live through a peer handoff and late evidence, then 
   const received = stock.session.ownEvents().filter(e => e.type === 'user/message')
     .filter(e => e.data.source.kind === 'agent-message')
     .map(e => ({ seq: e.seq, text: hostText(e.data.content) }))
-  expect(received.slice(-3).map(m => m.text)).toEqual(['[Supervisor message · Chief · question]\n' + correction, expect.stringContaining('Reserve=10'), expect.stringContaining('Late V1 available=100')])
+  expect(received.slice(-2).map(m => m.text)).toEqual([
+    '[Supervisor message · Chief · question]\n' + correction,
+    expect.stringContaining('Reserve=10'),
+  ])
+  expect(received.at(-1)!.text).toContain('Late V1 available=100')
   trace('actual Stock inputs before recheck', received)
   const redo = 'V2: book 105 minus reserve 10'
   await step(stock, { calls: [hostMessage('Slow', redo, 'assign')] }, correction, 'Reserve=10', 'Late V1 available=100')

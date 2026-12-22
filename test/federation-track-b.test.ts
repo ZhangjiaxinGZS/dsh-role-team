@@ -305,6 +305,7 @@ describe('Track B: cross-layer human chat, wait_agent state unity, host quiescen
     await callTool(manager, 'send_message', { agent: 'Worker A', message: 'Task 2', intent: 'assign' })
     await workerA.whenIdle()
     await settlement.flush()
+    await fedRuntime().transport.flushCoalescedQuestions(manager.id)
     await manager.whenIdle()
     expect(await settlement.activeDelegationsOf(team.run.runId, managerBinding)).toHaveLength(1)
 
@@ -370,6 +371,7 @@ describe('Track B: cross-layer human chat, wait_agent state unity, host quiescen
     const mgrCountBeforePivot = agentMessages(manager).length
     await promptSeat(workerA, '我们改一下方向，整套交付改成 JSON，帮我知会一下你主管')
     await settlement.flush()
+    await fedRuntime().transport.flushCoalescedQuestions(manager.id)
     await manager.whenIdle()
     // Exactly 1 direct question arrived (user-facing reply did NOT trigger a second settlement wake!)
     expect(agentMessages(manager)).toHaveLength(mgrCountBeforePivot + 1)
@@ -412,7 +414,12 @@ describe('Track B: cross-layer human chat, wait_agent state unity, host quiescen
   // Task 2: wait_agent nextTurn queued_input_waiting + independent consistency + Host Quiescence Watchdog
   // =========================================================================
 
-  it('Task 2.1: wait_agent returns queued_input_waiting for nextTurn messages and re-calling wait_agent before turn end NEVER re-sleeps', async () => {
+  it('Task 2.1: wait_agent (when native subagent tool is enabled) returns queued_input_waiting for nextTurn messages and re-calling wait_agent before turn end NEVER re-sleeps', async () => {
+    const disposeNativeSubagent = ctx.tools.register({
+      name: 'subagent', description: 'Native private subagent',
+      parameters: { type: 'object' }, output: { schema: { type: 'object' }, render: () => [] },
+      execute: async () => ({}),
+    })
     const team = await createOrg('zh')
     const manager = await seatAgent(team, 'manager')
     const workerA = await seatAgent(team, 'worker-a')
@@ -504,6 +511,7 @@ describe('Track B: cross-layer human chat, wait_agent state unity, host quiescen
       })
     } finally {
       unsub()
+      disposeNativeSubagent()
       holdA.resolve()
       await workerA.whenIdle()
       await settlement.flush()
@@ -511,7 +519,12 @@ describe('Track B: cross-layer human chat, wait_agent state unity, host quiescen
     }
   })
 
-  it('Task 2.2: wait_agent(barrier) wakes immediately when an independent: true child settles while a barrier child is still running', async () => {
+  it('Task 2.2: independent: true child settles into followup immediately while a barrier child is still running (pure async + wait_agent)', async () => {
+    const disposeNativeSubagent = ctx.tools.register({
+      name: 'subagent', description: 'Native private subagent',
+      parameters: { type: 'object' }, output: { schema: { type: 'object' }, render: () => [] },
+      execute: async () => ({}),
+    })
     const team = await createOrg('en')
     const manager = await seatAgent(team, 'manager')
     const workerA = await seatAgent(team, 'worker-a')
@@ -561,16 +574,17 @@ describe('Track B: cross-layer human chat, wait_agent state unity, host quiescen
 
       await promptSeat(manager, 'Assign barrier A and independent B, then wait(barrier)')
       await vi.waitFor(() => expect(waitResults).toHaveLength(1), { timeout: 3000 })
+      // Independent B's settlement enters nextTurn (followup) without hijacking the active turn -> queued_input_waiting!
       expect(waitResults[0]).toMatchObject({
         timedOut: false,
         allSettled: false,
-        reason: 'input_arrived',
+        reason: 'queued_input_waiting',
         activeDelegations: ['Worker A'],
       })
-      // Manager received Worker B's independent report in the SAME turn while Worker A is still running!
       expect(workerA.status).toBe('running')
     } finally {
       unsub()
+      disposeNativeSubagent()
       holdB.resolve()
       holdA.resolve()
       await workerB.whenIdle()
@@ -888,7 +902,8 @@ describe('Track B: cross-layer human chat, wait_agent state unity, host quiescen
       await sleep(80)
       expect(turnStarts(managerZh)).toHaveLength(managerTurnsBefore)
       expect(managerZh.status).toBe('idle')
-      expect(managerZh.inbox.nextStep.length).toBeGreaterThanOrEqual(1)
+      expect(managerZh.inbox.nextStep).toEqual([])
+      expect(await settlement.stagedReportsOfParent(teamZh.run.runId, rootBinding(teamZh.seats.find(s => s.seatId === 'manager')!))).toHaveLength(1)
 
       // Now let Worker B finish -> Manager wakes once and receives BOTH reports (with A's manual-stop annotation!)
       holdB.resolve()
@@ -1049,9 +1064,10 @@ describe('Track B: cross-layer human chat, wait_agent state unity, host quiescen
       await workerA.whenIdle()
       await runtime.settlement.flush()
 
-      // Worker A's report is buffered in manager's nextStep while Worker B is still open
+      // Worker A's report is staged in host ledger (NOT manager.inbox.nextStep) while Worker B is still open
       expect(manager.status).toBe('idle')
-      expect(manager.inbox.nextStep.length).toBeGreaterThanOrEqual(1)
+      expect(manager.inbox.nextStep).toEqual([])
+      expect(await runtime.settlement.stagedReportsOfParent(team.run.runId, rootBinding(team.seats.find(s => s.seatId === 'manager')!))).toHaveLength(1)
 
       // Simulate restart: build a fresh FederationSettlement (empty bufferedWaves) with a short straggler window
       const { FederationSettlement } = await import('../src/host/federation/settlement.js')
@@ -1061,10 +1077,10 @@ describe('Track B: cross-layer human chat, wait_agent state unity, host quiescen
       })
       try {
         await recovered.recoverPending(ctx, team.run.runId)
-        // Straggler guard MUST fire automatically after recovery and wake idle Manager!
+        // Straggler guard MUST fire automatically after recovery and wake idle Manager with A's staged report!
         await vi.waitFor(() => {
           const stragglerWakes = manager.session.ownEvents().filter(e =>
-            e.type === 'user/message' && e.data.source.kind === 'team-fan-in-ready' && e.data.source.reason === 'straggler')
+            e.type === 'user/message' && 'straggler' in e.data.source && e.data.source.straggler === true)
           expect(stragglerWakes).toHaveLength(1)
         }, { timeout: 2000 })
         await manager.whenIdle()

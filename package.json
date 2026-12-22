@@ -1,6 +1,6 @@
 {
   "name": "dsh-role-team",
-  "version": "0.7.0-rc.1",
+  "version": "0.7.0-rc.2",
   "description": "Federated multi-root multi-agent team workbench with arbitrary-depth org trees, one-hop department encapsulation, Team Charter and Scoped Briefs, plain-text Markdown role library, layered scenario-triggered memory, and temporary seats for DeepSeek Harness.",
   "type": "module",
   "engines": {

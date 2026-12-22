@@ -39,7 +39,7 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
   const loadSchedules = available && (!federated || tab === 'schedules')
   const schedules = useTeamSchedules(team.run.runId, loadSchedules)
   const scheduleRows = (loadSchedules ? schedules.data : undefined) ?? tasks.federation?.data?.schedules
-  const counts = { charter: 0, brief: 0, tasks: tasks.grouped[0].length + tasks.grouped[1].length,
+  const counts = { charter: 0, brief: 0, tasks: tasks.activeCount,
     schedules: available ? scheduleRows?.filter(s => s.status === 'active').length ?? 0 : 0 }
 
   const leave = useCallback((action: () => void) => guard.current ? guard.current(action) : action(), [])
@@ -89,7 +89,7 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
     </div><button className="rt-icon" aria-label={t('close')} onClick={requestClose}><IconCloseOutlineRegular size={16}/></button></header>
     <div role="tabpanel" id={id + '-page'} aria-labelledby={id + tab} className="rt-drawer-page" data-page={tab}>
       {(tab === 'charter' || tab === 'brief') && <BriefPanel key={tab} section={tab === 'charter' ? 'charter' : 'group'} run={team.run} engine={engine} federation={tasks.federation} guard={guard} briefTarget={target}/>}
-      {tab === 'tasks' && <TaskBoard embedded state={tasks} seats={seats} allSeats={team.seats} onOwner={onOwner} close={close}/>}
+      {tab === 'tasks' && <TaskBoard embedded runId={team.run.runId} active={team.run.status === 'active'} state={tasks} seats={seats} allSeats={team.seats} onOwner={onOwner} close={close}/>}
       {tab === 'schedules' && <SchedulePanel runId={team.run.runId} active={team.run.status === 'active'} available={available} tasks={schedules} federation={tasks.federation} federated={engine === 'federated-roots-v1'} onOpenOrgTree={onOpenOrgTree}/>}
     </div>
   </aside>{mobile && <div aria-hidden="true" className="rt-mobile-mask" onClick={requestClose} />}</>

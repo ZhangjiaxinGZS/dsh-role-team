@@ -2333,9 +2333,11 @@ it.each(['active', 'archived'] as const)('renames an unselected %s row from eith
     const name = via === 'context' ? 'B' : 'context'
     if (via === 'context') fireEvent.contextMenu(screen.getByRole('button', { name }), { clientX: 45, clientY: 80 })
     else fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · ' + name }))
-    expect(screen.getAllByRole('menuitem').map(el => el.textContent)).toEqual([
-      en.ui.renameTeam, en.ui.copyTeamLineup, status === 'active' ? en.ui.archiveTeam : en.ui.deleteTeam,
-    ])
+    expect(screen.getAllByRole('menuitem').map(el => el.textContent)).toEqual(
+      status === 'active'
+        ? [en.ui.renameTeam, en.ui.copyTeamLineup, en.ui.archiveTeam]
+        : [en.ui.renameTeam, en.ui.copyTeamLineup, en.ui.unarchiveTeam, en.ui.deleteTeam],
+    )
     fireEvent.click(screen.getByRole('menuitem', { name: en.ui.renameTeam }))
     const dialog = within(screen.getByRole('dialog', { name: en.ui.renameTeam }))
     const input = dialog.getByRole<HTMLInputElement>('textbox', { name: en.ui.teamName })
@@ -4545,10 +4547,12 @@ it('shows copy lineup in active and archived team menus in order without switchi
   expect(archivedItems.map((el) => el.textContent)).toEqual([
     en.ui.renameTeam,
     en.ui.copyTeamLineup,
+    en.ui.unarchiveTeam,
     en.ui.deleteTeam,
   ])
   expect(archivedItems[1].getAttribute('data-danger')).toBeNull()
-  expect(archivedItems[2].getAttribute('data-danger')).toBe('true')
+  expect(archivedItems[2].getAttribute('data-danger')).toBeNull()
+  expect(archivedItems[3].getAttribute('data-danger')).toBe('true')
   fireEvent.click(archivedItems[1])
   // Archived team retains pre-archive formal member Dev while filtering out soft-removed Removed QA.
   await waitFor(() =>

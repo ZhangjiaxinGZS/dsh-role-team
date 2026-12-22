@@ -11,11 +11,11 @@ import type {
   ScheduleId,
   ScheduleDeliveryHistoryRequest,
 } from '@deepseek-ai/dsh-schedule/client'
-import { federationMethods } from '../../shared/federation-rpc.js'
+import { federationMethods, type ActiveDelegationItem } from '../../shared/federation-rpc.js'
 import type { Input } from '../../shared/runtime.js'
 import type { IndexRecord, LeaderPolicy, ModelChoice, Snapshot } from '../../shared/index.js'
 import { snapshotContentFingerprint } from '../../shared/role-delta.js'
-import { isDirectNoticeSource } from '../../shared/message-taxonomy.js'
+import { isDirectNoticeSource, isHumanInputSource } from '../../shared/message-taxonomy.js'
 import { inferScheduleScope, type ScheduleRow, type Timing } from '../../shared/schedules.js'
 import { FederationError, type FederatedSeat, type TopologyDraft } from '../../shared/federation.js'
 import { isolate, readToolRegistry, workspacePath } from '../isolation/index.js'
@@ -26,9 +26,9 @@ import { installSeatTeamReview } from '../training/team-review.js'
 import { FederationCoordinator } from './coordinator.js'
 import { FederationMetadataStore, type FederationMetadata } from './meta.js'
 import { FederationStore } from './store.js'
-import { FederationSettlement } from './settlement.js'
+import { FederationSettlement, extractStagedSummary } from './settlement.js'
 import { IdleQuiescenceWatchdog } from './quiescence.js'
-import { FederationTransport, isBufferedReport, nativeFederationHost, deliveryKey, rootBinding, sameRoot, type RootBinding } from './transport.js'
+import { DEFAULT_QUESTION_COALESCE_MS, FederationTransport, firstLineSummary, isBufferedReport, nativeFederationHost, deliveryKey, rootBinding, sameRoot, type RootBinding } from './transport.js'
 import { federatedToolEffect, installFederatedTools } from './tools.js'
 import { installFederatedPrompt } from './prompt-sync.js'
 import { projectNeighborhood, validateTopology } from './topology.js'
@@ -38,6 +38,16 @@ import type { FederatedRuntimeView, FederatedTeamSnapshot, FederationChangeKind 
 
 type Node = TopologyDraft['seats'][number]
 type PermissionState = Pick<FederationMetadata['meta'], 'permissionPreset' | 'customPermission'>
+type BackgroundJobView = {
+  id: string
+  owner?: string
+  status: 'running' | 'stopping' | 'completed' | 'killed' | 'failed'
+}
+type BackgroundJobRegistry = {
+  list(caller?: SessionId): readonly BackgroundJobView[]
+  kill?(id: string, caller?: SessionId, reason?: string): unknown
+  wait?(id: string, timeoutMs: number, caller?: SessionId, signal?: AbortSignal): Promise<BackgroundJobView> | BackgroundJobView
+}
 const DEFAULT_PERMISSION = 'danger-full-access'
 const now = () => new Date().toISOString()
 const unavailable = (): never => {
@@ -197,8 +207,11 @@ export class FederationRuntime implements FederatedRuntimeView {
   private readonly initializingPermissions = new Set<string>()
   private readonly syncingPermissions = new WeakSet<Agent['session']>()
   private readonly permissionChanges = new WeakMap<Agent['session'], number>()
+  private readonly activeSubagentsByRoot = new Map<SessionId, Set<SessionId>>()
+  private readonly subagentRootByChild = new Map<SessionId, SessionId>()
   private permissionChangeOrder = 0
   private disposed = false
+  private disposing?: Promise<void>
   private recovered = false
   private get ctx() {
     return this.team.native.ctx
@@ -209,7 +222,9 @@ export class FederationRuntime implements FederatedRuntimeView {
   ) {
     this.root = join(dirname(team.roles.root), 'federation')
     this.metadata = new FederationMetadataStore(this.root)
-    this.transport = new FederationTransport(store, this.root, nativeFederationHost(this.ctx))
+    this.transport = new FederationTransport(store, this.root, nativeFederationHost(this.ctx), {
+      questionCoalesceMs: DEFAULT_QUESTION_COALESCE_MS,
+    })
     const schedule = nativeScheduleAdapter(this.ctx)
     this.coordinator = new FederationCoordinator(this.root, store, {
       createSession: (node) => this.createSession(node),
@@ -227,6 +242,12 @@ export class FederationRuntime implements FederatedRuntimeView {
           await this.ctx.workspaceRegistry.archiveSession(SessionId(id), options)
         await this.mounts.get(id)?.dispose()
       },
+      pauseSchedule: async (runId, scheduleId) => {
+        if (!this.ctx.get('schedule')) return
+        await this.editSchedule({ runId, id: scheduleId, action: 'pause' })
+      },
+      openDelegationsProvider: async (runId) =>
+        (await this.settlement.openDelegationsOfRun(runId)).map(e => ({ fromSeatId: e.from.seatId, toSeatId: e.to.seatId })),
       scheduleAdapter: {
         ...schedule,
         hasActiveTarget: (id) =>
@@ -241,9 +262,27 @@ export class FederationRuntime implements FederatedRuntimeView {
       isArchived: id => this.team.native.isArchived(id),
       isRunArchived: id => this.metadata.get(id)?.meta.status === 'archived',
       hasActiveNativeSubagents: id => this.hasActiveNativeSubagents(id),
+      hasActiveBackgroundJobs: id => this.hasActiveBackgroundJobs(id),
       localeOf: id => this.metadata.get(id)?.meta.locale,
       listBriefs: id => this.coordinator.briefs.list(id),
       onReconcileError: error => this.ctx.logger.warn(String(error)),
+      onDelegationsClosed: async (runId, closed) => {
+        const taskIds = [...new Set(closed.map(c => c.taskId).filter((id): id is string => !!id))]
+        if (!taskIds.length) return
+        const board = await this.coordinator.tasks.read(runId)
+        let changed = false
+        for (const taskId of taskIds) {
+          const row = board.tasks.find(t => t.taskId === taskId)
+          if (!row || row.status === 'completed') continue
+          try {
+            await this.coordinator.tasks.transition(runId, taskId, row.ownerSeatId, 'completed')
+            changed = true
+          } catch (error) {
+            this.ctx.logger.warn(String(error))
+          }
+        }
+        if (changed) this.emit('tasks', runId)
+      },
       // PTC roots only expose run_code. Never substitute a same-named root tool.
       classifyDispatch: event => knownEffect(event.data.name) ?? (this.readOnlyDispatches.has(event) ? 'non-work' : 'work'),
       classifyTool: (name, args, sessionId) => {
@@ -274,6 +313,7 @@ export class FederationRuntime implements FederatedRuntimeView {
       },
       isParentRunning: parentSessionId => this.ctx.get('agents')?.get(SessionId(parentSessionId))?.status === 'running',
       hasPendingParentInput: parentSessionId => {
+        if (this.transport.hasCoalescedQuestions(parentSessionId)) return true
         const agent = this.ctx.get('agents')?.get(SessionId(parentSessionId))
         if (!agent) return false
         return agent.inbox.nextStep.some(m => !isParked(m)) || agent.inbox.nextTurn.length > 0
@@ -339,11 +379,101 @@ export class FederationRuntime implements FederatedRuntimeView {
       .map(event => String(event.agentId)))
   }
 
+  private backgroundJobsService(): BackgroundJobRegistry | undefined {
+    try {
+      const service = this.ctx.get('jobs' as never) as unknown
+      if (service && typeof (service as BackgroundJobRegistry).list === 'function')
+        return service as BackgroundJobRegistry
+    } catch { /* Optional @deepseek-ai/dsh-jobs service not installed. */ }
+    return undefined
+  }
+
+  private activeBackgroundJobs(sessionId: string) {
+    const jobs = this.backgroundJobsService()
+    if (!jobs) return []
+    try {
+      const owner = SessionId(sessionId)
+      return jobs.list(owner).filter(job =>
+        job.owner === owner && (job.status === 'running' || job.status === 'stopping'))
+    } catch {
+      return []
+    }
+  }
+
+  private hasActiveBackgroundJobs(sessionId: string): boolean {
+    return this.activeBackgroundJobs(sessionId).length > 0
+  }
+
+  private resolvePrivateSubagentRoot(childId: SessionId, parentSessionId?: SessionId): SessionId | undefined {
+    const cached = this.subagentRootByChild.get(childId)
+    if (cached) return cached
+    try {
+      const subagents = this.ctx.get('subagents')
+      const child = this.ctx.get('agents')?.get(childId)
+      if (subagents && child) {
+        const root = subagents.rootOf(child)
+        if (root) return root.id
+      }
+    } catch { /* Transient startup/teardown without a live root. */ }
+    if (parentSessionId) return this.subagentRootByChild.get(parentSessionId) ?? parentSessionId
+    return undefined
+  }
+
+  private setPrivateSubagentActive(childId: SessionId, active: boolean, parentSessionId?: SessionId) {
+    const rootId = this.resolvePrivateSubagentRoot(childId, active ? parentSessionId : undefined)
+    if (!rootId) return
+    const wasActive = (this.activeSubagentsByRoot.get(rootId)?.size ?? 0) > 0
+    if (active) {
+      let set = this.activeSubagentsByRoot.get(rootId)
+      if (!set) {
+        set = new Set<SessionId>()
+        this.activeSubagentsByRoot.set(rootId, set)
+      }
+      set.add(childId)
+      this.subagentRootByChild.set(childId, rootId)
+    } else {
+      const set = this.activeSubagentsByRoot.get(rootId)
+      if (set) {
+        set.delete(childId)
+        if (!set.size) this.activeSubagentsByRoot.delete(rootId)
+      }
+      this.subagentRootByChild.delete(childId)
+    }
+    const isNowActive = (this.activeSubagentsByRoot.get(rootId)?.size ?? 0) > 0
+    if (wasActive !== isNowActive && !this.disposed) {
+      const found = this.findTeamBySession(rootId)
+      if (found?.team.meta.status === 'active' && found.seat.currentSessionId === rootId) {
+        this.emit('tasks', found.team.run.runId)
+      }
+    }
+  }
+
+  private hasLivePrivateSubagent(sessionId: string): boolean {
+    const rootId = SessionId(sessionId)
+    if ((this.activeSubagentsByRoot.get(rootId)?.size ?? 0) > 0) return true
+    const agents = this.ctx.get('agents')
+    const subagents = this.ctx.get('subagents')
+    if (!agents || !subagents) return false
+    try {
+      for (const child of agents.list()) {
+        if (child.session.header.origin !== 'subagent' || child.status !== 'running') continue
+        try {
+          if (subagents.rootOf(child)?.id === rootId) return true
+        } catch { /* Transient startup/teardown without a live root. */ }
+      }
+    } catch { /* Optional subagents/agents service unavailable. */ }
+    return false
+  }
+
   private activity(id: string) {
     const seats = this.store.read(id).seats.filter((s) => s.status === 'active')
     const pending = this.pendingApprovalSessions()
     return {
-      runningSeatIds: seats.filter((s) => this.team.native.isSeatRunning(s.currentSessionId)).map((s) => s.seatId),
+      runningSeatIds: seats.filter((s) =>
+        this.team.native.isSeatRunning(s.currentSessionId) ||
+        this.hasActiveBackgroundJobs(s.currentSessionId) ||
+        this.hasLivePrivateSubagent(s.currentSessionId))
+        .map((s) => s.seatId),
       pendingApprovalSeatIds: seats.filter((s) => pending.has(s.currentSessionId)).map((s) => s.seatId),
     }
   }
@@ -368,8 +498,9 @@ export class FederationRuntime implements FederatedRuntimeView {
       // A parked splice advances session.seq but may never be followed by an idle transition.
       this.ctx.on('agent/inbox/inserted', ({ agent, message }) => listener(agent.id, isParked(message))),
       this.ctx.on('session/event', (session, event) => {
-        if (event.type === 'turn/end' || event.type === 'compaction/end') listener(session.id, true)
-        if (event.type === 'turn/start' || event.type === 'compaction/start') listener(session.id, false)
+        const type = String(event.type)
+        if (event.type === 'turn/end' || event.type === 'compaction/end' || type === 'job/settled') listener(session.id, true)
+        if (event.type === 'turn/start' || event.type === 'compaction/start' || type === 'job/registered') listener(session.id, false)
       }),
     ]
     return () => { for (const dispose of stop) dispose() }
@@ -404,6 +535,8 @@ export class FederationRuntime implements FederatedRuntimeView {
         const agent = this.ctx.get('agents')?.get(SessionId(id))
         if (id !== parent.sessionId) {
           if (pending.has(id) || agent?.status === 'running' ||
+            this.hasActiveBackgroundJobs(id) ||
+            this.transport.hasCoalescedQuestions(id) ||
             agent?.inbox.nextStep.some(message => !isParked(message)) || agent?.inbox.nextTurn.length) return
           if (agent) idleSessions.push(agent.session)
         }
@@ -450,14 +583,83 @@ export class FederationRuntime implements FederatedRuntimeView {
     this.meta(id)
     return this.coordinator.briefs.list(id)
   }
+  async projectActiveDelegations(id: string): Promise<ActiveDelegationItem[]> {
+    const { seats } = this.store.read(id)
+    const activeSeats = seats.filter(s => s.status === 'active')
+    const activeBySession = new Map(activeSeats.map(s => [s.currentSessionId, s]))
+    const pendingApprovals = this.pendingApprovalSessions()
+    const [open, staged] = await Promise.all([
+      this.settlement.openDelegationsOfRun(id),
+      this.settlement.stagedReportsOfRun(id),
+    ])
+    const items: ActiveDelegationItem[] = []
+    const seen = new Set<string>()
+    for (const edge of open) {
+      const from = activeBySession.get(edge.from.sessionId)
+      const to = activeBySession.get(edge.to.sessionId)
+      if (!from || !to || from.seatId !== edge.from.seatId || to.seatId !== edge.to.seatId) continue
+      seen.add(edge.id)
+      items.push({
+        delegationId: edge.id,
+        fromSeatId: edge.from.seatId,
+        toSeatId: edge.to.seatId,
+        summary: edge.summary ?? '',
+        startedAt: edge.dispatchedAt ? new Date(edge.dispatchedAt).toISOString() : null,
+        independent: edge.independent === true,
+        scopes: [...(edge.scopes ?? [])],
+        settledBuffered: false,
+        waitingUser: pendingApprovals.has(edge.to.sessionId),
+        ...(edge.taskId ? { taskId: edge.taskId } : {}),
+      })
+    }
+    // Single source of truth: project buffered wave reports directly from the host ledger's stagedReports.
+    for (const row of staged) {
+      const parentSeat = activeBySession.get(row.parent.sessionId)
+      if (!parentSeat || parentSeat.seatId !== row.parent.seatId) continue
+      if (seen.has(row.id)) continue
+      seen.add(row.id)
+      items.push({
+        delegationId: row.id,
+        fromSeatId: row.parent.seatId,
+        toSeatId: row.from.seatId,
+        summary: row.summary ?? extractStagedSummary(row.text),
+        startedAt: new Date(row.bufferedAt).toISOString(),
+        independent: false,
+        scopes: [],
+        settledBuffered: true,
+        waitingUser: false,
+      })
+    }
+    return items
+  }
+  async listSummary(id: string) {
+    const active = this.metadata.get(id)?.meta.status === 'active'
+    const a = this.activity(id)
+    const sessionBySeat = new Map(
+      this.store.read(id).seats.filter(s => s.status === 'active').map(s => [s.seatId, s.currentSessionId]),
+    )
+    const busySessionIds = active
+      ? a.runningSeatIds.map(seatId => sessionBySeat.get(seatId)).filter((sid): sid is string => !!sid)
+      : []
+    const activeDelegations = active
+      ? await this.projectActiveDelegations(id)
+      : []
+    return {
+      activeDelegationCount: activeDelegations.length,
+      pendingApprovalCount: a.pendingApprovalSeatIds.length,
+      pendingApprovalSeatIds: a.pendingApprovalSeatIds,
+      busySessionIds,
+    }
+  }
   async detail(id: string) {
     const team = this.getTeam(id) ?? unavailable()
     const catalog = await this.refreshScheduleBindings(id)
-    const [charter, briefs, rawSchedules, tasks] = await Promise.all([
+    const [charter, briefs, rawSchedules, tasks, activeDelegations] = await Promise.all([
       this.readCharter(id),
       this.listBriefs(id),
       this.coordinator.schedules.list(id),
       this.coordinator.tasks.read(id),
+      team.meta.status === 'active' ? this.projectActiveDelegations(id) : Promise.resolve([] as ActiveDelegationItem[]),
     ])
     const schedules = rawSchedules.map((row) => {
       const entry = catalog?.get(row.scheduleId)
@@ -472,6 +674,7 @@ export class FederationRuntime implements FederatedRuntimeView {
       briefs,
       schedules,
       tasks,
+      activeDelegations,
       busySeatIds: [...new Set([...a.runningSeatIds, ...a.pendingApprovalSeatIds])],
       pendingApprovalSeatIds: a.pendingApprovalSeatIds,
       undoableOperationIds: [...this.meta(id).undoable],
@@ -605,6 +808,36 @@ export class FederationRuntime implements FederatedRuntimeView {
       await this.reconcile(team.run.runId)
     }
     this.recovered = true
+    // Seed any already-running native private subagents on hot reload.
+    try {
+      const subagents = this.ctx.get('subagents')
+      for (const child of this.ctx.get('agents')?.list() ?? []) {
+        if (child.session.header.origin !== 'subagent' || child.status !== 'running') continue
+        try {
+          const rootId = subagents?.rootOf(child)?.id
+          if (rootId) this.setPrivateSubagentActive(child.id, true, rootId)
+        } catch { /* Transient startup/teardown without a live root. */ }
+      }
+    } catch { /* Optional services unavailable. */ }
+    this.ctx.on('subagent/start', info => {
+      if (this.disposed) return
+      this.setPrivateSubagentActive(info.id, true, info.parentSessionId)
+    })
+    this.ctx.on('subagent/end', info => {
+      if (this.disposed) return
+      this.setPrivateSubagentActive(info.id, false, info.parentSessionId)
+    })
+    this.ctx.on('agent/status', ({ agent, status }) => {
+      if (this.disposed || agent.session.header.origin !== 'subagent') return
+      const parent = agent.session.header.parentSession ? SessionId(agent.session.header.parentSession) : undefined
+      this.setPrivateSubagentActive(agent.id, status === 'running', parent)
+    })
+    this.ctx.on('agent/disposed', ({ agent }) => {
+      if (this.disposed) return
+      if (agent.session.header.origin === 'subagent' || this.subagentRootByChild.has(agent.id)) {
+        this.setPrivateSubagentActive(agent.id, false)
+      }
+    })
     this.ctx.on('workspace/session-archived', ({ sessionId }) => {
       const found = this.findTeamBySession(sessionId)
       if (this.disposed || found?.team.meta.status !== 'active' || found.seat.currentSessionId !== sessionId) return
@@ -617,6 +850,13 @@ export class FederationRuntime implements FederatedRuntimeView {
     })
     const calls = new WeakMap<object, Map<string, string>>()
     this.ctx.on('session/event', (session, e) => {
+      const eventType = String(e.type)
+      if (eventType === 'job/registered' || eventType === 'job/settled') {
+        const found = this.findTeamBySession(session.id)
+        if (found?.team.meta.status === 'active' && found.seat.currentSessionId === session.id)
+          this.emit('tasks', found.team.run.runId)
+        return
+      }
       if (
         e.type === 'tool/call' &&
         e.data.name === 'update_scoped_brief'
@@ -735,9 +975,12 @@ export class FederationRuntime implements FederatedRuntimeView {
     const before = this.store.read(id).seats
     for (const n of input.seats) {
       if (n.runId !== id) throw new FederationError('INVALID_TOPOLOGY')
-      if (!before.some((s) => s.seatId === n.seatId)) {
+      const existing = before.find((s) => s.seatId === n.seatId)
+      if (!existing) {
         if (this.team.index.seats.get(n.seatId)) throw new Error('Seat ID already in use')
         if (n.roleId) await this.team.latest(n.roleId)
+      } else if (existing.roleId !== n.roleId && n.roleId) {
+        await this.team.latest(n.roleId)
       }
     }
     return {
@@ -755,13 +998,45 @@ export class FederationRuntime implements FederatedRuntimeView {
   }
   private async reconcileGenerations(id: string) {
     const seats = this.store.read(id).seats
-    const active = new Set(seats.filter((s) => s.status === 'active').map((s) => s.currentSessionId))
+    const activeSeats = seats.filter((s) => s.status === 'active')
+    const active = new Set(activeSeats.map((s) => s.currentSessionId))
+    const bySession = new Map(activeSeats.map((s) => [s.currentSessionId, s]))
+    const doc = this.meta(id)
     const outdated = (g: { sessionId: string; archivedAt: string | null }) =>
       active.has(g.sessionId) !== (g.archivedAt === null)
-    if (this.meta(id).generations.some(outdated))
+    const reboundSessions: string[] = []
+    const reboundSnapshots = new Map<string, Snapshot | undefined>()
+    for (const g of doc.generations) {
+      const seat = bySession.get(g.sessionId)
+      if (seat && seat.roleId !== g.roleId) {
+        reboundSessions.push(g.sessionId)
+        reboundSnapshots.set(g.sessionId, seat.roleId ? await this.team.latest(seat.roleId) : undefined)
+      }
+    }
+    if (doc.generations.some(outdated) || reboundSessions.length) {
       await this.metadata.edit(id, (d) => {
-        for (const g of d.generations) if (outdated(g)) g.archivedAt = active.has(g.sessionId) ? null : now()
+        for (const g of d.generations) {
+          if (outdated(g)) g.archivedAt = active.has(g.sessionId) ? null : now()
+          const seat = bySession.get(g.sessionId)
+          if (seat && seat.roleId !== g.roleId) {
+            const snap = reboundSnapshots.get(g.sessionId)
+            g.roleId = seat.roleId
+            g.baseRoleRev = snap?.publishedRevision ?? 0
+            g.adoptedRoleRev = snap?.publishedRevision ?? 0
+            g.roleSnapshotHash = snap?.sourceHash ?? digest('')
+            g.memoryIds = snap?.memories.map((m) => m.meta.id) ?? []
+            const cfg = d.configs.find((c) => c.seatId === seat.seatId)
+            if (cfg) {
+              cfg.adoptedRoleRev = snap?.publishedRevision ?? 0
+              cfg.pendingRoleRev = null
+            }
+          }
+        }
       })
+      for (const sessionId of reboundSessions) {
+        await this.mounts.get(sessionId)?.dispose()
+      }
+    }
   }
   private async reconcile(runId: string) {
     try { await this.settlement.reconcile(runId) }
@@ -824,7 +1099,6 @@ export class FederationRuntime implements FederatedRuntimeView {
   async updateTeamScheduleScope(x: Input<'updateTeamScheduleScope'>) {
     return this.ordered(x.runId, async () => {
       this.active(x.runId)
-      this.idle(x.runId)
       await this.refreshScheduleBindings(x.runId)
       const row = (await this.coordinator.schedules.list(x.runId)).find(b => b.scheduleId === x.scheduleId)
       if (!row) throw new Error('Schedule not bound to this team')
@@ -855,7 +1129,6 @@ export class FederationRuntime implements FederatedRuntimeView {
           (!own && (x.expectedHash !== null || x.expectedBindingRevision != null))
         )
           throw new ScopedBriefError('BRIEF_CONFLICT')
-        if (!own) this.idle(x.runId)
         const row =
           own ??
           (await store.attachOrMoveBrief({
@@ -1109,6 +1382,7 @@ export class FederationRuntime implements FederatedRuntimeView {
       runId = team.run.runId,
       locale = team.meta.locale
     const active = () =>
+      !this.disposed &&
       this.metadata.get(runId)?.meta.status === 'active' &&
       !this.metadata.get(runId)?.deleted &&
       this.store
@@ -1184,8 +1458,26 @@ export class FederationRuntime implements FederatedRuntimeView {
             }
             return next()
           })
+          scope.on('agent/inbox/inserted', ({ agent: target, message }) => {
+            if (target !== agent || !isHumanInputSource(message.source)) return
+            this.transport.preemptCoalescedForHuman(
+              agent.id,
+              msg => {
+                if (agent.status === 'idle') agent.send(msg, 'next-turn', false)
+                else agent.followup(msg)
+              },
+              () => { void this.flushSeat(agent).catch(e => this.ctx.logger.warn(String(e))) },
+            )
+          })
           scope.on('session/event', (source, event) => {
             if (source !== session) return
+            if (event.type === 'user/message' && isHumanInputSource(event.data.source)) {
+              this.transport.preemptCoalescedForHuman(
+                agent.id,
+                msg => agent.followup(msg),
+                () => { void this.flushSeat(agent).catch(e => this.ctx.logger.warn(String(e))) },
+              )
+            }
             if (event.type === 'tool/ptc-dispatch-start') starting.set(event.data.subCallId, event)
             if (event.type === 'tool/ptc-dispatch') starting.delete(event.data.subCallId)
             if (event.type === 'turn/end') starting.clear()
@@ -1246,6 +1538,8 @@ export class FederationRuntime implements FederatedRuntimeView {
             send: (m, signal) => this.transport.send(m, signal),
             delegations: {
               activeOf: parent => this.settlement.activeDelegationsOf(runId, parent),
+              stagedOf: parent => this.settlement.stagedReportsOfParent(runId, parent),
+              flushStaged: (parent, reason) => this.settlement.flushStagedForParent(runId, parent, reason),
               onChanged: listener => this.settlement.onDelegationsChanged(listener),
               onStragglerCheckpoint: listener => this.settlement.onStragglerCheckpoint(listener),
             },
@@ -1276,10 +1570,7 @@ export class FederationRuntime implements FederatedRuntimeView {
           {
             dutyOf: s => this.seatDuty(s),
             policyOf: () => this.metadata.get(runId)?.meta.leaderPolicy,
-            delegationState: async () => ({
-              ...await this.settlement.delegationStateOf(caller),
-              buffered: agent.inbox.nextStep.some(isBufferedReport),
-            }),
+            delegationState: () => this.settlement.delegationStateOf(caller),
             taskSummaryOf: async seatId => {
               const { tasks } = await this.coordinator.tasks.read(runId)
               const open = tasks.filter(task => task.status !== 'completed' &&
@@ -1287,7 +1578,7 @@ export class FederationRuntime implements FederatedRuntimeView {
               return open.length ? { open: open.length, handoff: open.filter(task => task.needsHandoff).length } : null
             },
             hasDirectParentReportAfter: async (turn, afterSeq) => (await this.transport.directReceipts(caller, turn))
-              .some(r => r.relation === 'parent' && r.intent === 'report' && r.senderSeq > afterSeq),
+              .some(r => r.relation === 'parent' && r.intent === 'report' && r.final !== false && r.senderSeq > afterSeq),
             deliveryBoundaryState: async parentSeat => ({
               ...await this.settlement.deliveryBoundaryStateOf(caller, rootBinding(parentSeat)),
               isReportableSchedule: async scheduleIds => (await this.coordinator.schedules.list(runId)).some(row =>
@@ -1340,9 +1631,14 @@ export class FederationRuntime implements FederatedRuntimeView {
     this.mounts.set(agent.id, fiber)
     try {
       await fiber
+      if (this.disposed) {
+        await fiber.dispose()
+        if (this.mounts.get(agent.id) === fiber) this.mounts.delete(agent.id)
+        return false
+      }
     } catch (e) {
       await fiber.dispose()
-      this.mounts.delete(agent.id)
+      if (this.mounts.get(agent.id) === fiber) this.mounts.delete(agent.id)
       throw e
     }
     return true
@@ -1350,19 +1646,30 @@ export class FederationRuntime implements FederatedRuntimeView {
   async reattachLive() {
     for (const a of this.ctx.agents.list()) if (!this.mounts.has(a.id)) await this.attach(a)
   }
-  async dispose() {
-    this.disposed = true
-    await this.quiescenceWatchdog.dispose()
-    await Promise.allSettled(this.leaderArchives.values())
-    const mounts = await Promise.allSettled([...this.mounts.values()].map((f) => f.dispose()))
-    this.mounts.clear()
-    await this.settlement.dispose()
-    await Promise.allSettled(this.modelWrites.values())
-    await Promise.allSettled(this.roleSyncWrites.values())
-    await Promise.allSettled(this.permissionWrites)
-    this.changes.removeAllListeners()
-    const failures = mounts.filter(result => result.status === 'rejected')
-    if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'Failed to release federation mounts')
+  dispose() {
+    return (this.disposing ??= (async () => {
+      this.disposed = true
+      this.activeSubagentsByRoot.clear()
+      this.subagentRootByChild.clear()
+      this.transport.dispose()
+      const detachAll = async () => {
+        const fibers = [...this.mounts.values()]
+        this.mounts.clear()
+        return Promise.allSettled(fibers.map((f) => f.dispose()))
+      }
+      // Detach agent mounts before draining queues and before the storage domain closes.
+      const firstMounts = await detachAll()
+      await this.quiescenceWatchdog.dispose()
+      await Promise.allSettled(this.leaderArchives.values())
+      await this.settlement.dispose()
+      await Promise.allSettled(this.modelWrites.values())
+      await Promise.allSettled(this.roleSyncWrites.values())
+      await Promise.allSettled(this.permissionWrites)
+      const trailingMounts = await detachAll()
+      this.changes.removeAllListeners()
+      const failures = [...firstMounts, ...trailingMounts].filter(result => result.status === 'rejected')
+      if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'Failed to release federation mounts')
+    })())
   }
   private current(seatId: string, generation: number) {
     const s = this.findSeat(seatId) ?? unavailable()
@@ -1485,7 +1792,9 @@ export class FederationRuntime implements FederatedRuntimeView {
       const old = this.current(x.seatId, x.expectedGeneration)
       if (old.runId !== x.runId || this.store.read(x.runId).run?.topologyRevision !== x.expectedTopologyRevision)
         throw new FederationError('TOPOLOGY_REVISION_CONFLICT')
-      this.idle(x.runId)
+      const a = this.activity(x.runId)
+      if (a.runningSeatIds.includes(x.seatId) || a.pendingApprovalSeatIds.includes(x.seatId))
+        throw new FederationError('TEAM_BUSY_REORG_BLOCKED', 'Seat is busy', [x.seatId])
       await this.refreshScheduleBindings(x.runId)
       let latestPublished: Snapshot | undefined
       if (old.roleId) {
@@ -1541,25 +1850,59 @@ export class FederationRuntime implements FederatedRuntimeView {
   async interruptTeam(runId: string): Promise<{ interruptedSeatIds: string[]; interruptedCount: number }> {
     this.active(runId)
     const { seats } = this.store.read(runId)
+    this.transport.bumpInterruptEpoch(runId)
+    this.transport.discardCoalescedQuestions(runId)
     this.settlement.cancelRunTimers(runId)
     this.quiescenceWatchdog.cancelRun(runId)
     const targets: { seatId: string; agent: Agent; turn: number }[] = []
+    const killedJobSeatIds: string[] = []
+    const jobsToKill: Array<{ seatId: string; owner: SessionId; job: BackgroundJobView }> = []
+    const jobs = this.backgroundJobsService()
     for (const seat of seats) {
       if (seat.status !== 'active') continue
       const agent = this.ctx.agents.get(SessionId(seat.currentSessionId))
-      if (agent?.status !== 'running') continue
-      const boundary = this.ctx.agents.turnBoundaryOf(agent.session)
-      targets.push({
-        seatId: seat.seatId,
-        agent,
-        turn: boundary.openTurnStartSeq !== null ? boundary.lastTurn : boundary.lastTurn + 1,
-      })
+      if (agent?.status === 'running') {
+        const boundary = this.ctx.agents.turnBoundaryOf(agent.session)
+        targets.push({
+          seatId: seat.seatId,
+          agent,
+          turn: boundary.openTurnStartSeq !== null ? boundary.lastTurn : boundary.lastTurn + 1,
+        })
+      }
+      if (jobs?.kill) {
+        const owner = SessionId(seat.currentSessionId)
+        for (const job of this.activeBackgroundJobs(seat.currentSessionId)) {
+          jobsToKill.push({ seatId: seat.seatId, owner, job })
+        }
+      }
     }
     this.settlement.suppressAbortedTurns(targets.map(({ agent, turn }) => ({ sessionId: agent.id, turn })))
     for (const { agent } of targets) {
       agent.cancel({ kind: 'user' })
     }
-    const interruptedSeatIds = targets.map(t => t.seatId)
+    if (jobs?.kill && jobsToKill.length) {
+      const waitPromises: Promise<unknown>[] = []
+      await Promise.allSettled(jobsToKill.map(async ({ seatId, owner, job }) => {
+        let waitP: Promise<unknown> | undefined
+        if (jobs.wait) {
+          try {
+            waitP = Promise.resolve(jobs.wait(job.id, 5_000, owner)).catch(() => undefined)
+          } catch { /* ignore wait setup error; still proceed to kill */ }
+        }
+        try {
+          await jobs.kill!(job.id, owner, 'team interrupted by user')
+          killedJobSeatIds.push(seatId)
+          if (waitP) waitPromises.push(waitP)
+        } catch (error) {
+          this.ctx.logger.warn(String(error))
+        }
+      }))
+      if (waitPromises.length) await Promise.allSettled(waitPromises)
+    }
+    await this.transport.waitForRunDeliveries(runId)
+    await this.settlement.closeAllOpenDelegations(runId)
+    this.emit('tasks', runId)
+    const interruptedSeatIds = [...new Set([...targets.map(t => t.seatId), ...killedJobSeatIds])]
     return { interruptedSeatIds, interruptedCount: interruptedSeatIds.length }
   }
   async updateLeaderPolicy(runId: string, policy: LeaderPolicy) {
@@ -1590,6 +1933,7 @@ export class FederationRuntime implements FederatedRuntimeView {
     return this.ctx.get('schedule') ? (await this.schedules(id)).filter((s) => s.status === 'active').length : 0
   }
   private async markTeamArchived(id: string) {
+    this.transport.discardCoalescedQuestions(id)
     this.settlement.cancelRunTimers(id)
     this.quiescenceWatchdog.cancelRun(id)
     await this.metadata.edit(id, d => {
@@ -1644,6 +1988,52 @@ export class FederationRuntime implements FederatedRuntimeView {
     void pending.then(finished, finished)
     return pending
   }
+  async dispatchTask(x: Input<'dispatchTask'>) {
+    return this.ordered(x.runId, async () => {
+      const doc = this.active(x.runId)
+      const board = await this.coordinator.tasks.read(x.runId)
+      const task = board.tasks.find(t => t.taskId === x.taskId)
+      if (!task) throw new Error('Task not found: ' + x.taskId)
+      if (task.status !== 'pending') throw new Error('Only pending tasks can be dispatched')
+      if (task.needsHandoff) throw new Error('Task requires handoff before dispatch')
+      const { seats } = this.store.read(x.runId)
+      const owner = seats.find(s => s.seatId === task.ownerSeatId && s.status === 'active') ?? unavailable()
+      const text = x.message ?? [task.title, task.description].filter(Boolean).join('\n\n')
+      if (owner.parentSeatId) {
+        const parent = seats.find(s => s.seatId === owner.parentSeatId && s.status === 'active') ?? unavailable()
+        const parentAgent = this.ctx.agents.get(SessionId(parent.currentSessionId))
+        const boundary = parentAgent ? this.ctx.agents.turnBoundaryOf(parentAgent.session) : undefined
+        const deliveryId = 'task-dispatch-' + randomUUID()
+        await this.transport.send({
+          from: rootBinding(parent),
+          toSeatId: owner.seatId,
+          text,
+          summary: firstLineSummary(task.title, 140),
+          taskId: task.taskId,
+          mode: 'steer',
+          intent: 'assign',
+          locale: doc.meta.locale,
+          turn: boundary?.lastTurn ?? 0,
+          senderSeq: parentAgent ? Math.max(0, parentAgent.session.seq - 1) : 0,
+          deliveryId,
+          ...(task.writeScopes?.length && { scopes: task.writeScopes }),
+          ...(x.independent && { independent: true }),
+        }, new AbortController().signal)
+        await this.coordinator.tasks.transition(x.runId, x.taskId, owner.seatId, 'in_progress')
+        this.emit('tasks', x.runId)
+        return { ok: true as const, taskId: task.taskId, delegationId: deliveryId, fromSeatId: parent.seatId, toSeatId: owner.seatId }
+      }
+      const leaderAgent = await this.team.native.root(owner.currentSessionId)
+      const delegationId = 'task-dispatch-' + randomUUID()
+      leaderAgent.followup(createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: `[${doc.meta.locale === 'en' ? 'Task' : '任务'} · ${task.title}]\n${text}` }],
+      }))
+      await this.coordinator.tasks.transition(x.runId, x.taskId, owner.seatId, 'in_progress')
+      this.emit('tasks', x.runId)
+      return { ok: true as const, taskId: task.taskId, delegationId, fromSeatId: owner.seatId, toSeatId: owner.seatId }
+    })
+  }
   archiveTeam(id: string, expected?: number) {
     return this.ordered(id, async () => {
       const t = this.getTeam(id) ?? unavailable()
@@ -1660,6 +2050,26 @@ export class FederationRuntime implements FederatedRuntimeView {
         await this.team.native.archiveIfIdle(s.currentSessionId)
       await this.markTeamArchived(id)
       return this.legacyRun(this.getTeam(id)!)
+    })
+  }
+  unarchiveTeam(id: string) {
+    return this.ordered(id, async () => {
+      const t = this.getTeam(id) ?? unavailable()
+      if (t.meta.status === 'active') return { runId: id, status: 'active' as const }
+      for (const s of t.seats.filter((s) => s.status === 'active')) {
+        await this.ctx.workspaceRegistry.unarchiveSession(SessionId(s.currentSessionId))
+      }
+      await this.metadata.edit(id, (d) => {
+        d.meta.status = 'active'
+        d.meta.updatedAt = now()
+      })
+      const restored = this.getTeam(id)!
+      await this.team.native.attachLeader(this.legacyRun(restored))
+      await this.reattachLive()
+      await this.reconcile(id)
+      this.quiescenceWatchdog.noteRunResumed(id)
+      this.emit('topology', id)
+      return { runId: id, status: 'active' as const }
     })
   }
   deleteTeam(id: string) {

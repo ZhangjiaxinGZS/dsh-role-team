@@ -16,7 +16,7 @@ import type { RoleTeamRpc } from '../../shared/index.js'
 import { canReport, ReportOption } from '../workbench/ReportOption.js'
 import { BriefConflictDialog } from './BriefConflictDialog.js'
 import {
-  isTopologyConflict, topologyConflictCode, Notice, StopTeamModal, teamError, useAction, useUi,
+  isTopologyConflict, topologyConflictCode, Notice, StopTeamModal, friendlyError, teamError, useAction, useUi,
   type Seat, type FederatedTeamDetail as Detail, type Ui,
 } from '../ui.js'
 import {
@@ -37,6 +37,7 @@ import {
   type Tree,
 } from './model.js'
 import { useActivitySummary } from '../workbench/activity.js'
+import { formatElapsed } from '../workbench/TaskBoard.js'
 import { RolePicker, RowPopover } from './RolePicker.js'
 import type { OrgRoleChoice } from './types.js'
 
@@ -50,12 +51,21 @@ export interface LiveMemberTreeProps {
   roles: OrgRoleChoice[]
   mobile?: boolean
   forceOpenTick?: number
+  seatMenuOpen?: boolean
+  activeDelegations?: Detail['activeDelegations']
+  busySeatIds?: readonly string[]
+  hostBusySessionIds?: ReadonlySet<string>
+  pendingApprovalSeatIds?: readonly string[]
   select(seatId: string): void
-  openContext?(event: MouseEvent<HTMLButtonElement>, seat: Seat): void
+  openContext?(event: MouseEvent<HTMLElement>, seat: Seat): void
   onOpenBrief?: (target: { kind: 'charter' } | { kind: 'group'; seatId: string }) => void
   onOpenEditor?(): void
   onChanged(): void
-  renderSeatLabel(seat: Seat, badge?: 'orgTreeLeaderBadge' | 'orgTreeManagerBadge'): ReactNode
+  renderSeatLabel(
+    seat: Seat,
+    badge?: 'orgTreeLeaderBadge' | 'orgTreeManagerBadge',
+    extraWorkingIds?: ReadonlySet<string>,
+  ): ReactNode
 }
 
 // Compare settled layout coordinates, independently of in-flight ancestor/child translations.
@@ -175,7 +185,8 @@ export function InsertionLine({ line, invalid, label }: { line: Insertion; inval
 }
 type PointerDragOptions = {
   blocked: boolean
-  onBlockedDrag?: () => void
+  isItemBlocked?: (item: Item) => boolean
+  onBlockedDrag?: (item: Item) => void
   start(item: Item): void
   hover(item: Item, dest?: Destination, line?: Insertion): void
   finish(item: Item, dest?: Destination): void
@@ -196,12 +207,14 @@ export function usePointerTreeDrag(options: PointerDragOptions) {
 
   const pointerOnly = typeof window !== 'undefined' && typeof window.PointerEvent === 'function'
   function bind(item: Item, label: () => string) {
+    const itemBlocked = options.blocked || !!options.isItemBlocked?.(item)
     return {
       'data-tree-drag-source': true,
-      'data-drag-disabled': options.blocked || undefined,
-      draggable: !pointerOnly && (!options.blocked || !!options.onBlockedDrag),
+      'data-drag-disabled': itemBlocked || undefined,
+      draggable: !pointerOnly && (!itemBlocked || !!options.onBlockedDrag),
       onPointerDown(e: ReactPointerEvent<HTMLElement>) {
-        if (e.button !== 0 || e.isPrimary === false || (latest.current.blocked && !latest.current.onBlockedDrag) || release.current) return
+        const nowBlocked = latest.current.blocked || !!latest.current.isItemBlocked?.(item)
+        if (e.button !== 0 || e.isPrimary === false || (nowBlocked && !latest.current.onBlockedDrag) || release.current) return
         const source = e.currentTarget
         const target = e.target instanceof Element ? e.target : null
         const control = target?.closest('button,input,textarea,select,a,[contenteditable=true]')
@@ -301,11 +314,12 @@ export function usePointerTreeDrag(options: PointerDragOptions) {
           x = event.clientX
           y = event.clientY
           if (!ghost && !denied && Math.hypot(x - startX, y - startY) < 6) return
-          if (latest.current.blocked || denied) {
+          const nowBlocked = latest.current.blocked || !!latest.current.isItemBlocked?.(item)
+          if (nowBlocked || denied) {
             event.preventDefault()
             if (!denied) {
               denied = true
-              latest.current.onBlockedDrag?.()
+              latest.current.onBlockedDrag?.(item)
               if (ghost) {
                 ghost.remove()
                 ghost = undefined
@@ -490,15 +504,22 @@ function reviewStamp(detail: Detail) {
   ])
 }
 type Picker = { seatId: string; anchor: HTMLButtonElement } & (
-  { kind: 'add' | 'menu' | 'rename' } | { kind: 'move'; item: Item }
+  { kind: 'add' | 'menu' | 'rename' | 'role' } | { kind: 'move'; item: Item }
 )
 type Toast = { text: string }
 
-const pickerLabels = { add: 'orgTreeAddChild', menu: 'orgTreeMoreActions', move: 'orgTreeMoveTo', rename: 'orgTreeRename' } as const
+const pickerLabels = {
+  add: 'orgTreeAddChild',
+  menu: 'orgTreeMoreActions',
+  move: 'orgTreeMoveTo',
+  rename: 'orgTreeRename',
+  role: 'orgTreeChangeRole',
+} as const
 
 const actionPaths = {
   add: 'M8 2.5v11M2.5 8h11',
   rename: 'm9.8 3.6 2.6 2.6M2.3 13.7l3.3-.7 7.5-7.5a1.85 1.85 0 0 0-2.6-2.6L3 10.4z',
+  role: 'M3.2 5.4h9.2m0 0-2.2-2.2m2.2 2.2-2.2 2.2M12.8 10.6H3.6m0 0 2.2-2.2m-2.2 2.2 2.2 2.2',
   remove: 'M2.5 4.5h11M6 4.5V2.7h4v1.8M4.3 4.5l.6 8.2a1 1 0 0 0 1 1h4.2a1 1 0 0 0 1-1l.6-8.2M6.8 7v4.2M9.2 7v4.2',
 }
 
@@ -577,8 +598,9 @@ function MemberTree(props: LiveMemberTreeProps) {
     return teamError(t, 'TEAM_BUSY_REORG_BLOCKED', { blockingSeatNames })!
   }
   const [busyAttempt, setBusyAttempt] = useState(0)
-  function showBusyNotice() {
-    setError(busyNotice(detail!))
+  function showBusyNotice(ids?: readonly string[]) {
+    if (!detail) return
+    setError(busyNotice(detail, ids && ids.length ? [...ids] : undefined))
     setBusyAttempt(count => count + 1)
   }
   const [fetchError, setFetchError] = useState('')
@@ -646,7 +668,7 @@ function MemberTree(props: LiveMemberTreeProps) {
       nudge?.cancel()
     }
   }, [remindOnOutsidePress])
-  const locked = !!(draft || drag || picker || conflict || review || stopConfirm || action.busy)
+  const locked = !!(draft || drag || picker || conflict || review || stopConfirm || props.seatMenuOpen || action.busy)
   const lock = useRef(false)
   lock.current = locked
   const timer = useRef<number>()
@@ -752,7 +774,7 @@ function MemberTree(props: LiveMemberTreeProps) {
           setFetchError('')
         }
       } catch (e) {
-        if (alive && generation === epoch.current) setFetchError(String(e))
+        if (alive && generation === epoch.current) setFetchError(friendlyError(t, e))
       } finally {
         reading = false
       }
@@ -784,13 +806,39 @@ function MemberTree(props: LiveMemberTreeProps) {
   const leaderDrop = drag?.kind === 'seat' && drag.id !== tree?.leader
   const showLeaderDrop = useTreePresence(leaderDrop, 160)
   const runChange = action.run
-  const busy = !!(detail?.busySeatIds.length || detail?.pendingApprovalSeatIds.length)
+  const busySeatSet = useMemo(
+    () => new Set([...(detail?.busySeatIds ?? []), ...(detail?.pendingApprovalSeatIds ?? [])]),
+    [detail?.busySeatIds, detail?.pendingApprovalSeatIds],
+  )
+  const busy = busySeatSet.size > 0
   const unavailable = !props.active || !detail || !!fetchError || action.busy || detail.meta.status !== 'active'
-  const blocked = unavailable || busy
   const revisionConflict = !!draft && !!detail && draft.baseRevision !== detail.run.topologyRevision
   const editsDisabled = unavailable || staleBriefs || !!review || revisionConflict || !!draft?.submitting
-  const busyOnly = busy && !editsDisabled
-  const frozen = editsDisabled || busy
+  const blocked = unavailable
+  const frozen = editsDisabled
+  const subtreeBusyIds = (seatId: string): string[] => {
+    const found: string[] = []
+    const queue = [seatId]
+    const seen = new Set<string>()
+    while (queue.length) {
+      const current = queue.shift()!
+      if (seen.has(current)) continue
+      seen.add(current)
+      if (busySeatSet.has(current)) found.push(current)
+      for (const child of children(displayTree, current)) queue.push(child.seatId)
+    }
+    return found
+  }
+  const itemBusyIds = (item: Item): string[] => {
+    if (!busy) return []
+    if (item.kind === 'seat') return subtreeBusyIds(item.id)
+    if (item.kind === 'brief') {
+      const b = shownBriefs.find((row) => !row.archived && row.briefId === item.id)
+      return b && busySeatSet.has(b.ownerSeatId) ? [b.ownerSeatId] : []
+    }
+    const s = shownSchedules.find((row) => row.scheduleId === item.id)
+    return s && busySeatSet.has(s.ownerSeatId) ? [s.ownerSeatId] : []
+  }
   const name = (id: string) =>
     displayTree.seats.find((s) => s.seatId === id)?.displayName ??
     (review?.base ?? detail)?.seats.find((s) => s.seatId === id)?.displayName ??
@@ -885,8 +933,7 @@ function MemberTree(props: LiveMemberTreeProps) {
       setDetail(base)
       if (base.run.topologyRevision !== draft.baseRevision) throw Error(topologyConflictCode)
       if (approved && reviewStamp(approved.base) !== reviewStamp(base)) throw Error(t('conflict'))
-      if (base.meta.status !== 'active' || base.busySeatIds.length || base.pendingApprovalSeatIds.length)
-        throw Error(busyNotice(base))
+      if (base.meta.status !== 'active') throw Error(t('errorTeamArchived'))
       if (plan && briefStamp(plan.initial) !== briefStamp(base.briefs)) throw Error(t('briefConflict'))
       const schedules = (approved?.schedules ?? draft.schedules).map(move => ({
         ...move, reportToParent: canReport(draft.tree.seats, draft.tree.leader, move.toSeatId) && !!move.reportToParent,
@@ -1043,7 +1090,11 @@ function MemberTree(props: LiveMemberTreeProps) {
   }
   const pointer = usePointerTreeDrag({
     blocked: frozen,
-    onBlockedDrag: busyOnly ? showBusyNotice : undefined,
+    isItemBlocked: (item) => itemBusyIds(item).length > 0,
+    onBlockedDrag: (item) => {
+      const ids = itemBusyIds(item)
+      if (ids.length) showBusyNotice(ids)
+    },
     start(item) {
       setDrag(item)
       setPicker(undefined)
@@ -1070,8 +1121,9 @@ function MemberTree(props: LiveMemberTreeProps) {
       'data-dragging': (drag?.kind === item.kind && drag.id === item.id) || undefined,
       onDragStart(e: DragEvent) {
         e.stopPropagation()
-        if (frozen || pointer.pointerOnly || pointer.ownsPointer()) {
-          if (busyOnly && !pointer.pointerOnly && !pointer.ownsPointer()) showBusyNotice()
+        const busyIds = itemBusyIds(item)
+        if (frozen || busyIds.length > 0 || pointer.pointerOnly || pointer.ownsPointer()) {
+          if (busyIds.length > 0 && !frozen && !pointer.pointerOnly && !pointer.ownsPointer()) showBusyNotice(busyIds)
           e.preventDefault()
           return
         }
@@ -1139,9 +1191,29 @@ function MemberTree(props: LiveMemberTreeProps) {
     }
     stage({ ...tree, seats: [...tree.seats, member] }, draft?.schedules, true)
   }
+  function changeRole(id: string, role?: OrgRoleChoice) {
+    if (!tree || frozen) return
+    if (busySeatSet.has(id)) {
+      showBusyNotice([id])
+      return
+    }
+    const nextRoleId = role?.id ?? null
+    const current = tree.seats.find((s) => s.seatId === id)
+    if (!current || current.roleId === nextRoleId) {
+      setPicker(undefined)
+      return
+    }
+    const seats = tree.seats.map((s) => (s.seatId === id ? { ...s, roleId: nextRoleId } : s))
+    stage({ ...tree, seats })
+  }
   function remove(id: string) {
     const parent = tree?.seats.find((s) => s.seatId === id)?.parentSeatId
     if (!tree || !detail || !parent || frozen) return
+    const busyIds = subtreeBusyIds(id)
+    if (busyIds.length) {
+      showBusyNotice(busyIds)
+      return
+    }
     const seats = tree.seats
       .filter((s) => s.seatId !== id)
       .map((s) => (s.parentSeatId === id ? { ...s, parentSeatId: parent } : s))
@@ -1265,6 +1337,24 @@ function MemberTree(props: LiveMemberTreeProps) {
     const timer = review.base.schedules.find(s => s.scheduleId === move.scheduleId)
     return (timer?.title || move.scheduleId) + ' → ' + name(move.toSeatId)
   }).join(separator)
+  const roleLabel = (roleId: string | null) =>
+    roleId ? (props.roles.find((r) => r.id === roleId)?.name ?? roleId) : t('temporarySeat')
+  const roleChanges = useMemo(() => {
+    if (review?.preview.roleChanged) return review.preview.roleChanged
+    if (!draft || !detail) return []
+    return draft.tree.seats.flatMap((next) => {
+      const prev = detail.seats.find((s) => s.seatId === next.seatId && s.status === 'active')
+      return prev && prev.roleId !== next.roleId ? [{ seatId: next.seatId, from: prev.roleId, to: next.roleId }] : []
+    })
+  }, [review, draft, detail])
+  const roleChangeNotices = roleChanges.map((change) => (
+    <p key={'role:' + change.seatId}>
+      {t('liveTreeRoleChangedNotice')
+        .replace('{name}', () => name(change.seatId))
+        .replace('{from}', () => roleLabel(change.from))
+        .replace('{to}', () => roleLabel(change.to))}
+    </p>
+  ))
   const pills = useMemo(() => {
     const ordered: { seat: Seat; manager: boolean }[] = []
     if (props.mobile) return ordered
@@ -1284,12 +1374,55 @@ function MemberTree(props: LiveMemberTreeProps) {
     visit(null)
     return ordered
   }, [props.seats, props.mobile])
-  const activeSessionIds = useMemo(
-    () => (props.active ? props.seats.filter((s) => s.status === 'active').map((s) => s.currentSessionId) : []),
+  const activeSeatsList = useMemo(
+    () => (props.active ? props.seats.filter((s) => s.status === 'active') : []),
     [props.active, props.seats],
   )
-  const { working, approval } = useActivitySummary(activeSessionIds)
-  const hasRunning = props.active && (working > 0 || approval > 0)
+  const activeSessionIds = useMemo(
+    () => activeSeatsList.map((s) => s.currentSessionId),
+    [activeSeatsList],
+  )
+  const hostBusySessionIds = useMemo(() => {
+    if (!props.active) return undefined
+    const seatIds = new Set<string>([
+      ...(props.busySeatIds ?? []),
+      ...(detail?.busySeatIds ?? []),
+    ])
+    const set = new Set<string>(props.hostBusySessionIds ?? [])
+    if (seatIds.size) {
+      for (const seat of activeSeatsList) {
+        if (seatIds.has(seat.seatId)) set.add(seat.currentSessionId)
+      }
+    }
+    return set.size ? set : undefined
+  }, [props.active, props.busySeatIds, props.hostBusySessionIds, detail?.busySeatIds, activeSeatsList])
+  const { working, approval, workingIds, approvalIds } = useActivitySummary(activeSessionIds, hostBusySessionIds)
+  const activeDelegations = props.activeDelegations ?? detail?.activeDelegations ?? []
+  const approvalSeatIds = useMemo(() => {
+    if (!props.active) return []
+    const sessionToSeat = new Map(activeSeatsList.map((s) => [s.currentSessionId, s.seatId]))
+    const raw = new Set<string>([
+      ...approvalIds.flatMap((sid) => {
+        const seatId = sessionToSeat.get(sid)
+        return seatId ? [seatId] : []
+      }),
+      ...(props.pendingApprovalSeatIds ?? detail?.pendingApprovalSeatIds ?? []),
+      ...activeDelegations.filter((d) => d.waitingUser).map((d) => d.toSeatId),
+    ])
+    return activeSeatsList.map((s) => s.seatId).filter((seatId) => raw.has(seatId))
+  }, [props.active, activeSeatsList, approvalIds, props.pendingApprovalSeatIds, detail?.pendingApprovalSeatIds, activeDelegations])
+  const approvalSeatSet = useMemo(() => new Set(approvalSeatIds), [approvalSeatIds])
+  const workingSeatSet = useMemo(() => {
+    if (!props.active) return new Set<string>()
+    const sessionToSeat = new Map(activeSeatsList.map((s) => [s.currentSessionId, s.seatId]))
+    const set = new Set<string>([...(props.busySeatIds ?? []), ...(detail?.busySeatIds ?? [])])
+    for (const sid of workingIds) {
+      const seatId = sessionToSeat.get(sid)
+      if (seatId) set.add(seatId)
+    }
+    return set
+  }, [props.active, activeSeatsList, workingIds, props.busySeatIds, detail?.busySeatIds])
+  const hasRunning = props.active && (working > 0 || approval > 0 || approvalSeatIds.length > 0 || activeDelegations.length > 0)
   useEffect(() => {
     const element = strip.current
     if (!element || props.mobile) return
@@ -1454,13 +1587,25 @@ function MemberTree(props: LiveMemberTreeProps) {
               <path d="m3.5 6 4.5 4.5L12.5 6" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
             <strong>{count}</strong>
-            {(working > 0 || approval > 0) && (
+            {approvalSeatIds.length === 0 && (working > 0 || activeDelegations.length > 0) && (
               <small className="rt-live-status">
-                <span className="rt-seat-dot" aria-hidden="true" data-status={approval ? 'seatApproval' : 'seatWorking'} />
-                {t(approval ? 'liveTreeApprovalCount' : 'liveTreeRunningCount').replace('{n}', String(approval || working))}
+                <span className="rt-seat-dot" aria-hidden="true" data-status={working > 0 ? 'seatWorking' : 'seatDelegated'} />
+                {t(working > 0 ? 'liveTreeRunningCount' : 'liveTreeDelegatedCount').replace('{n}', String(working || activeDelegations.length))}
               </small>
             )}
           </button>
+          {approvalSeatIds.length > 0 && (
+            <button
+              type="button"
+              className="rt-live-status rt-live-approval-jump"
+              title={t('liveTreeApprovalJumpTitle')}
+              onClick={() => selectMember(approvalSeatIds[0])}
+            >
+              <span className="rt-seat-dot" aria-hidden="true" data-status="seatApproval" />
+              <span>{t('liveTreeApprovalCount').replace('{n}', String(approvalSeatIds.length))}</span>
+              <span aria-hidden="true">→</span>
+            </button>
+          )}
           <div
             className="rt-live-strip"
             ref={strip}
@@ -1491,7 +1636,7 @@ function MemberTree(props: LiveMemberTreeProps) {
                 onClick={() => selectMember(seat.seatId)}
                 onContextMenu={e => props.openContext?.(e, seat)}
               >
-                {props.renderSeatLabel(seat, !seat.parentSeatId ? 'orgTreeLeaderBadge' : manager ? 'orgTreeManagerBadge' : undefined)}
+                {props.renderSeatLabel(seat, !seat.parentSeatId ? 'orgTreeLeaderBadge' : manager ? 'orgTreeManagerBadge' : undefined, hostBusySessionIds)}
               </button>
             ))}
           </div>
@@ -1588,6 +1733,7 @@ function MemberTree(props: LiveMemberTreeProps) {
                       data-linked-hover={(hoveredSeat?.source === 'strip' && hoveredSeat.seatId === id) || undefined}
                       onMouseEnter={() => setHoveredSeat({ seatId: id, source: 'tree' })}
                       onMouseLeave={() => setHoveredSeat((prev) => (prev?.seatId === id && prev.source === 'tree' ? undefined : prev))}
+                      onContextMenu={member && ((e) => props.openContext?.(e, member))}
                     >
                       {manager ? (
                         <button
@@ -1660,6 +1806,7 @@ function MemberTree(props: LiveMemberTreeProps) {
                             ? props.renderSeatLabel(
                                 { ...member, displayName: node.displayName, parentSeatId: node.parentSeatId },
                                 lead ? 'orgTreeLeaderBadge' : manager ? 'orgTreeManagerBadge' : undefined,
+                                hostBusySessionIds,
                               )
                             : name(id)}
                         </button>
@@ -1703,7 +1850,7 @@ function MemberTree(props: LiveMemberTreeProps) {
                             ],
                             t(s.scope === 'team' ? 'liveTreeTeamScheduleFixed' : 'liveTreePreviewSchedule'),
                             (e) => {
-                              if (s.scope !== 'team' && busyOnly) showBusyNotice()
+                              if (s.scope !== 'team' && busySeatSet.has(s.ownerSeatId)) showBusyNotice([s.ownerSeatId])
                               else if (s.scope !== 'team' && !frozen)
                                 togglePicker({
                                   kind: 'move',
@@ -1715,73 +1862,151 @@ function MemberTree(props: LiveMemberTreeProps) {
                             s.scope !== 'team',
                           ),
                         )}
-                      {props.active && (
-                        <span
-                          className="rt-live-actions"
-                          data-busy-blocked={busyOnly || undefined}
-                          onClickCapture={busyOnly ? (event) => {
-                            if (!(event.target instanceof Element) || !event.target.closest('button')) return
-                            event.stopPropagation()
-                            showBusyNotice()
-                          } : undefined}
-                        >
-                          <button
-                            type="button"
-                            disabled={editsDisabled}
-                            title={t('orgTreeAddChild')}
-                            aria-label={t('orgTreeAddChild') + ' · ' + name(id)}
-                            aria-expanded={picker?.kind === 'add' && picker.seatId === id}
-                            onClick={(e) => togglePicker({ kind: 'add', seatId: id, anchor: e.currentTarget })}
-                          >
-                            <ActionIcon kind="add" />
-                          </button>
-                          {props.mobile ? (
+                      {props.active && (() => {
+                        const incoming = activeDelegations.find((d) => d.toSeatId === id)
+                        const outgoing = activeDelegations.filter((d) => d.fromSeatId === id)
+                        if (approvalSeatSet.has(id)) {
+                          return (
+                            <button
+                              type="button"
+                              className="rt-live-row-status"
+                              data-status="approval"
+                              onClick={() => selectMember(id)}
+                            >
+                              {t('liveTreeStatusApprovalJump')}
+                            </button>
+                          )
+                        }
+                        if (incoming) {
+                          if (incoming.settledBuffered) {
+                            return <small className="rt-live-row-status" data-status="buffered">{t('liveTreeStatusBuffered')}</small>
+                          }
+                          const elapsed = formatElapsed(incoming.startedAt)
+                          return (
+                            <small className="rt-live-row-status" data-status="working">
+                              {elapsed ? `${t('liveTreeStatusWorking')} · ${elapsed}` : t('liveTreeStatusWorking')}
+                            </small>
+                          )
+                        }
+                        if (outgoing.length > 0 && !workingSeatSet.has(id)) {
+                          const done = outgoing.filter((d) => d.settledBuffered).length
+                          return (
+                            <small className="rt-live-row-status" data-status="delegated">
+                              {t('liveTreeStatusWaitingReports')
+                                .replace('{done}', String(done))
+                                .replace('{total}', String(outgoing.length))}
+                            </small>
+                          )
+                        }
+                        if (workingSeatSet.has(id)) {
+                          return <small className="rt-live-row-status" data-status="working">{t('liveTreeStatusWorking')}</small>
+                        }
+                        return null
+                      })()}
+                      {(props.active || (!props.mobile && props.openContext && member)) && (
+                        <span className="rt-live-actions">
+                          {props.active && (
                             <button
                               type="button"
                               disabled={editsDisabled}
-                              aria-label={t('orgTreeMoreActions') + ' · ' + name(id)}
-                              aria-expanded={picker?.kind === 'menu' && picker.seatId === id}
-                              onClick={(e) => togglePicker({ kind: 'menu', seatId: id, anchor: e.currentTarget })}
+                              title={t('orgTreeAddChild')}
+                              aria-label={t('orgTreeAddChild') + ' · ' + name(id)}
+                              aria-expanded={picker?.kind === 'add' && picker.seatId === id}
+                              onClick={(e) => togglePicker({ kind: 'add', seatId: id, anchor: e.currentTarget })}
                             >
-                              ···
+                              <ActionIcon kind="add" />
                             </button>
-                          ) : (
-                            <>
+                          )}
+                          {props.mobile ? (
+                            props.active && (
                               <button
                                 type="button"
                                 disabled={editsDisabled}
-                                title={t('orgTreeRename')}
-                                aria-label={t('orgTreeRename') + ' · ' + name(id)}
-                                aria-expanded={picker?.kind === 'rename' && picker.seatId === id}
-                                onMouseDown={(e) => {
-                                  if (picker?.kind === 'rename' && picker.seatId === id) {
-                                    e.preventDefault()
-                                    skipRenameBlur.current = true
-                                  }
-                                }}
-                                onClick={(e) => {
-                                  if (picker?.kind === 'rename' && picker.seatId === id) {
-                                    skipRenameBlur.current = false
-                                    commitRename(id, e.currentTarget)
-                                    return
-                                  }
-                                  skipRenameBlur.current = false
-                                  setRename(name(id))
-                                  togglePicker({ kind: 'rename', seatId: id, anchor: e.currentTarget })
-                                }}
+                                aria-label={t('orgTreeMoreActions') + ' · ' + name(id)}
+                                aria-expanded={picker?.kind === 'menu' && picker.seatId === id}
+                                onClick={(e) => togglePicker({ kind: 'menu', seatId: id, anchor: e.currentTarget })}
                               >
-                                <ActionIcon kind="rename" />
+                                ···
                               </button>
-                              {!lead && (
+                            )
+                          ) : (
+                            <>
+                              {props.active && (
                                 <button
                                   type="button"
                                   disabled={editsDisabled}
+                                  title={t('orgTreeRename')}
+                                  aria-label={t('orgTreeRename') + ' · ' + name(id)}
+                                  aria-expanded={picker?.kind === 'rename' && picker.seatId === id}
+                                  onMouseDown={(e) => {
+                                    if (picker?.kind === 'rename' && picker.seatId === id) {
+                                      e.preventDefault()
+                                      skipRenameBlur.current = true
+                                    }
+                                  }}
+                                  onClick={(e) => {
+                                    if (picker?.kind === 'rename' && picker.seatId === id) {
+                                      skipRenameBlur.current = false
+                                      commitRename(id, e.currentTarget)
+                                      return
+                                    }
+                                    skipRenameBlur.current = false
+                                    setRename(name(id))
+                                    togglePicker({ kind: 'rename', seatId: id, anchor: e.currentTarget })
+                                  }}
+                                >
+                                  <ActionIcon kind="rename" />
+                                </button>
+                              )}
+                              {props.active && props.roles.length > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={editsDisabled}
+                                  data-busy-blocked={busySeatSet.has(id) || undefined}
+                                  title={t('orgTreeChangeRole')}
+                                  aria-label={t('orgTreeChangeRole') + ' · ' + name(id)}
+                                  aria-expanded={picker?.kind === 'role' && picker.seatId === id}
+                                  onClick={(e) => {
+                                    if (busySeatSet.has(id)) {
+                                      showBusyNotice([id])
+                                      return
+                                    }
+                                    togglePicker({ kind: 'role', seatId: id, anchor: e.currentTarget })
+                                  }}
+                                >
+                                  <ActionIcon kind="role" />
+                                </button>
+                              )}
+                              {props.active && !lead && (
+                                <button
+                                  type="button"
+                                  disabled={editsDisabled}
+                                  data-busy-blocked={subtreeBusyIds(id).length > 0 || undefined}
                                   title={t('orgTreeRemove')}
                                   aria-label={t('orgTreeRemove') + ' · ' + name(id)}
                                   data-danger="true"
                                   onClick={() => remove(id)}
                                 >
                                   <ActionIcon kind="remove" />
+                                </button>
+                              )}
+                              {props.openContext && member && (
+                                <button
+                                  type="button"
+                                  data-seat-menu="true"
+                                  title={t('moreActions') + ' · ' + name(id)}
+                                  aria-label={t('moreActions') + ' · ' + name(id)}
+                                  aria-haspopup="menu"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    props.openContext?.(e, member)
+                                  }}
+                                >
+                                  <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+                                    <circle cx="3.2" cy="8" r="1.25" />
+                                    <circle cx="8" cy="8" r="1.25" />
+                                    <circle cx="12.8" cy="8" r="1.25" />
+                                  </svg>
                                 </button>
                               )}
                             </>
@@ -1810,6 +2035,14 @@ function MemberTree(props: LiveMemberTreeProps) {
                     onPick={(role) => add(picker.seatId, role)}
                   />
                 )}
+                {picker.kind === 'role' && (
+                  <RolePicker
+                    mode="popover"
+                    roles={props.roles}
+                    disabled={frozen}
+                    onPick={(role) => changeRole(picker.seatId, role)}
+                  />
+                )}
                 {picker.kind === 'menu' && props.mobile && (
                   <>
                     <button
@@ -1823,23 +2056,52 @@ function MemberTree(props: LiveMemberTreeProps) {
                     >
                       {t('orgTreeRename')}
                     </button>
+                    {props.roles.length > 0 && (
+                      <button
+                        disabled={frozen}
+                        onClick={() => {
+                          if (busySeatSet.has(picker.seatId)) {
+                            setPicker(undefined)
+                            showBusyNotice([picker.seatId])
+                            return
+                          }
+                          setPicker({ ...picker, kind: 'role' })
+                        }}
+                      >
+                        {t('orgTreeChangeRole')}
+                      </button>
+                    )}
                     {picker.seatId !== tree?.leader && (
                       <>
                         <button
                           disabled={frozen}
-                          onClick={() =>
+                          onClick={() => {
+                            const busyIds = subtreeBusyIds(picker.seatId)
+                            if (busyIds.length) {
+                              setPicker(undefined)
+                              showBusyNotice(busyIds)
+                              return
+                            }
                             setPicker({
                               ...picker,
                               kind: 'move',
                               item: { kind: 'seat', id: picker.seatId },
                             })
-                          }
+                          }}
                         >
                           {t('orgTreeMoveTo')}
                         </button>
                         <button
                           disabled={frozen}
-                          onClick={() => apply({ kind: 'seat', id: picker.seatId }, { kind: 'leader' })}
+                          onClick={() => {
+                            const busyIds = subtreeBusyIds(picker.seatId)
+                            if (busyIds.length) {
+                              setPicker(undefined)
+                              showBusyNotice(busyIds)
+                              return
+                            }
+                            apply({ kind: 'seat', id: picker.seatId }, { kind: 'leader' })
+                          }}
                         >
                           {t('orgTreeSetLeader')}
                         </button>
@@ -1875,9 +2137,10 @@ function MemberTree(props: LiveMemberTreeProps) {
           )}
           {draft && (
             <footer ref={footer} className="rt-live-draft" role="group" aria-label={t(review ? 'orgTreePreviewTitle' : 'liveTreeDraftPending')}>
-              {(review || removalNotices.length > 0) && (
+              {(review || removalNotices.length > 0 || roleChangeNotices.length > 0) && (
                 <div className="rt-live-draft-notices">
                   {removalNotices}
+                  {roleChangeNotices}
                   {review && lostBriefs && <p>{t('liveTreeOrphanBriefLoss').replace('{names}', () => lostBriefs)}</p>}
                   {unfinishedTasks && <p>{t('liveTreeRemoveTasksNotice').replace('{tasks}', () => unfinishedTasks)}</p>}
                   {newSchedules && <p>{t('liveTreeRemoveSchedulesNotice').replace('{schedules}', () => newSchedules)}</p>}
@@ -1893,7 +2156,6 @@ function MemberTree(props: LiveMemberTreeProps) {
                     change={reportToParent => stage(draft.tree, draft.schedules.map(s => s === move ? { ...s, reportToParent } : s))} />
                 })}
               </div>}
-              {busy && detail && <Notice>{busyNotice(detail)}</Notice>}
               <button data-primary="true" disabled={review ? blocked || stale || draft.submitting : frozen} onClick={() => runChange(confirmDraft)}>
                 {t(review ? 'liveTreeConfirmApply' : 'liveTreeDraftConfirm')}
               </button>
@@ -1909,7 +2171,7 @@ function MemberTree(props: LiveMemberTreeProps) {
       )}
       {conflict && <BriefConflictDialog move={conflict.move} briefs={plan ? shownBriefs : conflict.base.briefs}
         name={name(conflict.move.target!)} blocked={frozen || staleChoice}
-        warning={busy && detail ? busyNotice(detail) : staleChoice ? t('briefConflict') : undefined}
+        warning={staleChoice ? t('briefConflict') : undefined}
         cancel={() => setConflict(undefined)} choose={mode => stageBrief({ ...conflict.move, mode })} />}
       {stopConfirm && (
         <StopTeamModal

@@ -34,12 +34,13 @@ function cadence(rule: Timing, t: ReturnType<typeof useUi>['t']) {
     case 'after':
     case 'every': {
       const seconds = rule.kind === 'after' ? rule.after_seconds : rule.every_seconds
+      const useMinutes = seconds >= 60 && seconds % 60 === 0
       const duration = new Intl.NumberFormat(navigator.language, {
         style: 'unit',
-        unit: 'second',
+        unit: useMinutes ? 'minute' : 'second',
         unitDisplay: 'long',
       })
-      return t(rule.kind) + ' · ' + duration.format(seconds)
+      return t(rule.kind) + ' · ' + duration.format(useMinutes ? seconds / 60 : seconds)
     }
     case 'at':
       return t('at') + ' · ' + new Date(rule.at).toLocaleString()
@@ -59,27 +60,36 @@ function cadence(rule: Timing, t: ReturnType<typeof useUi>['t']) {
       ].join(' · ')
   }
 }
-function TimingFields({ rule, change }: { rule: Timing; change: (value: Timing) => void }) {
+const isAdvancedKind = (kind: Timing['kind']) => kind === 'cron' || kind === 'rrule'
+
+function SimpleTimingFields({ rule, change }: { rule: Timing; change: (value: Timing) => void }) {
   const { t } = useUi()
-  if (rule.kind === 'after' || rule.kind === 'every')
+  if (rule.kind === 'after' || rule.kind === 'every') {
+    const seconds = rule.kind === 'after' ? rule.after_seconds : rule.every_seconds
+    const useMinutes = seconds === 0 || (seconds >= 60 && seconds % 60 === 0)
+    const minVal = rule.kind === 'after' ? 1 : useMinutes ? 1 : 60
+    const displayValue = useMinutes ? (seconds ? seconds / 60 : '') : seconds || ''
     return (
       <label>
-        {t('seconds')}
+        {t(useMinutes ? 'timerMinutes' : 'seconds')}
         <input
           required
           type="number"
-          min={rule.kind === 'after' ? 1 : 60}
-          value={(rule.kind === 'after' ? rule.after_seconds : rule.every_seconds) || ''}
-          onChange={(e) =>
+          min={minVal}
+          value={displayValue}
+          onChange={(e) => {
+            const raw = Number(e.target.value)
+            const nextSeconds = useMinutes ? raw * 60 : raw
             change(
               rule.kind === 'after'
-                ? { kind: 'after', after_seconds: Number(e.target.value) }
-                : { kind: 'every', every_seconds: Number(e.target.value) },
+                ? { kind: 'after', after_seconds: nextSeconds }
+                : { kind: 'every', every_seconds: nextSeconds },
             )
-          }
+          }}
         />
       </label>
     )
+  }
   if (rule.kind === 'at') {
     const date = new Date(rule.at)
     const local = Number.isFinite(date.valueOf())
@@ -100,52 +110,21 @@ function TimingFields({ rule, change }: { rule: Timing; change: (value: Timing) 
       </label>
     )
   }
-  if (rule.kind === 'rrule')
-    return (
-      <label>
-        {t('rrule')}
-        <textarea
-          required
-          value={rule.rrule}
-          onChange={(e) => change({ kind: 'rrule', rrule: e.target.value })}
-        />
-      </label>
-    )
-  const fields = rule.kind === 'cron' ? rule.cron : rule.kind === 'daily' ? rule.daily : rule.weekly
-  function update(patch: { time_zone?: string; time?: string; expression?: string }) {
-    if (rule.kind === 'cron') change({ kind: 'cron', cron: { ...rule.cron, ...patch } })
-    if (rule.kind === 'daily') change({ kind: 'daily', daily: { ...rule.daily, ...patch } })
-    if (rule.kind === 'weekly') change({ kind: 'weekly', weekly: { ...rule.weekly, ...patch } })
+  if (rule.kind !== 'daily' && rule.kind !== 'weekly') return null
+  function updateTime(time: string) {
+    if (rule.kind === 'daily') change({ kind: 'daily', daily: { ...rule.daily, time } })
+    if (rule.kind === 'weekly') change({ kind: 'weekly', weekly: { ...rule.weekly, time } })
   }
   return (
     <>
-      {rule.kind === 'cron' ? (
-        <label>
-          {t('cron')}
-          <input
-            required
-            value={rule.cron.expression}
-            onChange={(e) => update({ expression: e.target.value })}
-          />
-        </label>
-      ) : (
-        <label>
-          {t('localTime')}
-          <input
-            type="time"
-            step=".001"
-            required
-            value={rule.kind === 'daily' ? rule.daily.time : rule.weekly.time}
-            onChange={(e) => update({ time: e.target.value })}
-          />
-        </label>
-      )}
       <label>
-        {t('timeZone')}
+        {t('localTime')}
         <input
+          type="time"
+          step=".001"
           required
-          value={fields.time_zone}
-          onChange={(e) => update({ time_zone: e.target.value })}
+          value={rule.kind === 'daily' ? rule.daily.time : rule.weekly.time}
+          onChange={(e) => updateTime(e.target.value)}
         />
       </label>
       {rule.kind === 'weekly' && (
@@ -176,6 +155,89 @@ function TimingFields({ rule, change }: { rule: Timing; change: (value: Timing) 
         </fieldset>
       )}
     </>
+  )
+}
+
+function AdvancedTimingSection({ rule, change, disabled }: {
+  rule: Timing; change: (value: Timing) => void; disabled: boolean
+}) {
+  const { t } = useUi()
+  const advanced = isAdvancedKind(rule.kind)
+  const [open, setOpen] = useState(advanced)
+  const timeZone = rule.kind === 'cron' ? rule.cron.time_zone
+    : rule.kind === 'daily' ? rule.daily.time_zone
+    : rule.kind === 'weekly' ? rule.weekly.time_zone
+    : undefined
+  function updateZone(time_zone: string) {
+    if (rule.kind === 'cron') change({ kind: 'cron', cron: { ...rule.cron, time_zone } })
+    if (rule.kind === 'daily') change({ kind: 'daily', daily: { ...rule.daily, time_zone } })
+    if (rule.kind === 'weekly') change({ kind: 'weekly', weekly: { ...rule.weekly, time_zone } })
+  }
+  return (
+    <details
+      className="rt-timer-advanced"
+      open={open || advanced}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      <summary>
+        <span>{t('timerAdvanced')}</span>
+        <small>{t('timerAdvancedHint')}</small>
+      </summary>
+      <div className="rt-timer-advanced-body">
+        <div className="rt-timer-advanced-modes" role="group" aria-label={t('timerAdvanced')}>
+          {(['cron', 'rrule'] as const).map((k) => (
+            <button
+              key={k}
+              type="button"
+              disabled={disabled}
+              aria-pressed={rule.kind === k}
+              onClick={() => change(defaultRule(k))}
+            >
+              {t(k)}
+            </button>
+          ))}
+          {advanced && (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => change(defaultRule('daily'))}
+            >
+              {t('timerUseSimple')}
+            </button>
+          )}
+        </div>
+        {rule.kind === 'cron' && (
+          <label>
+            {t('cron')}
+            <input
+              required
+              value={rule.cron.expression}
+              onChange={(e) => change({ kind: 'cron', cron: { ...rule.cron, expression: e.target.value } })}
+            />
+          </label>
+        )}
+        {rule.kind === 'rrule' && (
+          <label>
+            {t('rrule')}
+            <textarea
+              required
+              value={rule.rrule}
+              onChange={(e) => change({ kind: 'rrule', rrule: e.target.value })}
+            />
+          </label>
+        )}
+        {timeZone !== undefined && (
+          <label>
+            {t('timeZone')}
+            <input
+              required
+              value={timeZone}
+              onChange={(e) => updateZone(e.target.value)}
+            />
+          </label>
+        )}
+      </div>
+    </details>
   )
 }
 
@@ -244,8 +306,9 @@ function Editor({
   const reportToParent = eligible && report
   const invalidOwner = team && !team.seats.some(s => s.seatId === ownerSeatId && s.status === 'active')
   const editableScope = !!team && (!task || (!!binding && task.status !== 'ended'))
-  const kinds: Timing['kind'][] = ['after', 'at', 'daily', 'weekly', 'cron']
-  if (!kinds.includes(rule.kind)) kinds.push(rule.kind)
+  const simpleKinds: Timing['kind'][] = ['after', 'at', 'daily', 'weekly']
+  if (rule.kind === 'every') simpleKinds.push('every')
+  const advanced = isAdvancedKind(rule.kind)
   return (
     <form
       className="rt-timer-form"
@@ -308,26 +371,29 @@ function Editor({
         {t('timerPrompt')}
         <textarea required rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
       </label>
-      <label>
-        {t('timerRule')}
-        <select
-          value={rule.kind}
-          onChange={(e) => setRule(defaultRule(e.target.value as Timing['kind']))}
-        >
-          {kinds.map((k) => (
-            <option key={k} value={k}>
-              {t(k)}
-            </option>
-          ))}
-        </select>
-      </label>
+      {!advanced && (
+        <label>
+          {t('timerRule')}
+          <select
+            value={rule.kind}
+            onChange={(e) => setRule(defaultRule(e.target.value as Timing['kind']))}
+          >
+            {simpleKinds.map((k) => (
+              <option key={k} value={k}>
+                {t(k)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <SimpleTimingFields rule={rule} change={setRule} />
       {editableScope && <>
         <ScopeFields scope={scope} ownerSeatId={ownerSeatId ?? ''} team={team} disabled={locked.busy}
           changeScope={setManualScope} changeOwner={id => { setOwner(id); setManualScope('seat') }}/>
         {!task && !manualScope && <small>{t('scheduleScopeAutoHint')}</small>}
       </>}
       {eligible && <ReportOption checked={report} change={setReport} disabled={locked.busy} />}
-      <TimingFields rule={rule} change={setRule} />
+      <AdvancedTimingSection rule={rule} change={setRule} disabled={locked.busy} />
       <footer>
         <button type="button" disabled={locked.busy} onClick={done}>
           {t('cancel')}

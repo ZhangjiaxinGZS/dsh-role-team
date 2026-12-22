@@ -22,7 +22,7 @@ export const TEAM_CONTEXT_NOTICES = {
 const ambientKinds = new Set([
   'compact-checkpoint', 'runtime-context', 'time-context', 'skill-catalog', 'model-selection',
   'tool-registry', 'action-cards', 'working-directory', 'user-approval', 'plan-mode', 'ptc-mode',
-  'cordis-host-runner', 'system-prompt', 'model', 'tool',
+  'cordis-host-runner', 'system-prompt', 'model', 'tool', 'repeat-tool-reminder',
 ])
 const ambientForms = new Set(['snapshot', 'catalog', 'instructions', 'recall'])
 

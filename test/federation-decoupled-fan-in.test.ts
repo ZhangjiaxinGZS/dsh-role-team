@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter, type GenerateOptions, type StreamChunk, type ToolCallId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import Query from '@deepseek-ai/dsh-session-query'
@@ -117,6 +117,7 @@ describe('Decoupled Fan-In & Adaptive Straggler Guard (settlement + transport)',
       events, { type: 'turn/end', seq: base + 9, data: { turn, reason: { kind } } } as SessionEvent<'turn/end'>)
   }
   const parentDeliveries = () => deliveries.filter(row => row.sessionId === 'parent')
+  const isStragglerMsg = (message: UserMessage) => 'straggler' in message.source && message.source.straggler === true
   const ledger = (kind: string) => readFile(join(directory, kind + '-' + federationDigest(run.runId) + '.json'), 'utf8').then(JSON.parse)
 
   it('buffers A, wakes immediately on B without blocking on independent C, and wakes independently when C later finishes', async () => {
@@ -129,12 +130,16 @@ describe('Decoupled Fan-In & Adaptive Straggler Guard (settlement + transport)',
     expect(deliveryRows.find((r: { deliveryId: string }) => r.deliveryId === 'assign-a')).not.toHaveProperty('independent')
     expect(deliveryRows.find((r: { deliveryId: string }) => r.deliveryId === 'assign-c')).toMatchObject({ independent: true })
 
-    expect(await settle('a', 'completed', 'A done')).toMatchObject({ deliveryMode: 'inject' })
-    expect(parentDeliveries().map(d => d.mode)).toEqual(['inject'])
+    expect(await settle('a', 'completed', 'A done')).toMatchObject({ status: 'confirmed' })
+    expect(parentDeliveries().map(d => d.mode)).toEqual([])
+    expect((await ledger('delegations')).stagedReports).toHaveLength(1)
 
-    // B closes the last barrier edge -> immediate wake even though independent C is still open!
-    expect(await settle('b', 'completed', 'B done')).toMatchObject({ deliveryMode: 'wake' })
-    expect(parentDeliveries().map(d => d.mode)).toEqual(['inject', 'followup'])
+    // B closes the last barrier edge -> immediate packed wave wake even though independent C is still open!
+    expect(await settle('b', 'completed', 'B done')).toMatchObject({ status: 'confirmed' })
+    expect(parentDeliveries().map(d => d.mode)).toEqual(['followup'])
+    const waveText = JSON.stringify(parentDeliveries()[0].message.content)
+    expect(waveText).toContain('A done')
+    expect(waveText).toContain('B done')
     expect(await settlement.activeDelegationsOf(run.runId, binding('parent'))).toMatchObject([
       { id: 'assign-c', toSeatId: 'c', independent: true },
     ])
@@ -142,7 +147,7 @@ describe('Decoupled Fan-In & Adaptive Straggler Guard (settlement + transport)',
     // Even if parent now opens a brand new barrier edge D, independent C still wakes immediately when done!
     await send('parent', 'd', 'assign-d', 'new-barrier', 'assign')
     expect(await settle('c', 'completed', 'C done')).toMatchObject({ deliveryMode: 'wake' })
-    expect(parentDeliveries().map(d => d.mode)).toEqual(['inject', 'followup', 'followup'])
+    expect(parentDeliveries().map(d => d.mode)).toEqual(['followup', 'followup'])
   })
 
   it('enforces transport idempotency on independent flag and preserves barrier math for direct reports', async () => {
@@ -159,17 +164,22 @@ describe('Decoupled Fan-In & Adaptive Straggler Guard (settlement + transport)',
     const rows = await ledger('deliveries')
     expect(rows.find((r: { deliveryId: string }) => r.deliveryId === 'q-1')).not.toHaveProperty('independent')
 
-    // Direct report from barrier A buffers while barrier B is open
+    // Direct report from barrier A stages in host box while barrier B is open (no inbox inject!)
     await send('a', 'parent', 'rep-a', 'A direct', 'report')
-    expect(parentDeliveries().map(d => d.mode)).toEqual(['inject'])
+    expect(parentDeliveries().map(d => d.mode)).toEqual([])
+    expect((await ledger('delegations')).stagedReports).toHaveLength(1)
 
     // Direct report from independent C wakes immediately even while barrier B is still open!
     await send('c', 'parent', 'rep-c', 'C direct', 'report')
-    expect(parentDeliveries().map(d => d.mode)).toEqual(['inject', 'steer'])
+    expect(parentDeliveries().map(d => d.mode)).toEqual(['steer'])
 
-    // Direct report from barrier B wakes immediately when B is the last barrier edge
+    // Direct report from barrier B flushes staged [A, B] together as one followup when B is the last barrier edge
     await send('b', 'parent', 'rep-b', 'B direct', 'report')
-    expect(parentDeliveries().map(d => d.mode)).toEqual(['inject', 'steer', 'steer'])
+    expect(parentDeliveries().map(d => d.mode)).toEqual(['steer', 'followup'])
+    const flushedText = JSON.stringify(parentDeliveries().at(-1)!.message.content)
+    expect(flushedText).toContain('A direct')
+    expect(flushedText).toContain('B direct')
+    expect((await ledger('delegations')).stagedReports).toBeUndefined()
   })
 
   it('streams concurrent deliveries when all delegations are independent', async () => {
@@ -190,23 +200,25 @@ describe('Decoupled Fan-In & Adaptive Straggler Guard (settlement + transport)',
     await send('parent', 'b', 'assign-b', 'slow', 'assign')
     await send('parent', 'c', 'assign-c', 'later', 'assign')
 
-    expect(await settle('a', 'completed', 'A done')).toMatchObject({ deliveryMode: 'inject' })
-    expect(parentDeliveries()).toHaveLength(1)
+    expect(await settle('a', 'completed', 'A done')).toMatchObject({ status: 'confirmed' })
+    expect(parentDeliveries()).toHaveLength(0)
 
-    await vi.waitFor(() => expect(parentDeliveries()).toHaveLength(2), { timeout: 500 })
-    const wake = parentDeliveries()[1]
+    await vi.waitFor(() => expect(parentDeliveries()).toHaveLength(1), { timeout: 500 })
+    const wake = parentDeliveries()[0]
     expect(wake.mode).toBe('followup')
-    expect(wake.message.source).toMatchObject({ kind: 'team-fan-in-ready', form: 'notice', reason: 'straggler' })
+    expect(wake.message.source).toMatchObject({ straggler: true, reason: 'straggler' })
     expect(wake.message.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('部分直属下属已完工并空闲') })
+    expect(wake.message.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('A done') })
 
     // Single-shot backoff: waiting well beyond budget does NOT re-harass parent until a NEW child finishes
     await sleep(120)
-    expect(parentDeliveries()).toHaveLength(2)
+    expect(parentDeliveries()).toHaveLength(1)
 
     // When a NEW child (c) finishes while b is still open, straggler guard arms again once
-    expect(await settle('c', 'completed', 'C done')).toMatchObject({ deliveryMode: 'inject' })
-    await vi.waitFor(() => expect(parentDeliveries()).toHaveLength(4), { timeout: 500 })
-    expect(parentDeliveries()[3].message.source).toMatchObject({ kind: 'team-fan-in-ready', reason: 'straggler' })
+    expect(await settle('c', 'completed', 'C done')).toMatchObject({ status: 'confirmed' })
+    await vi.waitFor(() => expect(parentDeliveries()).toHaveLength(2), { timeout: 500 })
+    expect(parentDeliveries()[1].message.source).toMatchObject({ straggler: true, reason: 'straggler' })
+    expect(parentDeliveries()[1].message.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('C done') })
   })
 
   it('coalesces nearby completions into one straggler wake and prevents double-wake when last barrier races the timer', async () => {
@@ -220,9 +232,12 @@ describe('Decoupled Fan-In & Adaptive Straggler Guard (settlement + transport)',
     await sleep(10)
     await settle('b', 'completed', 'B done')
 
-    await vi.waitFor(() => expect(parentDeliveries().filter(d => d.message.source.kind === 'team-fan-in-ready')).toHaveLength(1), { timeout: 500 })
+    await vi.waitFor(() => expect(parentDeliveries().filter(d => isStragglerMsg(d.message))).toHaveLength(1), { timeout: 500 })
+    const combined = JSON.stringify(parentDeliveries().find(d => isStragglerMsg(d.message))!.message.content)
+    expect(combined).toContain('A done')
+    expect(combined).toContain('B done')
     await sleep(100)
-    expect(parentDeliveries().filter(d => d.message.source.kind === 'team-fan-in-ready')).toHaveLength(1)
+    expect(parentDeliveries().filter(d => isStragglerMsg(d.message))).toHaveLength(1)
 
     // Now test same-millisecond race: last barrier edge C finishes while straggler timer is firing!
     // Re-arm with a fresh pair (a, b) where b settles right inside the timer window via beforeResolve
@@ -253,9 +268,12 @@ describe('Decoupled Fan-In & Adaptive Straggler Guard (settlement + transport)',
     await bDone
     await sleep(80)
 
-    const stragglerWakes = parentDeliveries().filter(d => d.message.source.kind === 'team-fan-in-ready')
+    const stragglerWakes = parentDeliveries().filter(d => isStragglerMsg(d.message))
     expect(stragglerWakes).toHaveLength(0)
-    expect(parentDeliveries().map(d => d.mode)).toEqual(['inject', 'followup'])
+    expect(parentDeliveries().map(d => d.mode)).toEqual(['followup'])
+    const raceWave = JSON.stringify(parentDeliveries()[0].message.content)
+    expect(raceWave).toContain('race A')
+    expect(raceWave).toContain('race B')
   })
 
   it('cancels pending straggler timers cleanly on flush/dispose without firing', async () => {
@@ -265,7 +283,7 @@ describe('Decoupled Fan-In & Adaptive Straggler Guard (settlement + transport)',
     await settle('a', 'completed', 'A done')
     await settlement.flush()
     await sleep(120)
-    expect(parentDeliveries().filter(d => d.message.source.kind === 'team-fan-in-ready')).toHaveLength(0)
+    expect(parentDeliveries().filter(d => isStragglerMsg(d.message))).toHaveLength(0)
   })
 
   it('preserves independent across restart/recoverPending, sibling handoff inheritance, and abnormal child failures', async () => {
@@ -341,8 +359,8 @@ describe('Decoupled Fan-In & Adaptive Straggler Guard (settlement + transport)',
     await send('parent', 'a', 'top-edge-2', 'wave 2', 'assign')
     await send('a', 'child-fast', 'w2-fast', 'fast', 'assign')
     await send('a', 'child-ind', 'w2-slow', 'slow barrier', 'assign')
-    expect(await settle('child-fast', 'completed', 'w2 fast done', 2)).toMatchObject({ deliveryMode: 'inject' })
-    await vi.waitFor(() => expect(deliveries.some(d => d.sessionId === 'a' && d.message.source.kind === 'team-fan-in-ready')).toBe(true), { timeout: 500 })
+    expect(await settle('child-fast', 'completed', 'w2 fast done', 2)).toMatchObject({ status: 'confirmed' })
+    await vi.waitFor(() => expect(deliveries.some(d => d.sessionId === 'a' && isStragglerMsg(d.message))).toBe(true), { timeout: 500 })
     expect((await settlement.deliveryBoundaryStateOf(binding('a'), binding('parent'))).hasOpenChildren).toBe(true)
     expect(await settle('a', 'completed', 'reviewed fast part while slow barrier still runs', 3)).toMatchObject({ action: 'silent' })
     await expect(send('a', 'parent', 'premature-w2', 'done!', 'report')).rejects.toThrow(ReportNotReady)
@@ -387,6 +405,18 @@ describe('wait_agent modes (barrier / any / all), directReportsLoad & straggler_
     const harness = await mountAgentLoopTestHarness(ctx)
     const model = new LocalModel()
     ctx.llm.registerAdapter(['local'], model)
+    // Mount a lightweight native subagents service + subagent tool so wait_agent stays exposed in this wait_agent-modes suite
+    class MockSubagents extends Service {
+      constructor(c: Context) { super(c, 'subagents') }
+      async listDescendants() { return [] }
+      rootOf() { return undefined }
+    }
+    await ctx.plugin(MockSubagents)
+    ctx.tools.register({
+      name: 'subagent', description: 'Native private subagent',
+      parameters: { type: 'object' }, output: { schema: { type: 'object' }, render: () => [] },
+      execute: async () => ({}),
+    })
 
     topology = new FederationStore(await ctx.storageDomain.open(federationDomain))
     briefs = new ScopedBriefStore(root)
@@ -434,6 +464,8 @@ describe('wait_agent modes (barrier / any / all), directReportsLoad & straggler_
       send: (m, signal) => transport.send(m, signal),
       delegations: {
         activeOf: parent => settlement.activeDelegationsOf(runId, parent),
+        stagedOf: parent => settlement.stagedReportsOfParent(runId, parent),
+        flushStaged: (parent, reason) => settlement.flushStagedForParent(runId, parent, reason),
         onChanged: listener => settlement.onDelegationsChanged(listener),
         onStragglerCheckpoint: listener => settlement.onStragglerCheckpoint(listener),
       },
@@ -591,17 +623,20 @@ describe('wait_agent modes (barrier / any / all), directReportsLoad & straggler_
     const { callTool, settleChild, agents, leader, model } = await buildEnv({ minWaitMs: 60, budgetMs: 80, coalesceMs: 15 })
     const seatBinding = (id: string) => rootBinding(topology.read(runId).seats.find(s => s.seatId === id)!)
 
-    // 1. Bind observer on leader; assign A (barrier) + B (barrier); settle A so straggler timer arms
+    // 1. Bind observer on leader; assign A (barrier) + B (barrier); settle A so stagedReports holds A and straggler timer arms
     await settlement.bind(ctx, seatBinding('L'), leader.session, () => {})
     await callTool('send_message', { agent: 'A', message: 'fast-a' })
     await callTool('send_message', { agent: 'B', message: 'slow-b' })
     await settleChild('A', 'A buffered')
+    expect(leader.inbox.nextStep.some(isBufferedReport)).toBe(false)
+    expect(await settlement.stagedReportsOfParent(runId, seatBinding('L'))).toHaveLength(1)
+    // Explicitly flush partial (e.g. wait_agent(any)) BEFORE straggler timer fires, then simulate user/message consumption
+    await settlement.flushStagedForParent(runId, seatBinding('L'), 'partial')
     const bufferedMsg = leader.inbox.nextStep.find(isBufferedReport)
     expect(bufferedMsg).toBeDefined()
-    // Simulate parent consuming buffered report via user/message BEFORE straggler timer fires
     leader.session.append('user/message', bufferedMsg!, { surfaceOp: 'append' })
     await sleep(120)
-    expect(leader.inbox.nextTurn.some(m => m.source.kind === 'team-fan-in-ready')).toBe(false)
+    expect(leader.inbox.nextTurn.some(m => 'straggler' in m.source && m.source.straggler === true)).toBe(false)
     await settleChild('B', 'B done')
 
     // 2. Restart settlement and verify recoverPending preserves independent: true on still-running C while replaying unjournaled A turn/end
@@ -634,12 +669,13 @@ describe('wait_agent modes (barrier / any / all), directReportsLoad & straggler_
 
 describe('Scale-Aware Straggler Guard & Supervisor Independent Hint', () => {
   it('computes scale-aware straggler window across short, medium, long tasks and legacy missing dispatchedAt', () => {
-    // Production defaults: minWaitMs=30s, budgetMs=180s, coalesceMs=5s, scaleFactor=2
+    // Production defaults: minWaitMs=30s, budgetMs=180s, coalesceMs=5s, scaleFactor=2, maxWakes=3
     expect(DEFAULT_STRAGGLER_GUARD).toEqual({
       minWaitMs: 30_000,
       budgetMs: 180_000,
       coalesceMs: 5_000,
       scaleFactor: 2,
+      maxWakes: 3,
     })
     // d1 = 15s, k = 1 -> scaleLimit = 30s -> hits 30s minWaitMs floor
     expect(computeStragglerWindowMs(DEFAULT_STRAGGLER_GUARD, 1, 15_000)).toBe(30_000)
@@ -711,6 +747,7 @@ describe('Scale-Aware Straggler Guard & Supervisor Independent Hint', () => {
         events, { type: 'turn/end', seq: base + 9, data: { turn, reason: { kind: 'completed' } } } as SessionEvent<'turn/end'>)
     }
 
+    const isStraggler = (m: UserMessage) => 'straggler' in m.source && m.source.straggler === true
     try {
       // Case 1: Fast task A finishes quickly -> dispatchedAt stamped, scaleLimit << budgetMs=650ms (wakes well before budget)
       await transport.send({ from: binding('parent'), toSeatId: 'a', deliveryId: 'a1', text: 'fast', intent: 'assign', mode: 'steer', senderSeq: 1, turn: 1, locale: 'en' })
@@ -719,12 +756,12 @@ describe('Scale-Aware Straggler Guard & Supervisor Independent Hint', () => {
       expect(typeof ledgerAfterDispatch.edges[0].dispatchedAt).toBe('number')
       await settleTurn('a', 1)
       await vi.waitFor(() => {
-        expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(1)
+        expect(deliveries.filter(d => d.sessionId === 'parent' && isStraggler(d.message))).toHaveLength(1)
       }, { timeout: 450, interval: 15 })
       await settleTurn('b', 1)
 
       // Case 2: Long task (dispatchedAt backdated by 400ms -> scaleLimit = 800ms > budgetMs = 650ms) MUST NOT wake early at 220ms
-      const beforeCase2 = deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready').length
+      const beforeCase2 = deliveries.filter(d => d.sessionId === 'parent' && isStraggler(d.message)).length
       await transport.send({ from: binding('parent'), toSeatId: 'a', deliveryId: 'a2', text: 'long-a', intent: 'assign', mode: 'steer', senderSeq: 11, turn: 2, locale: 'en' })
       await transport.send({ from: binding('parent'), toSeatId: 'b', deliveryId: 'b2', text: 'long-b', intent: 'assign', mode: 'steer', senderSeq: 12, turn: 2, locale: 'en' })
       const ledgerLong = JSON.parse(await readFile(ledgerPath, 'utf8'))
@@ -732,14 +769,14 @@ describe('Scale-Aware Straggler Guard & Supervisor Independent Hint', () => {
       await writeFile(ledgerPath, JSON.stringify(ledgerLong))
       await settleTurn('a', 2)
       await sleep(220)
-      expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(beforeCase2)
+      expect(deliveries.filter(d => d.sessionId === 'parent' && isStraggler(d.message))).toHaveLength(beforeCase2)
       await vi.waitFor(() => {
-        expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(beforeCase2 + 1)
+        expect(deliveries.filter(d => d.sessionId === 'parent' && isStraggler(d.message))).toHaveLength(beforeCase2 + 1)
       }, { timeout: 700, interval: 20 })
       await settleTurn('b', 2)
 
       // Case 3: Legacy edge without dispatchedAt -> falls back to budgetMs=650ms (no premature wake at 220ms, wakes after 650ms)
-      const beforeCase3 = deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready').length
+      const beforeCase3 = deliveries.filter(d => d.sessionId === 'parent' && isStraggler(d.message)).length
       await transport.send({ from: binding('parent'), toSeatId: 'a', deliveryId: 'a3', text: 'legacy-a', intent: 'assign', mode: 'steer', senderSeq: 21, turn: 3, locale: 'en' })
       await transport.send({ from: binding('parent'), toSeatId: 'b', deliveryId: 'b3', text: 'legacy-b', intent: 'assign', mode: 'steer', senderSeq: 22, turn: 3, locale: 'en' })
       const ledgerLegacy = JSON.parse(await readFile(ledgerPath, 'utf8'))
@@ -747,9 +784,9 @@ describe('Scale-Aware Straggler Guard & Supervisor Independent Hint', () => {
       await writeFile(ledgerPath, JSON.stringify(ledgerLegacy))
       await settleTurn('a', 3)
       await sleep(220)
-      expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(beforeCase3)
+      expect(deliveries.filter(d => d.sessionId === 'parent' && isStraggler(d.message))).toHaveLength(beforeCase3)
       await vi.waitFor(() => {
-        expect(deliveries.filter(d => d.sessionId === 'parent' && d.message.source.kind === 'team-fan-in-ready')).toHaveLength(beforeCase3 + 1)
+        expect(deliveries.filter(d => d.sessionId === 'parent' && isStraggler(d.message))).toHaveLength(beforeCase3 + 1)
       }, { timeout: 700, interval: 20 })
       await settleTurn('b', 3)
     } finally {

@@ -17,7 +17,7 @@
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff" alt="npm version" /></a>
     <img src="https://img.shields.io/badge/DSH-0.3.x-4D6BFE?style=flat-square" alt="DeepSeek Harness compatibility" />
-    <img src="https://img.shields.io/badge/tests-1%2C223%20passing-10b981?style=flat-square" alt="1,223 passing unit tests" />
+    <img src="https://img.shields.io/badge/tests-1%2C277%20passing-10b981?style=flat-square" alt="1,277 passing unit tests" />
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="MIT License" /></a>
     <a href="https://dshfind.com/en/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=en" alt="Listed on dshfind" /></a>
@@ -34,7 +34,7 @@
 
 ```sh
 # Install into DeepSeek Harness (0.3.x) in 10 seconds — zero parallel runtimes, zero vector DBs
-dsh plugin add dsh-role-team@0.7.0-rc.1
+dsh plugin add dsh-role-team@0.7.0-rc.2
 ```
 
 > Web/Desktop profile flags, Mainland China mirror, isolated local build, and lossless `0.6.x` migration are in [Quick Start & Upgrade](#quick-start--upgrade).
@@ -111,13 +111,14 @@ Parent-Bound Subagent Tree                    Federated Multi-Root (federated-ro
                                               (peer-equal, native MCP, live @mention, rotate 1 seat)
 ```
 
-Every seat executes as a peer-equal native DeepSeek Harness root session—zero parallel runtimes, full native MCP tools and permission controls. That single decoupling unlocks **6 practical workbench workflows**:
+Every seat executes as a peer-equal native DeepSeek Harness root session—zero parallel runtimes, full native MCP tools and permission controls. That single decoupling unlocks **7 practical workbench workflows**:
 
-- **Multi-column live view & direct `@mention`** — Watch every seat in parallel columns and step into any seat's stream (`queue` or `steer`) without relaying through the leader.
-- **Mix models & reasoning effort per role** — Pair frontier reasoning models on architects/reviewers with fast coding models on implementers.
-- **Mid-flight drag-reparenting, leader handoff & undo** — Split a department or promote a new leader in the live org tree without losing a single token of accumulated context.
-- **Surgical single-seat interrupt** — Pause and redirect one off-track specialist while siblings keep shipping (**>1/3 faster** and **~50% cheaper** than restarting the team).
+- **Step into any layer live — without split-brain** — Watch seats in parallel columns and message any seat (`queue` or `steer`) without relaying through the leader. Read-only chats create zero noise upward or downward; if a direct chat modifies workspace files, the host passively delivers a 1-hop `[Silent Sync]` memo to the direct supervisor without waking an idle manager or disturbing the root leader.
+- **Per-role models & 4-state pure-async workbench** — Pair frontier reasoning models on architects/reviewers with fast coding models on implementers. The workbench surfaces 4-state live indicators, true-idle completion dots, synchronized spinners for active private subagents and background commands (`ctx.jobs`), and 1-click pending-approval jump portals.
+- **Scoped locks, in-place role rebind & 1-click unarchive** — A busy branch never freezes the whole org: idle seats still add members, rename, rebind roles in place, reset, or edit briefs. Live drag-reparenting and leader handoffs undo in 1 click, and archived teams restore cleanly (`unarchiveTeam`).
+- **Surgical single-seat interrupt + 1-click team stop** — Pause and redirect one off-track specialist while siblings keep shipping (**>1/3 faster** and **~50% cheaper** than restarting the team), or halt the entire team in 1 click (`interruptTeam`), cleanly killing background `ctx.jobs` OS processes with zero zombie delegation edges.
 - **One-click logical seat rotation** — Archive a noisy seat's history and boot a clean next generation seeded only with its long-term role memory, handoff notes, and active delegations.
+- **One-click Task Board dispatch (`dispatchTask`)** — Turn any manual `pending` task on the board into a live tracked delegation with 1 click; normal settlement automatically marks the task `completed`.
 - **Ad-hoc Temp seats promoted in place** — Spin up a temporary specialist mid-project without polluting your role library; click **Promote to Role** if it earns reuse (cross-project compliance **`0/9 → 9/9`**).
 
 ![Visual multi-layer organization tree editor with live reparenting and team panels](docs/assets/en/org-tree.png)
@@ -133,7 +134,7 @@ In `dsh-role-team`, 13 concurrent agents do **not** coordinate through unstructu
 Models interact with a minimal surface of structured host primitives while the runtime enforces every invariant underneath:
 
 ```ts
-// 1. Primary delegation & handoff path: inline write scopes (soft overlap alerts) + decoupled edges
+// 1. Pure-async delegation & handoff: end your turn after delegating; the host handles fan-in, staged wave buffering, and straggler wakeups automatically
 send_message({
   agent: "backend-lead",
   intent: "assign",                     // assign | handoff | question | report | notice
@@ -142,10 +143,10 @@ send_message({
   message: "Refactor idempotent payment ledger and add edge-case tests"
 })
 
-// 2. Fan-in wait: default `barrier` settles standard edges without blocking on independent edges
-wait_agent({ mode: "barrier" })         // barrier | any | all
+// 2. One-click Task Board dispatch (Host RPC): turns a pending manual task into a tracked delegation that auto-completes on settlement
+dispatchTask({ runId, taskId, message: "Implement idempotent ledger and edge-case tests" })
 
-// 3. Two-level briefs with optimistic hash guards & manager self-claimed scopes
+// 3. Two-level briefs: both Team Charter (L1+L2) and Group Briefs (manager + direct reports) stay strictly 1-hop with manager self-claimed scopes
 update_team_charter({ text, expectedHash })
 update_scoped_brief({ text, ownScopes: ["src/payments/index.ts"], expectedHash })
 ```
@@ -162,23 +163,26 @@ Each of the 7 mechanisms below was engineered from real failure modes surfaced d
 - **Mechanism**: Scope semantics are **tri-state** (`Unknown ≠ Unowned`, `Claimed`, `Released`). Optional `scopes` ride inline on `send_message` and `update_scoped_brief(ownScopes)`, and are symmetrically rendered to recipients. Overlaps trigger non-blocking soft warnings (`scopeConflicts` / `subtreeScopeConflicts`, never leaking hidden grandchildren). Four crash modes—**stream disconnect, runtime error, seat rotation, and dismissal**—auto-release scopes and alert the manager (honestly never auto-reverting partial disk writes).
 - **Verified effect**: Cookiecutter cross-seat conflicts dropped **`6 → 0`**; **4/4** non-code enterprise approval SOPs ran with zero unauthorized writes and **-22%** wall time.
 
-### 3. Decoupled Fan-In, Zero-Polling & Scale-Aware Straggler Guard
-- **Failure mode**: Unstructured reporting wakes managers repeatedly (up to `76` duplicate deliveries), while rigid all-or-nothing barriers let one 2-minute task stall two 25-second siblings.
-- **Mechanism**: Standard barrier edges buffer silently until `openDelegations = dispatched - settled` hits 0, waking the manager once. Known long tasks set `independent: true` to bypass `wait_agent(mode: "barrier")`. For unexpected stragglers (or weaker models that omit `independent`), the host runs a single-shot **scale-aware straggler guard**:
-  ```text
-  W(k, d₁) = clamp( min(180s / k, 2 × d₁), 30s, 180s )
-  ```
-  where `k` is the count of buffered fast completions (more waiting seats → earlier release) and `d₁` is the first fast completion's elapsed time (scaling naturally to task magnitude, clamped between `30s` and `180s`), waking **once** and backing off immediately. Every dispatch/brief/wait receipt embeds direct-report workload inline, cutting roster polling to **0**.
-- **Verified effect**: Fast-batch delivery dropped **`134.69s → 33.72s` (-75.0%)**; an untagged `115s` slow task woke once at **`49.10s`** (`-40ms` error); **0** false wakes across 4-layer 13-seat Cookiecutter.
+### 3. Pure-Async Host Control Plane: Staged Wave Box, Straggler Guard, Question Coalescing & Cross-Turn Obligations
+- **Failure mode**: Synchronous wait tools pin managers inside open turns; buffering early child reports inside session `inbox.nextStep` lets mid-wave questions or human chats drain them prematurely; scheduled middle-manager jobs emit useless "dispatched" reports before children finish; and a single 2-minute straggler stalls two 25-second siblings.
+- **Mechanism**:
+  - **Pure async + host-owned staging box (`stagedReports`)**: Federated collaboration drops synchronous `wait_agent` completely (retaining it only when a seat runs its own native private subagents); managers delegate and go idle. Completed barrier reports park in a host-persisted `stagedReports` box completely detached from the session inbox—immune to drain from mid-wave questions or human chats—and flush in one batch when barrier edges reach zero. Known long tasks set `independent: true` to bypass the barrier.
+  - **Finite scale-aware straggler guard**: For unexpected stragglers (or weaker models that omit `independent`), the host runs the scale-aware window:
+    ```text
+    W(k, d₁) = clamp( min(180s / k, 2 × d₁), 30s, 180s )
+    ```
+    where `k` is the number of waiting fast completions and `d₁` is the first fast completion's duration (clamped between `30s` and `180s`). Early wakes fire **only when new child deliveries arrive** (capped at 3 per wave; never waking on an empty clock).
+  - **1.5s question coalescing, cross-turn obligations & live activity**: Non-urgent upward questions to an idle supervisor coalesce in a **1.5s fixed-deadline window** with **0ms human/urgent preemption** (measured `5ms`). A durable cross-turn schedule obligation table (`pendingSchedules`) holds middle-manager scheduled reports until children settle so supervisors deliver real consolidated reports instead of "dispatched" placeholders. Both **`ctx.jobs` background commands** and **live native private subagents** are integrated as first-class busy/settlement/interrupt state.
+- **Verified effect**: On 13-seat Jinja after the host-kernel refactor, total messages dropped **`462 → 81` (-82.5%)**, leader turns dropped **`81 → 16` (-80.2%)**, and KV cache hit **`99.14%`**; fast-batch A/B delivery dropped **`134.69s → 33.72s` (-75.0%)**; an untagged `115s` slow task woke at **`49.10s`** (`-40ms` error); **0** false wakes across 4-layer 13-seat Cookiecutter.
 
 ### 4. Turn Causal Isolation & Delivery-Boundary Honesty
-- **Failure mode**: With end-of-turn auto-delivery, a peer pinging "is staging ready?" right after a worker drafts a 3,000-word report turns the closing output into `"OK"`—swallowing **18** reports in pre-isolation logs. Naively concatenating all prior drafts corrupts manager-canceled rewrites.
-- **Mechanism**: Sibling questions/handoffs targeting a busy seat queue to the next turn (`followup`); only vertical control flow interrupts mid-turn (`steer`). Whenever undelivered closing text is extended, the host injects an explicit **delivery-boundary notice** so the model carries forward valid findings cleanly.
-- **Verified effect**: Swallowed closing reports dropped **`18 → 0`**.
+- **Failure mode**: With end-of-turn auto-delivery, a peer pinging "is staging ready?" right after a worker drafts a 3,000-word report turns the closing output into `"OK"`—swallowing **18** reports in pre-isolation logs. Meanwhile, forcing models to emit strictly 0-byte empty text after an upward question caused polite `"Waiting for reply"` fillers to close delegations prematurely.
+- **Mechanism**: Queue routing follows strict causal authority—**only downward control (`child`) and urgent interrupts (`urgent: true`) may `steer` mid-turn**; **normal upward reports/questions and sibling messages targeting a busy seat always queue to `followup` (next turn)** without disrupting an active supervisor. The fragile "0-byte empty text after questioning" convention is removed: closing filler text after an upward `question` with no subsequent work tools keeps the delegation open. Whenever undelivered closing text is extended by a valid `next-step` message, the host injects an explicit **delivery-boundary notice** so the model carries forward valid findings cleanly.
+- **Verified effect**: Swallowed closing reports dropped **`18 → 0`**, and false question-filler closures dropped to **0**.
 
 ### 5. Static Prefix Pinning + 1-Hop Two-Level Briefs
-- **Failure mode**: Rewriting the system prompt on every requirement change invalidates the entire KV prefix cache (`10×` uncached input spike), while broadcasting global updates to all 13 seats floods leaf specialists.
-- **Mechanism**: Brief structure scales with depth—none for solo, Team Charter only for 2-layer squads, and strict 1-hop separation at 3–4 layers (**Team Charter** visible only to `L1+L2`; **Group Brief** visible only to `manager + direct reports`). Persist-before-dispatch eliminates read races, and every update appends as a lightweight tail delta.
+- **Failure mode**: Rewriting the system prompt on every requirement change invalidates the entire KV prefix cache (`10×` uncached input spike), while broadcasting global updates directly to L3/L4 leaves floods leaf specialists with cross-department noise and creates dual-voice conflicts against their direct manager's instructions.
+- **Mechanism**: Brief structure scales with depth—none for solo, Team Charter only for 2-layer squads, and strict **1-hop separation** at 3–4 layers: **Team Charter is strictly visible only to `L1 + L2` (`leader + direct reports`)** (leader-exclusive write), where L2 managers digest and translate group-relevant constraints into their **Group Brief** (strictly 1-hop, `manager + direct reports` only). Persist-before-dispatch eliminates read races, and every update appends as a lightweight tail delta.
 - **Verified effect**: Across **8 consecutive brief rewrites**, real KV cache hit rate held at **93.3%–94.1%** (vs 85%–88% mutating prefixes), cutting uncached input cost by **40%–60%**.
 
 ### 6. Control-Plane Compaction Immunity + Dual-Track Card Recovery
@@ -195,7 +199,7 @@ Each of the 7 mechanisms below was engineered from real failure modes surfaced d
 
 ## Benchmarks & Honest Scope
 
-All numbers below come from isolated-host runs with deterministic external graders and independent re-judging (`0` cherry-picking), backed by **1,223 / 1,223** passing automated tests. Raw ledgers, failure breakdowns, and reproduction scripts live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+All numbers below come from isolated-host runs with deterministic external graders and independent re-judging (`0` cherry-picking), backed by **1,277 / 1,277** passing automated tests (37 test files). Raw ledgers, failure breakdowns, and reproduction scripts live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ### A. Multi-Layer Topology Scaling
 
@@ -204,14 +208,18 @@ All numbers below come from isolated-host runs with deterministic external grade
 | **Commit0 Jinja** *(851 tests)* | Trained Solo (Codex) | `493/851` | `50.0 min` *(cap)* | Hit single-window quadratic reread wall |
 | **Commit0 Jinja** *(851 tests)* | 2-Layer Flat 13-Seat (Codex) | `851/851` | `31.0 min` | `115` peer messages (flat chatter storm) |
 | **Commit0 Jinja** *(851 tests)* | **3-Layer 13-Seat (Codex)** | **`851/851`** | **`19.9 min`** | **-85% peer chatter** (`17` msgs), **-23.5% raw tokens** vs solo |
+| **Commit0 Jinja** *(851 tests)* | **3-Layer 13-Seat (DeepSeek 4.1 Flash `low`)** | **`851/851`** | `32.9 min` | Natural stop, **`99.14%`** KV cache, total msgs **`462 → 81` (-82.5%)**, leader turns **`81 → 16` (-80.2%)** |
 | **Commit0 Jinja** *(851 tests)* | **4-Layer 13-Seat (DeepSeek)** | **`851/851`** | `32.4 min` | Root leader peak **`38.4k`** vs solo `696.4k` (**1/18** load) |
 | **Commit0 Cookiecutter** *(367 tests)* | **4-Layer 13-Seat (Codex)** | **`367/367`** | **`6.61 min`** | **`93.6%`** cache hit, **`0`** write conflicts, **`0`** false wakes |
+| **Commit0 Cookiecutter** *(367 tests)* | **4-Layer 13-Seat (DeepSeek 4.1 Flash `low`)** | **`367/367`** | **`6.40 min`** | Only **`104`** requests, leader **`4` turns / `0` idle spins**, **`97.49%`** cache |
+| **AutomationBench** *(81 non-code office ops)* | **3-Layer (DeepSeek 4.1 Flash `low`)** | **`81/81 (100.0%)`** | **`16.22 min`** | **4/4 full sweep** (+3 vs RC2 Codex `78/81`, **12.8% faster**), **`91.46%`** cache, `0` protocol violations |
 | **Multi-Repo SWE** *(12 independent)* | **2-Layer 13-Seat (Codex)** | Matched solo | **`7.1 min`** | **3.6× faster** than solo (`25.7m`), **-36%–52%** weighted cost |
 
 ### B. Runtime Mechanisms & Governance Verification
 
 | Mechanism Under Test | Baseline | With `dsh-role-team` | Verified Delta |
 |---|---|---|---|
+| **Pure-Async Host Kernel (`stagedReports` + 1.5s coalescing + `pendingSchedules`)** | `462` msgs / `81` leader turns | **`81` msgs / `16` leader turns** | **-82.5%** total msgs, **-80.2%** leader turns, **`99.14%`** KV cache, **`5ms`** human preemption |
 | **Decoupled Fan-In (`independent: true`)** | `134.69s` *(stalled by slow seat)* | **`33.72s`** | **-75.0%** fast-batch time (`107.2s → 0.03s` buffer wait) |
 | **Adaptive Straggler Guard *(untagged 115s slow)*** | Waits full `115s` | **`49.10s`** single wake | `-40ms` vs formula, **`0`** repeat nags, **`0`** false wakes at scale |
 | **Zero-Click Role Evolution + `/compact`** | `0/4` new compliance | **`4/4`** *(Turn 3 & post-compact)* | **`0`** stale carryover, **`83.4%–94.4%`** cache, `14KB` tail reload |
@@ -252,17 +260,17 @@ There is no universal topology (forcing 3 layers onto 12 independent tasks slowe
 
 ```sh
 # Install into your active DSH profile
-dsh plugin add dsh-role-team@0.7.0-rc.1
+dsh plugin add dsh-role-team@0.7.0-rc.2
 
 # Or target Web / Desktop profiles explicitly
-dsh plugin --profile web add dsh-role-team@0.7.0-rc.1
-dsh plugin --profile desktop add dsh-role-team@0.7.0-rc.1
+dsh plugin --profile web add dsh-role-team@0.7.0-rc.2
+dsh plugin --profile desktop add dsh-role-team@0.7.0-rc.2
 
 # Mainland China registry mirror
-npm_config_registry=https://registry.npmmirror.com dsh plugin add dsh-role-team@0.7.0-rc.1
+npm_config_registry=https://registry.npmmirror.com dsh plugin add dsh-role-team@0.7.0-rc.2
 ```
 
-> **DSH Desktop UI install**: Open **Plugins → Add plugin**, enter `dsh-role-team@0.7.0-rc.1`, and confirm (users in Mainland China can switch the registry source to `registry.npmmirror.com`; Desktop and Web maintain separate profiles).
+> **DSH Desktop UI install**: Open **Plugins → Add plugin**, enter `dsh-role-team@0.7.0-rc.2`, and confirm (users in Mainland China can switch the registry source to `registry.npmmirror.com`; Desktop and Web maintain separate profiles).
 
 <details>
 <summary>Build and test from a local checkout (isolated loopback profile, zero touch to ~/.dsh)</summary>

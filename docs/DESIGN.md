@@ -189,8 +189,8 @@ createdAt: "2026-11-22T01:42:00+08:00"
    - **同级来信（`sibling`，含 `question` 与 `handoff`）**：无论目标运行中还是空闲，一律路由至 `followup`（`next-turn` 队列）。目标运行中时在回合边界排队，等当前父委派回合完整 `turn/end` 并把完整终稿干净结算给直属上级后，立即开启新回合独立消费同级来信（连续多条按 FIFO 逐轮消费，`question` 以 `fromSiblingOnly → silent` 闭环）。
    - **运行中同级 `handoff` 边交接防早闭**：结算层通过 `unclaimedDeliveries`（实时读取目标收件箱未认领直发 `deliveryId`，重启/回放按日志重建）与 `deferredDelegations` 保证接收方 Turn 1 绝不提前关闭尚未在 `next-turn` 中认领的转移边，原发方后结算时也不把接收方未消费该交接的 Turn 1 误判为 `alreadyReported`，待接收方 Turn 2 真正认领完成后精确闭边并汇合唤醒共同上级。`accepted()` 覆盖 `next-turn` 与 `next-step` 的 `agent/inbox/spliced` 及 `user/message`，保障断连重试严格幂等（并兼容旧版未确认同级 `steer` 重试）。
    - **混合 `{sibling + child}` 非父级来信守卫（`v7.3.1`）**：在完整保留 `scheduleIds`、`human && !relay`、`!human && !relay`（如非 notice `subagent-settled`）、`fromSiblingOnly && !hasInboundHandoff`、`owesParent` 与 `hasOpenChildren` 全部既有历史语义的前提下，`settlement.ts` 补齐 `fromNonParentRelaysOnly = !human && relay && relaySenders.every(s => !s.parent && (s.child || s.sibling))`：当 `fromNonParentRelaysOnly && !owesParent && !hasInboundHandoff` 时返回 `silent`，避免无父级义务的混合同级+下级回合误唤醒上级。
-   - **纵向控制闭环（`parent` 上行请示/末份结算、`child` 下行派单/急令改向）**：目标 `running` 时保持 `steer`（`next-step`），确保下属跨分支阻塞实时唤醒 `wait_agent`、上级急令与改向实时送达；空闲目标经 `followup` 立即唤醒。
-   - **`notice` 与非末份结算缓冲**：保持 `inject`（`running` 静默附着下一 `step`，`idle` 拒发 `notice` 返回 `recipient_idle`）。
+   - **下行控制与紧急中断保留 `steer`，普通上行与同级统一走 `followup`（`v0.7.0-rc.2` 纯异步收口）**：仅下行控制（`child` 派单/急令改向）或 `urgent: true` 异常急报对运行中目标走 `steer`（`next-step`）；普通上行汇报/请示（`parent` 非紧急）与同级来信遇目标运行中均走 `followup`（`next-turn`）回合边界排队，不粗暴打断运行中上级；空闲主管收到并发非紧急上行 `question` 时经宿主 **1.5s 固定窗口合批**（人类输入、紧急中断或波次齐收 **0ms 抢占**）；下属发出上行 `question` 后若零后续工作工具且未收上级答复，纵有收尾等待语亦保持委派挂起不误结单。
+   - **`notice` 与人类私聊写入同步**：`notice` 保持 `inject`（`running` 静默附着，`idle` 拒发返回 `recipient_idle`）；用户直接对非队长席位发起纯人类私聊时，无写入走 `silent`，有工作区写入仅向直属上级投递 1 跳被动 `[静默同步]`（`causality: 'notice'`，不吵醒空闲上级）。
 2. **公理 ② · 泛化交付边界显式诚实与对偶门控（`prompt-sync.ts` / `runtime.ts` / `message-taxonomy.ts`，`v7.3.1`）**：
    - 严格禁止在 `settlement.ts` 中事后拼接同轮多段历史正文（防止已撤销、改向或纠错前的作废草稿泄露给上级，违背铁律 3）。
    - 当任意非环境 `next-step` 转录消息（`isTranscriptMessageSource`，涵盖纵向 `steer`、人类直聊插话、同级/上级 `notice` `inject`、缓冲子结算 `inject` 等，不改变 `notice` 非唤醒语义）落在**有活跃上级**（非 `L0`、非单人队）、**当前无开放子委派（**`!hasOpenChildren`**）且本轮因果上确将向上结算**（`turnWillSettleUpward`，与 `settlement.ts` 严格对偶）的成员本轮已吐出非空无工具 `assistant/message` 之后、`turn/end` 之前、且其后尚未向直属上级确认发出显式 direct `report` 时，宿主在消费该消息的 `pre-step` 注入一行双语运行时事实提醒（`team-delivery-boundary`，登记为 `visibleInChat: false` 的 silent ambient notice）：
@@ -210,20 +210,24 @@ createdAt: "2026-11-22T01:42:00+08:00"
    - 在任何分层组织中，主管自身的角色定义（`title / summary / duty`）就是其所属部门对外的职责接口，理应由用户或组织设计者写清（覆盖其整个子树的对外业务域），而不是由平台越权做“后代职能冒泡兜底”。
    - **实证归因（`Commit0 Jinja v2 50M Arm D`）**：当多层实验出现 L1 囤积、L2 窄派、L3 零写闲置时，应优先核查是否因上级或中层角色卡沿用了叶子级窄职责（未覆盖子树职能，或兄弟部门职责边界重叠），这属于角色定义不恰当，**禁止以破坏 1 跳封装的方式在插件侧打补丁**。
 
-### 2.9 联邦多根架构的解耦汇合与尺度自适应长尾早释（`v7.4` / `v7.5`）
+### 2.9 联邦多根架构的纯异步宿主内核、解耦汇合与长尾早释（`v7.4` → `v0.7.0-rc.2`）
 
-为解决长短任务混跑与突发长尾阻塞常规批汇合屏障的问题，联邦运行时在保持“汇合口径唯一”与“中层安全守门”前提下，落地两层解耦机制（详见 [`FEDERATION-IRON-LAWS.md`](./FEDERATION-IRON-LAWS.md) 铁律二与 [`FEDERATION-COLLABORATION-THEORY.md`](./FEDERATION-COLLABORATION-THEORY.md) 公式 8 与决策 10）：
+为彻底脱离同步阻塞等待并解决长短任务混跑、突发长尾、中层假日报与多态活跃感知问题，联邦运行时落地纯异步宿主控制面内核（详见 [`FEDERATION-IRON-LAWS.md`](./FEDERATION-IRON-LAWS.md) 铁律二与 [`FEDERATION-COLLABORATION-THEORY.md`](./FEDERATION-COLLABORATION-THEORY.md) 公式 8 与决策 10）：
 
-1. **事前已知解耦（显式独立边 `independent: true` + `wait_agent` 三模式）**：
-   - `send_message`（`assign` / `handoff`）新增可选布尔参数 `independent?: boolean`（默认 `false`），同级 `handoff` 自动继承原边标记，并在 `directReportsLoad` 中投影 `independentDelegations`；
-   - 定义普通屏障边 `isBarrierEdge(e) = !e.independent`：当父席名下普通屏障边归零时，即使仍有独立边在途，宿主也立即释放已缓冲的快批汇报（`barrier_settled` / 异步唤醒）；仅关闭独立边的结算直接唤醒父席，绝不卡进普通屏障缓冲；
-   - `wait_agent` 支持 `mode: "barrier" | "any" | "all"`（默认 `"barrier"` 等待普通屏障边清零，若当前仅剩独立边则等待独立边结案绝不空返；`"any"` 任一汇报到达即返回 `partial_settled`；`"all"` 等待含独立边在内的全部开放委派结案且忽略长尾早释）。
-2. **事前未知突发长尾（尺度自适应长尾早释守卫）**：
-   - 当开放普通屏障边下已有 $k \ge 1$ 份快报入缓冲、首份快报自派单至结单的实测耗时为 $d_1$ 时，宿主按尺度自适应公式自动计时：
+1. **纯异步派单 + 宿主独立缓冲箱（`stagedReports`）+ 显式独立边（`independent: true`）**：
+   - 联邦席位默认**不再暴露 `wait_agent`**（仅当席位拥有原生私有子智能体时为私有子智能体保留）；主管派完即结束本轮进入空闲，由宿主接管汇合与唤醒；
+   - `send_message`（`assign` / `handoff`）支持可选 `independent?: boolean`（默认 `false`），同级 `handoff` 自动继承原边标记，并在 `directReportsLoad` 中投影 `independentDelegations`；
+   - 定义普通屏障边 `isBarrierEdge(e) = !e.independent`：先完工的普通屏障汇报持久化存入 `delegations-<hash>.json` 中的宿主独立缓冲箱 `stagedReports`（与会话 `inbox.nextStep` 彻底解耦，中途插问或人类私聊零抽干）；当父席名下普通屏障边归零时，即使仍有独立边在途，宿主也立即将 `stagedReports` 打包为单条幂等 `followup` 唤醒父席；仅关闭独立边的结算直接唤醒父席，绝不卡进普通屏障缓冲。
+2. **有限次新交付尺度自适应长尾早释**：
+   - 当开放普通屏障边下已有 $k \ge 1$ 份快报入箱、首份快报自派单至结单的实测耗时为 $d_1$ 时，宿主按尺度自适应公式自动计时：
      $$W(k, d_1) = \text{clamp}\!\Big(\min\!\big(B / k,\; \alpha \cdot d_1\big),\; W_{\min},\; W_{\max}\Big)$$
-     生产默认参数 $B = 180\text{s},\; \alpha = 2,\; W_{\min} = 30\text{s},\; W_{\max} = 180\text{s}$。即使模型未传 `independent: true` 且仅 1 份快活先完（$k=1$），20s 级短活也能在 ~40–50s 自动早释，而 80s–300s 级大工程自然拉宽至 167–180s 保持零误早醒；
-   - 触发前立即删除当前 `bufferedWave` 计时器（单波次严格至多触发 1 次 `straggler_checkpoint` / `team-fan-in-ready`，无新完工绝不重复骚扰）；
-   - 中层主管的 `hasOpenChildren`、`ReportGuard` 与 `turnWillSettleUpward` 始终按全部开放子边（屏障边 + 独立边）守门，绝不允许中层在仍有子席运行时提前向上级谎报完工。
+     生产默认参数 $B = 180\text{s},\; \alpha = 2,\; W_{\min} = 30\text{s},\; W_{\max} = 180\text{s}$。短活在 ~40–50s 自动早释，大工程自然拉宽至 167–180s 保持零误早醒；
+   - **仅当有新的下属完工入箱**且仍有慢兄弟未结时才允许早醒，每波上限 `maxWakes = 3` 次（无新交付绝不按闹钟空醒）。
+3. **跨回合定时义务、后台/私有子代理活跃态、1 跳两级简报与整队急停闭环**：
+   - **跨回合定时义务（`pendingSchedules`）**：中层可上报定时任务在 `hasOpenChildren` 时挂入持久化 `pendingSchedules`，待子结果收齐后汇报真实汇总，杜绝“已派发”假日报；
+   - **一等活跃态与中层守门**：`hasOpenChildren`、`ReportGuard`、`turnWillSettleUpward` 与 `activity()`/`busySessionIds` 同步纳入全部开放子边（屏障边 + 独立边）、DSH 标准 `ctx.jobs` 后台命令（按 `owner` 严格隔离）以及运行中的原生私有子智能体；
+   - **两级简报严格 1 跳可见**：团队总纲（`Charter`）严格仅对 `L1 + L2`（总队长及其直属主管）1 跳可见（总队长独占写权，由 `L2` 主管消化翻译后写入小组简报），小组简报（`Brief`）保持严格 1 跳可见（仅主管与直属下级可见），避免跨层噪音与双头口径打架；
+   - **局部改组锁与整队急停**：改组锁由全队锁细化为按受影响席位/邻域的局部锁，支持原地换角、归档恢复（`unarchiveTeam`）与手工任务板一键派单（`dispatchTask`）；整队急停（`interruptTeam`）同步推进 `interruptEpoch`、先 `jobs.wait` 后 `jobs.kill` 消除幽灵复醒、排空在途投递并清零全层未结边与缓冲箱。
 
 ### 2.10 同代前缀不可变与零点击角色/记忆热演化（`v7.5`）
 

@@ -4,6 +4,7 @@ import { activeRuns, available, board, federatedTeam, list, mobileBrief, nativeT
 import { bind, clip, info, words, type Caps, type Model } from './protocol.js'
 import { BRIEF_UNIT_LIMIT, countBriefUnits } from '../../shared/brief-length.js'
 
+// DSH Go's accordion component enforces an 8-item protocol cap; teams beyond 8 render in `remainingTeams` list.
 export const directoryTeams = (runtime: TeamRuntime) => activeRuns(runtime).slice(0, 8)
   .map(({ run, snapshot }) => snapshot ? federatedTeam(snapshot) : nativeTeam(runtime, run.runId))
 
@@ -56,7 +57,11 @@ export async function directoryView(runtime: TeamRuntime, { locale, components }
     const text = brief?.text ?? ''
     const field = 'data.' + key + '.text'
     const args = { runId, ...brief?.args, shownVersion: bind(key + '.version') }
-    const fields = seatActions(team, teams.length, locale)
+    const running = team.seats.some(s => available(s) && runtime.native.isSeatRunning(s.currentSessionId))
+    const fields: Model[] = [
+      ...(running ? [{ type: 'actions', items: [{ label: t('停止全队', 'Stop team'), icon: 'stop', action: { id: 'stop-team', args: { runId } } }] }] : []),
+      ...seatActions(team, teams.length, locale),
+    ]
     if (brief && !brief.webOnly && components.includes('form') && components.includes('textField') &&
       fitsBrief(text, teams.length, brief.unitLimit) && bytes({ ...args, shownVersion: brief.version, values: { [field]: text } }) <= 4096) {
       fields.push({ type: 'form', submit: { id: 'save', args }, submitLabel: t('保存简报', 'Save brief'),

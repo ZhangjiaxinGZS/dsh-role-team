@@ -98,6 +98,7 @@ function team(): Detail {
     generations: [],
     busySeatIds: [],
     pendingApprovalSeatIds: [],
+    activeDelegations: [],
     undoableOperationIds: [],
     capabilities: { schedules: true },
   }
@@ -878,6 +879,22 @@ describe('live member tree', () => {
     mobileCtx.unmount()
   })
 
+  it('exposes a unified seat actions menu button on each expanded tree row and keeps it clickable while busy', async () => {
+    const busyDetail = team()
+    busyDetail.busySeatIds = ['worker']
+    const openContext = vi.fn()
+    setup({}, busyDetail, { target: 'chief', openContext })
+    fireEvent.click(button(l.orgTreeExpandMemberTree))
+    await screen.findByRole('list', { name: l.members })
+    const workerRow = row('worker')
+    const moreBtn = within(workerRow).getByRole('button', { name: `${l.moreActions} · worker` })
+    fireEvent.click(moreBtn)
+    expect(openContext).toHaveBeenCalledTimes(1)
+    expect(openContext).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ seatId: 'worker' }))
+    // Must not trigger busy reorg error notice when opening seat actions (e.g. to stop current turn).
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
   it('opens on hover, selects a member and closes when the pointer leaves', async () => {
     const { select, call } = setup({}, team(), {})
     const trigger = button(l.orgTreeExpandMemberTree)
@@ -1083,7 +1100,7 @@ describe('live member tree', () => {
       ),
     )
   })
-  it('disables edits while busy but still allows chat selection and reading attachment previews', async () => {
+  it('blocks structural edits on busy seats while allowing idle seat edits, chat selection and reading attachment previews', async () => {
     const d = team()
     d.busySeatIds = ['worker']
     Object.assign(d.schedules[0], {
@@ -1114,25 +1131,30 @@ describe('live member tree', () => {
     ])
       expect(screen.getByRole('tooltip').textContent).toContain(text)
     expect(screen.queryByText(l.liveTreeBusyNotice)).toBeNull()
+    // Removing a busy seat via mobile menu is still blocked with a targeted busy notice.
     fireEvent.click(button(l.orgTreeMoreActions + ' · worker'))
+    fireEvent.click(within(screen.getByRole('group', { name: l.orgTreeMoreActions })).getByRole('button', { name: l.orgTreeRemove }))
     expect(screen.getByRole('alert').closest('.rt-live-overlay-notice')).toBeTruthy()
-    expect(screen.queryByText(l.orgTreeRename)).toBeNull()
     expect(call).toHaveBeenCalledTimes(1)
   })
-  it('shows a timed busy notice only for edit attempts and restarts it on each attempt', async () => {
+  it('shows a timed busy notice only for locally blocked busy seats while allowing idle seats to add and rename', async () => {
     const d = team()
     d.pendingApprovalSeatIds = ['chief']
     const { call, select } = await liveTree(d, false)
-    const worker = button('worker'), schedule = button('daily')
+    const chief = button('chief'), schedule = button('daily')
     const notice = () => document.querySelector('.rt-live-overlay-notice')?.textContent
     vi.useFakeTimers()
     try {
-      for (const action of [l.orgTreeAddChild, l.orgTreeRename, l.orgTreeRemove]) {
-        fireEvent.click(button(action + ' · worker'))
-        expect(notice()).toBe(l.orgTreeBusyBanner.replace('{names}', 'chief'))
-        expect(screen.queryByRole('textbox')).toBeNull()
-        act(() => vi.advanceTimersByTime(1000))
-      }
+      // Keep pointer inside the tree so closing the inline rename picker doesn't auto-collapse the panel.
+      fireEvent.mouseEnter(chief.closest('.rt-live-tree')!)
+      // Idle seat (worker) can still open add-child and inline rename even while chief is awaiting approval.
+      fireEvent.click(button(l.orgTreeAddChild + ' · worker'))
+      expect(notice()).toBeUndefined()
+      fireEvent.click(button(l.orgTreeRename + ' · worker'))
+      expect(within(row('worker')).getByRole('textbox', { name: l.orgTreeRename })).toBeTruthy()
+      fireEvent.keyDown(within(row('worker')).getByRole('textbox', { name: l.orgTreeRename }), { key: 'Escape' })
+
+      // Moving a schedule owned by busy chief is locally blocked with timed notice.
       fireEvent.click(schedule)
       expect(notice()).toBe(l.orgTreeBusyBanner.replace('{names}', 'chief'))
       expect(screen.queryByRole('combobox')).toBeNull()
@@ -1140,7 +1162,9 @@ describe('live member tree', () => {
       expect(notice()).toBe(l.orgTreeBusyBanner.replace('{names}', 'chief'))
       act(() => vi.advanceTimersByTime(1))
       expect(notice()).toBeUndefined()
-      for (const source of [worker, schedule]) {
+
+      // Dragging busy chief or chief's schedule is blocked with timed notice.
+      for (const source of [chief, schedule]) {
         pointer(source, 'pointerdown', 10)
         pointer(window, 'pointermove', 15)
         expect(notice()).toBeUndefined()
@@ -1160,6 +1184,95 @@ describe('live member tree', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('jumps directly to the first pending-approval seat from the top badge and displays per-row live delegation status', async () => {
+    const d = team()
+    d.pendingApprovalSeatIds = ['worker']
+    d.activeDelegations = [
+      {
+        delegationId: 'del-1',
+        fromSeatId: 'manager',
+        toSeatId: 'worker',
+        summary: 'Patch auth handler',
+        startedAt: new Date(Date.now() - 120_000).toISOString(),
+        independent: false,
+        scopes: ['src/auth.ts'],
+        settledBuffered: false,
+        waitingUser: true,
+      },
+      {
+        delegationId: 'del-2',
+        fromSeatId: 'manager',
+        toSeatId: 'peer',
+        summary: 'Draft changelog',
+        startedAt: new Date(Date.now() - 60_000).toISOString(),
+        independent: false,
+        scopes: [],
+        settledBuffered: true,
+        waitingUser: false,
+      },
+    ]
+    const { select } = setup({}, d, {
+      target: 'chief',
+      activeDelegations: d.activeDelegations,
+      pendingApprovalSeatIds: d.pendingApprovalSeatIds,
+    })
+
+    // Top bar approval jump button directly selects the seat awaiting approval.
+    const jumpBtn = screen.getByRole('button', { name: new RegExp(l.liveTreeApprovalCount.replace('{n}', '1')) })
+    fireEvent.click(jumpBtn)
+    expect(select).toHaveBeenCalledWith('worker')
+
+    // Expanded tree shows per-row live status badges (Needs you ->, Delivered · waiting, Waiting 1/2).
+    fireEvent.click(button(l.orgTreeExpandMemberTree))
+    await screen.findByRole('list', { name: l.members })
+    expect(within(row('manager')).getByText(l.liveTreeStatusWaitingReports.replace('{done}', '1').replace('{total}', '2'))).toBeTruthy()
+    expect(within(row('peer')).getByText(l.liveTreeStatusBuffered)).toBeTruthy()
+    const rowJump = within(row('worker')).getByRole('button', { name: l.liveTreeStatusApprovalJump })
+    select.mockClear()
+    fireEvent.click(rowJump)
+    expect(select).toHaveBeenCalledWith('worker')
+  })
+
+  it('supports in-place role swap with preview notice and commits updated roleId while blocking busy seat role swap', async () => {
+    const d = team()
+    d.busySeatIds = ['peer']
+    const roles = [
+      { id: 'coder', name: 'Coder', revision: 1 },
+      { id: 'reviewer', name: 'Reviewer', revision: 1 },
+    ]
+    const { call } = setup({ roles }, d, { target: 'chief', roles })
+    fireEvent.click(button(l.orgTreeExpandMemberTree))
+    await screen.findByRole('list', { name: l.members })
+
+    // Busy seat cannot swap role.
+    fireEvent.click(button(l.orgTreeChangeRole + ' · peer'))
+    expect(screen.getByRole('alert').textContent).toContain('peer')
+
+    // Idle seat can swap role in place even while peer is busy.
+    fireEvent.click(button(l.orgTreeChangeRole + ' · worker'))
+    const picker = within(screen.getByRole('group', { name: l.orgTreeChangeRole }))
+    fireEvent.click(picker.getByRole('button', { name: /Reviewer/ }))
+    expect(
+      screen.getByText(
+        l.liveTreeRoleChangedNotice
+          .replace('{name}', 'worker')
+          .replace('{from}', l.temporarySeat)
+          .replace('{to}', 'Reviewer'),
+      ),
+    ).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: l.liveTreeDraftConfirm }))
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        'commitTeamReorg',
+        expect.objectContaining({
+          draft: expect.objectContaining({
+            seats: expect.arrayContaining([expect.objectContaining({ seatId: 'worker', roleId: 'reviewer' })]),
+          }),
+        }),
+      ),
+    )
   })
 
 })
@@ -2057,8 +2170,8 @@ it('offers direct desktop actions with draft-only removal and keeps touch reorga
   const desktop = await liveTree(team(), false)
   const menu = () => within(screen.getByRole('group', { name: l.orgTreeMoreActions }))
   const icons = (id: string) => within(row(id).querySelector<HTMLElement>('.rt-live-actions')!).getAllByRole('button')
-  expect(icons('chief').map(b => b.title)).toEqual([l.orgTreeAddChild, l.orgTreeRename])
-  expect(icons('worker').map(b => b.title)).toEqual([l.orgTreeAddChild, l.orgTreeRename, l.orgTreeRemove])
+  expect(icons('chief').map(b => b.title)).toEqual([l.orgTreeAddChild, l.orgTreeRename, l.orgTreeChangeRole])
+  expect(icons('worker').map(b => b.title)).toEqual([l.orgTreeAddChild, l.orgTreeRename, l.orgTreeChangeRole, l.orgTreeRemove])
   expect(screen.queryByRole('button', { name: new RegExp(l.orgTreeMoreActions) })).toBeNull()
   for (const icon of icons('worker')) expect(icon.querySelector('svg[width="14"][height="14"]')).toBeTruthy()
   const rename = button(l.orgTreeRename + ' · worker')

@@ -301,7 +301,7 @@ it('shows the DFS roster, selected seat and live activity before opening the tre
     snapshot.set(manager, { ...running, pendingInteraction: { sessionId: manager, key: 'a1', kind: 'approval' } })
     for (const notify of [...listeners]) notify()
   })
-  expect(within(trigger).getByText('1 pending')).toBeTruthy()
+  expect(within(nav).getByText('1 pending')).toBeTruthy()
   expect(pills[1].querySelector('[data-status=seatApproval]')).toBeTruthy()
   expect(managerRow.querySelector('[data-status=seatApproval]')).toBeTruthy()
   fireEvent.click(pills[2])
@@ -919,4 +919,176 @@ it('shows Stop team in the team list overflow menu only for active running teams
   fireEvent.click(within(confirmDialog).getByRole('button', { name: en.ui.stopTeam }))
   await waitFor(() => expect(screen.queryByRole('dialog', { name: en.ui.stopTeamConfirmTitle })).toBeNull())
   expect(f.call).toHaveBeenCalledWith('interruptTeam', { runId: 'org-running' })
+})
+
+it('opens per-seat actions directly from an expanded member tree row and groups mobile overflow menu sections clearly', async () => {
+  const f = fixture()
+  f.mount(<Workbench roles={roles} onCoachSeat={vi.fn()} />)
+  const tree = await openMemberTree()
+  const devMore = tree.getByRole('button', { name: `${en.ui.moreActions} · Dev` })
+  fireEvent.click(devMore)
+  const desktopMenu = within(screen.getByRole('menu'))
+  expect(desktopMenu.getByRole('menuitem', { name: en.ui.coachInLibrary })).toBeTruthy()
+  expect(desktopMenu.getByRole('menuitem', { name: en.ui.interruptSeat })).toBeTruthy()
+  expect(desktopMenu.getByRole('menuitem', { name: en.ui.resetSession })).toBeTruthy()
+
+  cleanup()
+  const m = fixture()
+  m.mount(<Workbench roles={roles} mobile />)
+  fireEvent.click(await screen.findByRole('button', { name: en.ui.moreActions }))
+  const mobileMenu = screen.getByRole('menu')
+  const labels = Array.from(mobileMenu.querySelectorAll('.rt-menu-group-label')).map(el => el.textContent)
+  expect(labels).toEqual([
+    `${en.ui.mobileMenuMemberGroup} · Director`,
+    en.ui.mobileMenuTeamGroup,
+    en.ui.mobileMenuViewGroup,
+  ])
+  expect(within(mobileMenu).getByRole('menuitem', { name: en.ui.boardSettings })).toBeTruthy()
+  expect(within(mobileMenu).getByRole('menuitem', { name: en.ui.library })).toBeTruthy()
+})
+
+it('shows lightweight background delegation bar on idle leader, suppresses false completion unread dot, and supports one-click unarchive', async () => {
+  const f = fixture()
+  const activeRun = {
+    ...f.team.run,
+    runId: 'org-async',
+    title: 'Async Team',
+    status: 'active' as const,
+    activeDelegationCount: 2,
+    pendingApprovalCount: 0,
+  }
+  const archivedRun = {
+    ...f.team.run,
+    runId: 'org-arch',
+    title: 'Old Team',
+    status: 'archived' as const,
+  }
+  const activeDelegations = [
+    {
+      delegationId: 'd1',
+      fromSeatId: 'Director',
+      toSeatId: 'Manager',
+      summary: 'Review backend API',
+      startedAt: new Date(Date.now() - 30_000).toISOString(),
+      independent: false,
+      scopes: [],
+      settledBuffered: true,
+      waitingUser: false,
+    },
+    {
+      delegationId: 'd2',
+      fromSeatId: 'Director',
+      toSeatId: 'Dev',
+      summary: 'Build UI bar',
+      startedAt: new Date(Date.now() - 20_000).toISOString(),
+      independent: false,
+      scopes: [],
+      settledBuffered: false,
+      waitingUser: false,
+    },
+  ]
+  // Leader finished its own turn (completionUnread: true) while delegations are still open in background!
+  const statusMap = new Map([
+    ['rt-root-Director', { running: false, completionUnread: true }],
+    ['rt-root-Manager', { running: false, completionUnread: false }],
+    ['rt-root-Dev', { running: false, completionUnread: false }],
+  ])
+  f.ui.sessionStatus = {
+    subscribe: () => () => {},
+    getSnapshot: () => statusMap,
+  } as unknown as Ui['sessionStatus']
+  const origCall = f.call.getMockImplementation()!
+  f.call.mockImplementation((async (method: string, input: any) => {
+    if (method === 'listTeams') return [activeRun, archivedRun]
+    if (method === 'getTeam') return { ...f.team, run: input.runId === 'org-arch' ? archivedRun : activeRun }
+    if (method === 'getFederatedTeam') {
+      const base = await origCall(method, input)
+      return { ...base, activeDelegations }
+    }
+    if (method === 'unarchiveTeam') return { runId: input.runId, status: 'active' }
+    return origCall(method, input)
+  }) as typeof origCall)
+  rememberNavigation('team', 'org-async')
+  f.mount(<Workbench roles={roles} />)
+
+  // Team list row must suppress false completionUnread and show seatDelegated instead.
+  await screen.findByText('Async Team')
+  const asyncRowBtn = document.querySelector<HTMLButtonElement>('.rt-team-select[title="Async Team"]')!
+  expect(asyncRowBtn.querySelector('.rt-activity-label')?.getAttribute('data-unread')).toBeNull()
+  expect(asyncRowBtn.querySelector('.rt-seat-dot')?.getAttribute('data-status')).toBe('seatDelegated')
+
+  // Leader pane shows lightweight background progress bar with clickable member chips.
+  const bar = await screen.findByRole('status')
+  expect(bar.textContent).toContain(en.ui.asyncProgressPrefix)
+  expect(bar.textContent).toContain('1/2')
+  fireEvent.click(within(bar).getByRole('button', { name: 'Dev' }))
+  expect(document.querySelector('.rt-live-pill[data-seat="Dev"]')?.getAttribute('aria-pressed')).toBe('true')
+
+  // Archived team overflow menu exposes Unarchive team and invokes unarchiveTeam({ runId }).
+  fireEvent.click(screen.getByRole('button', { name: `${en.ui.moreActions} · Old Team` }))
+  fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: en.ui.unarchiveTeam }))
+  await waitFor(() => expect(f.call).toHaveBeenCalledWith('unarchiveTeam', { runId: 'org-arch' }))
+
+  // Opening an archived team also shows the read-only banner with a one-click Unarchive button.
+  f.call.mockClear()
+  const oldRowBtn = document.querySelector<HTMLButtonElement>('.rt-team-select[title="Old Team"]')!
+  expect(oldRowBtn).not.toBeNull()
+  fireEvent.click(oldRowBtn)
+  const banner = await screen.findByText(en.ui.archivedReadOnlyBanner)
+  fireEvent.click(within(banner.closest('.rt-archived-banner')!).getByRole('button', { name: en.ui.unarchiveTeam }))
+  await waitFor(() => expect(f.call).toHaveBeenCalledWith('unarchiveTeam', { runId: 'org-arch' }))
+})
+
+it('shows seatWorking spinner in top member bar, running badge, expanded tree row, and team row when a seat runs host-reported subwork while sessionStatus.running is false', async () => {
+  const f = fixture()
+  const busyRun = {
+    ...f.team.run,
+    runId: 'org-subwork',
+    title: 'SEO Team',
+    busySessionIds: ['rt-root-Dev'],
+  }
+  const statusMap = new Map([
+    ['rt-root-Director', { running: false, completionUnread: true }],
+    ['rt-root-Manager', { running: false, completionUnread: false }],
+    ['rt-root-Dev', { running: false, completionUnread: false }],
+  ])
+  f.ui.sessionStatus = {
+    subscribe: () => () => {},
+    getSnapshot: () => statusMap,
+  } as unknown as Ui['sessionStatus']
+  const origCall = f.call.getMockImplementation()!
+  f.call.mockImplementation((async (method: string, input: any) => {
+    if (method === 'listTeams') return [busyRun]
+    if (method === 'getTeam') return { ...f.team, run: busyRun }
+    if (method === 'getFederatedTeam') {
+      const base = (await origCall(method, input)) as Record<string, any>
+      return { ...base, run: { ...base.run, runId: 'org-subwork' }, meta: busyRun, busySeatIds: ['Dev'] }
+    }
+    return origCall(method, input)
+  }) as typeof origCall)
+  rememberNavigation('team', 'org-subwork')
+  f.mount(<Workbench roles={roles} />)
+
+  // 1. Left team list row spins with seatWorking and suppresses false unread white dot.
+  await screen.findByText('SEO Team')
+  const teamRowBtn = document.querySelector<HTMLButtonElement>('.rt-team-select[title="SEO Team"]')!
+  expect(teamRowBtn.querySelector('.rt-activity-label')?.getAttribute('data-unread')).toBeNull()
+  expect(teamRowBtn.querySelector('.rt-seat-dot')?.getAttribute('data-status')).toBe('seatWorking')
+
+  // 2. Top member strip pill for Dev spins (seatWorking) and running badge counts Dev (1 running).
+  const nav = await screen.findByRole('navigation', { name: en.ui.members })
+  await waitFor(() => {
+    const devPillDot = nav.querySelector('.rt-live-pill[data-seat="Dev"] .rt-seat-dot')
+    expect(devPillDot?.getAttribute('data-status')).toBe('seatWorking')
+  })
+  const managerPillDot = nav.querySelector('.rt-live-pill[data-seat="Manager"] .rt-seat-dot')
+  expect(managerPillDot?.getAttribute('data-status')).toBe('seatIdle')
+  const runningBadge = within(nav).getByText(en.ui.liveTreeRunningCount.replace('{n}', '1'))
+  expect(runningBadge.querySelector('.rt-seat-dot')?.getAttribute('data-status')).toBe('seatWorking')
+
+  // 3. Expanding the member tree shows Dev's row dot as seatWorking and row status as Working.
+  const panel = await openMemberTree()
+  const devRow = panel.getByRole('list', { name: en.ui.members }).querySelector('li[data-seat="Dev"]')!
+  expect(devRow.querySelector('.rt-live-name .rt-seat-dot')?.getAttribute('data-status')).toBe('seatWorking')
+  expect(within(devRow as HTMLElement).getByText(en.ui.liveTreeStatusWorking)).toBeTruthy()
 })

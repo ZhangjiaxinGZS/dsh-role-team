@@ -53,11 +53,11 @@ export function observeCompletions(store: StatusStore) {
   })
 }
 
-function activity(store: StatusStore | undefined, id: string) {
+function activity(store: StatusStore | undefined, id: string, extraWorkingIds?: ReadonlySet<string>) {
   const key = id as SessionId
   const value = store?.getSnapshot().get(key)
   if (value?.pendingInteraction?.kind === 'approval') return 'seatApproval'
-  if (value?.running) return 'seatWorking'
+  if (value?.running || extraWorkingIds?.has(id)) return 'seatWorking'
   if (store && value?.completionUnread && !read.get(store)?.has(key)) return 'seatUnread'
   return 'seatIdle'
 }
@@ -65,33 +65,48 @@ function activity(store: StatusStore | undefined, id: string) {
 const emptySubscribe = () => () => {}
 const emptySnapshot = () => undefined
 
-export function useActivitySummary(ids: readonly string[]) {
+export function useActivitySummary(ids: readonly string[], extraWorkingIds?: ReadonlySet<string>) {
   const { sessionStatus } = useUi()
   const store = ids.length ? sessionStatus : undefined
   const snapshot = useSyncExternalStore(store?.subscribe ?? emptySubscribe, store?.getSnapshot ?? emptySnapshot)
-  let working = 0, approval = 0
+  const workingIds: string[] = []
+  const approvalIds: string[] = []
   for (const id of ids) {
     const status = snapshot?.get(id as SessionId)
-    if (status?.pendingInteraction?.kind === 'approval') approval++
-    else if (status?.running) working++
+    if (status?.pendingInteraction?.kind === 'approval') approvalIds.push(id)
+    else if (status?.running || extraWorkingIds?.has(id)) workingIds.push(id)
   }
-  return { working, approval }
+  return { working: workingIds.length, approval: approvalIds.length, workingIds, approvalIds }
 }
 
-export function useActivity(ids: readonly string[], leader: string, aggregate: boolean) {
+export type SeatActivityState = 'seatApproval' | 'seatWorking' | 'seatDelegated' | 'seatUnread' | 'seatIdle'
+
+export function useActivity(
+  ids: readonly string[],
+  leader: string,
+  aggregate: boolean,
+  options?: { hasActiveDelegations?: boolean; pendingApproval?: boolean; extraWorkingIds?: ReadonlySet<string> },
+): SeatActivityState {
   const { sessionStatus: store } = useUi()
+  const hasActiveDelegations = !!options?.hasActiveDelegations
+  const pendingApproval = !!options?.pendingApproval
+  const extraWorkingIds = options?.extraWorkingIds
   return useSyncExternalStore(listener => {
     views.add(listener)
     const stop = store?.subscribe(listener)
     return () => { views.delete(listener); stop?.() }
   }, () => {
-    let result: ReturnType<typeof activity> = 'seatIdle'
+    if (pendingApproval) return 'seatApproval'
+    let result: SeatActivityState = 'seatIdle'
     for (const id of ids) {
-      const state = activity(store, id)
+      const state = activity(store, id, extraWorkingIds)
       if (state === 'seatApproval') return state
       if (state === 'seatWorking') result = state
-      if (state === 'seatUnread' && result === 'seatIdle' && (!aggregate || id === leader)) result = state
+      if (state === 'seatUnread' && result === 'seatIdle' && !hasActiveDelegations && (!aggregate || id === leader)) {
+        result = state
+      }
     }
+    if (result === 'seatIdle' && hasActiveDelegations) return 'seatDelegated'
     return result
   })
 }

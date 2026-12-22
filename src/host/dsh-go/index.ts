@@ -51,25 +51,41 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
     const children: Model[] = Array.from({ length: Math.min(12, pageCount) }, (_, page) => list(memberPage(page)))
     children.push(info(bind('memberNote')))
     if (team.run.status !== 'active') return children
+    const activeSeats = team.seats.filter(available)
+    const hasRunning = activeSeats.some(s => runtime.native.isSeatRunning(s.currentSessionId))
+    if (hasRunning) {
+      children.push({
+        type: 'actions',
+        items: [{ label: t('停止全队', 'Stop team'), icon: 'stop', action: 'stop-team' }],
+      })
+    }
     const key = randomUUID()
-    const options = team.seats.filter(available).flatMap(s => {
+    const options = activeSeats.flatMap(s => {
       const name = clip(s.displayName, 25)
       return (s.parentSeatId || team.engine === 'federated-roots-v1' ? ['interrupt', 'reset'] : ['interrupt']).map(op => ({
+        seat: s,
+        op,
         label: (op === 'reset' ? t('重置', 'Reset') : t('打断', 'Stop')) + ' · ' + name,
         value: (team.topologyRevision === undefined ? '' : 'f:' + team.topologyRevision + ':') + [op, s.currentGeneration, s.seatId].join(':'),
       }))
     })
     children.push(info(t('点成员可 @ 提及。要打断当前回合或重置成员，请先选择操作，再确认。重置会新建会话。',
       'Tap a member to mention them. Select an operation, then confirm. Reset starts a new session.')))
-    let bytes = size(children)
-    for (let i = 0; i < options.length; i += 8) {
-      const group = { type: 'options', id: 'pick:' + key, options: options.slice(i, i + 8) }
-      bytes += size(group) + 1
-      if (children.length >= 26 || bytes > 26 * 1024) {
-        children.push(info(t('更多席位操作请在网页版进行。', 'More seat controls are available on the web.')))
-        break
+    if (options.length <= 8) {
+      if (options.length) {
+        children.push({ type: 'options', id: 'pick:' + key, options: options.map(({ label, value }) => ({ label, value })) })
       }
-      children.push(group)
+    } else {
+      // Compact scrollable list avoids flat 26-block overflow on large multi-layer teams.
+      const rows = options.slice(0, 50).map(({ seat: s, op, value }) => ({
+        title: clip(s.displayName, 32),
+        trailing: op === 'reset' ? t('重置', 'Reset') : t('打断', 'Stop'),
+        action: { id: 'pick:' + key, args: { value } },
+      }))
+      children.push({ type: 'list', items: rows })
+      if (options.length > 50) {
+        children.push(info(t('更多席位操作请在网页版进行。', 'More seat controls are available on the web.')))
+      }
     }
     children.push({ type: 'confirm', id: 'confirm:' + key, confirmLabel: t('执行所选操作', 'Apply'), cancelLabel: t('取消', 'Cancel') })
     return children
@@ -208,6 +224,28 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
     return [{ toast: t('简报已保存。', 'Brief saved.') }, { refresh: panel }]
   }
   const openWeb = () => ({ type: 'open', page: 'web' })
+  const stopTeam = (panel: PanelId): Action => async (scope, { value, locale }) => {
+    const t = words(locale)
+    const parsed = z.object({ runId: z.string().min(1).optional() }).safeParse(value)
+    const runId = parsed.success ? parsed.data.runId : undefined
+    const team = actionTeam(panel, scope, runId)
+    if (!team || team.run.status !== 'active') return { toast: empty(locale) }
+    try {
+      const result = team.engine === 'federated-roots-v1' && runtime.federation?.interruptTeam
+        ? await runtime.federation.interruptTeam(team.run.runId)
+        : await runtime.interruptTeam(team.run.runId)
+      return [
+        {
+          toast: result.interruptedCount > 0
+            ? t(`已停止 ${result.interruptedCount} 个运行中席位。`, `Stopped ${result.interruptedCount} running seat(s).`)
+            : t('当前没有运行中的席位。', 'No running seats to stop.'),
+        },
+        { refresh: panel },
+      ]
+    } catch {
+      return { toast: t('停止全队失败，请稍后重试。', 'Failed to stop team. Try again.') }
+    }
+  }
 
   ctx.dshGo.panel('workbench', {
     data: data('workbench'),
@@ -246,12 +284,13 @@ function registerDshGo(ctx: Context, runtime: TeamRuntime) {
         return { insert: mentionInsert(team, seat, candidates, scope.sessionId) }
       },
       'open-web': openWeb,
+      'stop-team': stopTeam('workbench'),
       save: saveBrief('workbench'),
     },
   })
 
   ctx.dshGo.panel('overview', {
     data: data('overview'), view: (_scope, caps) => directoryView(runtime, caps),
-    actions: { 'open-web': openWeb, save: saveBrief('overview') },
+    actions: { 'open-web': openWeb, 'stop-team': stopTeam('overview'), save: saveBrief('overview') },
   })
 }

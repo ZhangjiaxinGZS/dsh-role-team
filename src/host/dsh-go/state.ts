@@ -93,7 +93,8 @@ export async function mobileBrief(runtime: TeamRuntime, team: Team) {
     }
   }
   const charter = await runtime.federation!.readCharter(runId)
-  if (isTwoLevelFederated(team)) {
+  const hasDirectReports = team.seats.some(s => available(s) && s.seatId !== leaderSeatId && s.parentSeatId === leaderSeatId)
+  if (hasDirectReports) {
     const args = {
       target: 'charter' as const,
       topologyRevision: team.topologyRevision,
@@ -266,12 +267,27 @@ export function overview(runtime: TeamRuntime, locale: string) {
   const t = words(locale)
   const runs = activeRuns(runtime)
   const seats = runtime.index.seats.list().filter(available)
+  const gateway = runtime.native.ctx.get('typertGateway')
+  const pendingApprovalSessions = new Set(
+    (gateway?.getPendingRemoteEvents() ?? [])
+      .filter(e => e.event === 'approval/request')
+      .map(e => String(e.agentId)),
+  )
   const teams = runs.slice(0, 25).map(({ run, snapshot }) => {
     const roster = snapshot ? snapshot.seats.filter(available) : seats.filter(s => s.runId === run.runId)
-    const busy = roster.some(s => runtime.native.isSeatRunning(s.currentSessionId))
+    const approvalCount = roster.filter(s => pendingApprovalSessions.has(s.currentSessionId)).length
+    const busyCount = roster.filter(s => runtime.native.isSeatRunning(s.currentSessionId)).length
+    const statusLabel = approvalCount > 0 && busyCount > 0
+      ? t(`${approvalCount} 待批 · ${busyCount} 运行中`, `${approvalCount} approval · ${busyCount} busy`)
+      : approvalCount > 0
+        ? t(`${approvalCount} 待批`, `${approvalCount} approval`)
+        : busyCount > 0
+          ? t('运行中', 'busy')
+          : t('空闲', 'idle')
     return {
       title: clip(run.title, 60), subtitle: clip(basename(run.workspaceCwd), 32),
-      trailing: t(`${roster.length} 席 · ${busy ? '忙碌' : '空闲'}`, `${roster.length} seats · ${busy ? 'busy' : 'idle'}`)
+      trailing: t(`${roster.length} 席 · ${statusLabel}`, `${roster.length} seats · ${statusLabel}`),
+      ...(approvalCount > 0 ? { tone: 'warn' } : busyCount > 0 ? { tone: 'info' } : {}),
     }
   })
   const published = runtime.roles.publishedSummaries()

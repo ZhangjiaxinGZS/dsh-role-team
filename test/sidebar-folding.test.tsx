@@ -120,17 +120,61 @@ describe('sidebar team folding projections', () => {
     expect(leader?.completionFailed).toBe(false)
     expect(projectSessionStatuses(statuses, index)).toBe(projected)
 
-    // When the leader itself is unread/failed, preserve its own badges.
-    const leaderUnread: SessionStatusSnapshot = new Map<SessionId, SessionStatus>([
+    // While any member is still running, suppress intermediate false-completion unread dots on the leader
+    // (preserving completionFailed if the leader itself errored).
+    const leaderUnreadWhileBusy: SessionStatusSnapshot = new Map<SessionId, SessionStatus>([
       [sid('rt-root-leader'), { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: true }],
       [sid('rt-root-coder'), { running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
     ])
-    const projectedUnread = projectSessionStatuses(leaderUnread, index)
-    expect(projectedUnread.get(sid('rt-root-leader'))).toMatchObject({
+    const projectedUnreadWhileBusy = projectSessionStatuses(leaderUnreadWhileBusy, index)
+    expect(projectedUnreadWhileBusy.get(sid('rt-root-leader'))).toMatchObject({
       running: true,
-      completionUnread: true,
+      completionUnread: false,
       completionFailed: true,
     })
+
+    // Once all members are idle and no delegations remain, preserve the leader's true completionUnread white dot.
+    const leaderTrulyDone: SessionStatusSnapshot = new Map<SessionId, SessionStatus>([
+      [sid('rt-root-leader'), { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
+      [sid('rt-root-coder'), { running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+    ])
+    expect(projectSessionStatuses(leaderTrulyDone, index).get(sid('rt-root-leader'))).toMatchObject({
+      running: false,
+      completionUnread: true,
+    })
+
+    // Even when all sessions look idle, activeDelegationCount > 0 suppresses false completionUnread
+    // and keeps the team marked active; pendingApprovalCount > 0 bubbles up an approval interaction.
+    const asyncIndex = buildTeamFoldingSnapshot([
+      teamRun({ activeDelegationCount: 2, pendingApprovalCount: 1 }),
+    ])
+    const projectedAsync = projectSessionStatuses(leaderTrulyDone, asyncIndex)
+    expect(projectedAsync.get(sid('rt-root-leader'))).toMatchObject({
+      running: true,
+      completionUnread: false,
+      pendingInteraction: expect.objectContaining({ kind: 'approval' }),
+    })
+
+    // Host-reported busySessionIds (e.g. private subagents or background jobs running while root session is idle)
+    // must also keep the leader row projected as running: true and suppress false completionUnread.
+    const subworkIndex = buildTeamFoldingSnapshot([
+      teamRun({ busySessionIds: ['rt-root-coder'] }),
+    ])
+    expect(subworkIndex.leaderHasBusySubwork.has(sid('rt-root-leader'))).toBe(true)
+    expect(projectSessionStatuses(leaderTrulyDone, subworkIndex).get(sid('rt-root-leader'))).toMatchObject({
+      running: true,
+      completionUnread: false,
+    })
+    const idleList: SessionListState = {
+      phase: 'ready',
+      ids: [sid('rt-root-leader'), sid('rt-root-coder')],
+      byId: {
+        [sid('rt-root-leader')]: summary('rt-root-leader', { running: false }),
+        [sid('rt-root-coder')]: summary('rt-root-coder', { running: false }),
+      },
+      projectionsBySession: {},
+    }
+    expect(projectSessionList(idleList, subworkIndex).byId[sid('rt-root-leader')].running).toBe(true)
 
     // Member-only unread/failed with no running or pending interaction does not even mutate the map.
     const idleMemberUnread: SessionStatusSnapshot = new Map<SessionId, SessionStatus>([

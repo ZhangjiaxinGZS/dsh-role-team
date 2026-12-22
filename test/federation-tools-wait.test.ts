@@ -137,13 +137,13 @@ it('resolves the native visibility matrix after promotion, reparenting, demotion
       return agent
     }
     const [lead, manager, leaf] = await Promise.all(['lead', 'manager', 'a'].map(register))
-    const all = ['update_team_charter', 'update_scoped_brief', 'interrupt_agent', 'wait_agent']
+    const all = ['update_team_charter', 'update_scoped_brief', 'interrupt_agent']
     async function check(agent: Agent, expected: string[], active = true) {
       const offered = new Map(ToolStep.capture(ctx.tools, agent).declarations.map(t => [t.name, t]))
       expect(all.filter(name => offered.has(name))).toEqual(expected)
+      expect(offered.has('wait_agent')).toBe(false)
       for (const ordinary of ['send_message', 'list_agents', 'team_task_list', 'team_schedule_list'])
         expect(offered.has(ordinary)).toBe(active)
-      if (offered.has('wait_agent')) expect(offered.get('wait_agent')).not.toBe(nativeWait)
     }
     await check(lead, all)
     await check(manager, all.slice(1))
@@ -426,7 +426,7 @@ it('rejects upward notices and reports the durable transport decision without sa
   expect(result).not.toHaveProperty('deliveryEffect')
 })
 
-it('routes peers to followup and keeps parent and child messages on steer', async () => {
+it('routes peers and upward parent messages to followup while keeping downward child messages on steer', async () => {
   const { services, send } = fixture()
   await testScope(services, 'a').call('send_message', { agent: 'WorkerB', message: 'Peer question' })
   await testScope(services, 'a').call('send_message', { agent: 'WorkerB', message: 'Peer handoff', intent: 'handoff' })
@@ -434,7 +434,7 @@ it('routes peers to followup and keeps parent and child messages on steer', asyn
   await testScope(services, 'a').call('send_message', { agent: 'Manager', message: 'Upward report', intent: 'report' })
   await testScope(services).call('send_message', { agent: 'WorkerA', message: 'Assignment' })
   expect(send.mock.calls.map(([message]) => [message.toSeatId, message.mode])).toEqual([
-    ['b', 'followup'], ['b', 'followup'], ['manager', 'steer'], ['manager', 'steer'], ['a', 'steer'],
+    ['b', 'followup'], ['b', 'followup'], ['manager', 'followup'], ['manager', 'followup'], ['a', 'steer'],
   ])
 })
 

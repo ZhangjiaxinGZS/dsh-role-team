@@ -89,10 +89,14 @@ const ledger = (kind: string) => readFile(join(directory, kind + '-' + federatio
 it('buffers three reports durably and wakes the recipient once after all four children finish', async () => {
   const ids = ['a', 'b', 'c', 'd']
   for (const id of ids) await send('parent', id, 'assign-' + id)
-  for (const id of ids) await settle(id)
-  expect(parentModes()).toEqual(['inject', 'inject', 'inject', 'followup'])
-  expect((await ledger('settlements')).map((row: { deliveryMode: string }) => row.deliveryMode))
-    .toEqual(['inject', 'inject', 'inject', 'wake'])
+  for (const id of ['a', 'b', 'c']) await settle(id, 'completed', 'done-' + id)
+  expect(parentModes()).toEqual([])
+  expect((await ledger('delegations')).stagedReports).toHaveLength(3)
+  await settle('d', 'completed', 'done-d')
+  expect(parentModes()).toEqual(['followup'])
+  const packedText = JSON.stringify(deliveries.at(-1)!.message.content)
+  for (const id of ids) expect(packedText).toContain('done-' + id)
+  expect((await ledger('delegations')).stagedReports).toBeUndefined()
 })
 
 it('wakes immediately for an exception but buffers an explicit report while sibling work is open', async () => {
@@ -100,70 +104,91 @@ it('wakes immediately for an exception but buffers an explicit report while sibl
   expect(await settle('a', 'error')).toMatchObject({ deliveryMode: 'wake', urgent: true })
   expect(parentModes()).toEqual(['followup'])
   await send('b', 'parent', 'direct report', 'delivered', 'report')
-  expect(parentModes()).toEqual(['followup', 'inject'])
-  expect(await ledger('delegations')).toMatchObject({ edges: [{ id: 'assign-c' }] })
+  expect(parentModes()).toEqual(['followup'])
+  expect(await ledger('delegations')).toMatchObject({
+    edges: [{ id: 'assign-c' }],
+    stagedReports: [expect.objectContaining({ id: 'direct report', from: expect.objectContaining({ seatId: 'b' }) })],
+  })
 })
 
 it('transfers a quiet handoff across siblings and survives restart before the new owner reports', async () => {
   await send('parent', 'a', 'assign-a')
   await send('a', 'peer', 'handoff', 'please take over', 'handoff')
   expect(await settle('a', 'completed', 'please take over')).toMatchObject({
-    action: 'silent', deliveryMode: 'inject', transfer: { id: 'handoff', to: { seatId: 'peer' } },
+    action: 'silent', status: 'confirmed', transfer: { id: 'handoff', to: { seatId: 'peer' } },
   })
-  expect(parentModes()).toEqual(['inject'])
+  expect(parentModes()).toEqual([])
+  expect((await ledger('delegations')).stagedReports).toHaveLength(1)
   restart()
-  expect(await settle('peer')).toMatchObject({ deliveryMode: 'wake' })
-  expect(parentModes()).toEqual(['inject', 'followup'])
+  expect(await settle('peer', 'completed', 'peer finished')).toMatchObject({ status: 'confirmed' })
+  expect(parentModes()).toEqual(['followup'])
+  expect(JSON.stringify(deliveries.at(-1)!.message.content)).toContain('peer finished')
   expect(await ledger('delegations')).toMatchObject({ edges: [], closedIds: expect.arrayContaining(['assign-a', 'handoff']) })
+  expect((await ledger('delegations')).stagedReports).toBeUndefined()
 })
 
 it('releases already buffered work when a peer finishes before the sender closes its handoff', async () => {
   await send('parent', 'a', 'assign-a')
   await send('a', 'peer', 'handoff', 'please take over', 'handoff')
-  expect(await settle('peer')).toMatchObject({ deliveryMode: 'inject' })
-  expect(await settle('a', 'completed', 'please take over')).toMatchObject({ action: 'silent' })
+  expect(await settle('peer', 'completed', 'peer early')).toMatchObject({ status: 'confirmed' })
+  expect(parentModes()).toEqual([])
+  expect(await settle('a', 'completed', 'please take over')).toMatchObject({ action: 'silent', status: 'confirmed' })
   await settlement.flush()
-  expect(parentModes()).toEqual(['inject', 'inject', 'followup'])
+  expect(parentModes()).toEqual(['followup'])
+  expect(JSON.stringify(deliveries.at(-1)!.message.content)).toContain('peer early')
   expect(await ledger('delegations')).toMatchObject({ edges: [] })
+  expect((await ledger('delegations')).stagedReports).toBeUndefined()
 })
 
 it.each(['removed', 'reset'])('releases a buffered report once when the last child is %s', async change => {
   await send('parent', 'a', 'assign-a')
   await send('parent', 'b', 'assign-b')
-  expect(await settle('a')).toMatchObject({ deliveryMode: 'inject' })
+  expect(await settle('a', 'completed', 'a finished')).toMatchObject({ status: 'confirmed' })
+  expect(parentModes()).toEqual([])
+  expect((await ledger('delegations')).stagedReports).toHaveLength(1)
   const child = seats.find(row => row.seatId === 'b')!
   if (change === 'removed') child.status = 'archived'
   else child.currentGeneration++
   await settlement.reconcile(run.runId)
   await settlement.reconcile(run.runId)
-  expect(parentModes()).toEqual(['inject', 'followup'])
+  expect(parentModes()).toEqual(['followup'])
+  expect(JSON.stringify(deliveries.at(-1)!.message.content)).toContain('a finished')
+  expect((await ledger('delegations')).stagedReports).toBeUndefined()
 })
 
-it('replays a partially flushed buffer with its persisted mode after another child completes', async () => {
+it('replays a failed wave flush from host stagedReports after restart without losing or duplicating reports', async () => {
   await send('parent', 'a', 'assign-a')
   await send('parent', 'b', 'assign-b')
+  expect(await settle('a', 'completed', 'result-a')).toMatchObject({ status: 'confirmed' })
+  expect((await ledger('delegations')).stagedReports).toHaveLength(1)
   failedFlush = 'parent'
-  expect(await settle('a')).toMatchObject({ status: 'pending', deliveryMode: 'inject' })
-  restart()
-  expect(await settle('b')).toMatchObject({ status: 'confirmed', deliveryMode: 'wake' })
-  expect(await settle('a')).toMatchObject({ status: 'confirmed', deliveryMode: 'inject' })
-  expect(parentModes()).toEqual(['inject', 'followup'])
-})
-
-
-it('releases a lost buffered report replayed after the restored final wake', async () => {
-  await send('parent', 'a', 'assign-a')
-  await send('parent', 'b', 'assign-b')
-  failedFlush = 'parent'
-  expect(await settle('a')).toMatchObject({ status: 'pending', deliveryMode: 'inject' })
+  expect(await settle('b', 'completed', 'result-b')).toMatchObject({ status: 'pending' })
+  // Simulate crash where the unflushed wave message never reached parent's session log on disk.
   deliveries.pop()
-  buffered.clear()
+  // Both staged reports remain safely persisted in delegations ledger after failed wave flush.
+  expect((await ledger('delegations')).stagedReports).toHaveLength(2)
   restart()
-  expect(await settle('b')).toMatchObject({ status: 'confirmed', deliveryMode: 'wake' })
-  expect(await settle('a')).toMatchObject({ status: 'confirmed', deliveryMode: 'inject' })
-  await settlement.flush()
-  expect(parentModes()).toEqual(['followup', 'inject', 'followup'])
-  expect(buffered.size).toBe(0)
+  await settlement.reconcile(run.runId)
+  await settlement.reconcile(run.runId)
+  expect(parentModes()).toEqual(['followup'])
+  const packed = JSON.stringify(deliveries.at(-1)!.message.content)
+  expect(packed).toContain('result-a')
+  expect(packed).toContain('result-b')
+  expect((await ledger('delegations')).stagedReports).toBeUndefined()
+})
+
+
+it('deduplicates an already-accepted wave flush when crashing before stagedReports cleanup', async () => {
+  await send('parent', 'a', 'assign-a')
+  await send('parent', 'b', 'assign-b')
+  expect(await settle('a', 'completed', 'result-a')).toMatchObject({ status: 'confirmed' })
+  failedFlush = 'parent'
+  expect(await settle('b', 'completed', 'result-b')).toMatchObject({ status: 'pending' })
+  // Simulate the message having reached the parent log durably before the crash while stagedReports still holds [a, b].
+  restart()
+  await settlement.reconcile(run.runId)
+  expect(parentModes()).toEqual(['followup'])
+  expect((await ledger('delegations')).stagedReports).toBeUndefined()
 })
 
 
@@ -182,13 +207,18 @@ it('delivers an upward question immediately, then includes the later result in f
   expect((await settlement.activeDelegationsOf(run.runId, binding('parent'))).map(edge => edge.id))
     .toEqual(['assign-a', 'assign-b', 'advice'])
   expect(await settle('a', 'completed', 'JSON delivered.', 2)).toMatchObject({
-    deliveryMode: 'inject', closedDelegations: ['assign-a', 'advice'],
+    status: 'confirmed', closedDelegations: ['assign-a', 'advice'],
   })
   expect((await settlement.activeDelegationsOf(run.runId, binding('parent'))).map(edge => edge.id)).toEqual(['assign-b'])
-  expect(parentModes()).toEqual(['steer', 'inject'])
-  expect(await settle('b')).toMatchObject({ deliveryMode: 'wake' })
-  expect(parentModes()).toEqual(['steer', 'inject', 'followup'])
+  expect(parentModes()).toEqual(['steer'])
+  expect((await ledger('delegations')).stagedReports).toHaveLength(1)
+  expect(await settle('b', 'completed', 'B delivered.')).toMatchObject({ status: 'confirmed' })
+  expect(parentModes()).toEqual(['steer', 'followup'])
+  const packed = JSON.stringify(deliveries.at(-1)!.message.content)
+  expect(packed).toContain('JSON delivered.')
+  expect(packed).toContain('B delivered.')
   expect(await settlement.activeDelegationsOf(run.runId, binding('parent'))).toEqual([])
+  expect((await ledger('delegations')).stagedReports).toBeUndefined()
 })
 
 it('keeps the new assignment open when a peer asks a question during an upward clarification (B02)', async () => {
@@ -416,8 +446,8 @@ it('notifies zero only after the last settlement has reached the parent inbox', 
     allowEnqueue.resolve()
     await last
   }
-  expect(zeroNotifications).toEqual([['steer']])
-  expect(deliveries.at(-1)?.message.source).toMatchObject({ deliveryKind: 'settlement', deliveryMode: 'steer' })
+  expect(zeroNotifications).toEqual([['followup']])
+  expect(deliveries.at(-1)?.message.source).toMatchObject({ deliveryKind: 'settlement', deliveryMode: 'followup' })
 })
 
 it('supersedes a delayed zero notification when a new delegation commits before delivery', async () => {
@@ -493,37 +523,23 @@ it.each([
   expect((await ledger('delegations')).edges).toHaveLength(0)
 })
 
-it('wakes the parent if the last sibling closes while a buffered direct report is flushing', async () => {
+it('wakes the parent if the last sibling closes after a direct report is staged in the host box', async () => {
   await send('parent', 'a', 'assign-a')
   await send('parent', 'b', 'assign-b')
   await send('b', 'parent', 'q-b', 'Need guidance?', 'question')
-  const flushStarted = Promise.withResolvers<void>()
-  const releaseFlush = Promise.withResolvers<void>()
-  const origResolve = transport['host'].resolveAgent.bind(transport['host'])
-  transport['host'].resolveAgent = async id => {
-    const agent = await origResolve(id)
-    if (id !== 'parent') return agent
-    return {
-      ...agent,
-      async flush() {
-        flushStarted.resolve()
-        await releaseFlush.promise
-        return agent.flush()
-      },
-    }
-  }
-  const pendingReport = send('a', 'parent', 'report-a', 'A finished', 'report')
-  await flushStarted.promise
+  await send('a', 'parent', 'report-a', 'A finished', 'report')
+  expect(parentModes()).toEqual(['steer'])
+  expect((await ledger('delegations')).stagedReports).toHaveLength(1)
   expect(await settle('b', 'completed', '')).toMatchObject({ action: 'silent', closedDelegations: [] })
   // Only retiring the waiting sibling can now close its edge without a report.
   seats = seats.filter(s => s.seatId !== 'b')
-  expect(await settlement.activeDelegationsOf(run.runId, binding('parent'))).toMatchObject([{ id: 'assign-a' }])
-  releaseFlush.resolve()
-  await pendingReport
+  await settlement.reconcile(run.runId)
   await settlement.flush()
-  expect(parentModes()).toEqual(['steer', 'inject', 'followup'])
-  expect(deliveries.at(-1)!.message.source).toMatchObject({ kind: 'team-fan-in-ready' })
+  expect(parentModes()).toEqual(['steer', 'followup'])
+  expect(deliveries.at(-1)!.message.source).toMatchObject({ reason: 'reconcile' })
+  expect(JSON.stringify(deliveries.at(-1)!.message.content)).toContain('A finished')
   expect((await ledger('delegations')).edges).toHaveLength(0)
+  expect((await ledger('delegations')).stagedReports).toBeUndefined()
 })
 
 it('silences mixed sibling+child turns without parent obligation while preserving all historical wake paths (v7.3.1)', async () => {

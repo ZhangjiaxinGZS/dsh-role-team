@@ -26,6 +26,8 @@ export interface FederationCoordinatorHost {
   detachWorkspace(runId: string, sessionId: string): Promise<void>
   syncTitle(runId: string, sessionId: string): Promise<void>
   archiveSession(sessionId: string, options: { stopActivity: false }): Promise<void>
+  pauseSchedule?(runId: string, scheduleId: string): Promise<void>
+  openDelegationsProvider?(runId: string): Promise<readonly { fromSeatId: string; toSeatId: string }[]>
   scheduleAdapter: ScheduleAdapter
   seatActivityProvider(runId: string): ReorgActivity
 }
@@ -41,6 +43,7 @@ export type FederationReorg = {
   operationId: string; expectedTopologyRevision: number; draft: Draft
   briefs?: BriefChange[]; schedules?: ScheduleChange[]
   transferLeaderSchedules?: boolean
+  removedSeatSchedulePolicy?: 'pause' | 'transfer_to_parent'
 }
 type Attachment = { operationId: string } & ({ kind: 'brief'; change: BriefChange } | { kind: 'schedule'; change: ScheduleChange })
 
@@ -54,6 +57,7 @@ const stepSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('create'), node: nodeSchema }),
   z.object({ kind: z.literal('briefs'), changes: z.array(briefPatch) }),
   z.object({ kind: z.literal('schedule'), change: scheduleChange, previousReportToParent: z.boolean().optional() }),
+  z.object({ kind: z.literal('pauseSchedule'), scheduleId: id }),
   z.object({ kind: z.literal('tasks'), changes: z.array(taskPatch) }),
   z.object({ kind: z.literal('workspace'), from: id.nullable(), to: id }),
   z.object({ kind: z.literal('resetSchedules'), old: nodeSchema, next: nodeSchema }),
@@ -64,6 +68,7 @@ type Step = z.infer<typeof stepSchema>
 const operationSchema = z.object({
   operationId: id, signature: id, kind: z.enum(['create', 'reorg', 'attachment', 'reset', 'undo']),
   steps: z.array(stepSchema), position: z.int().nonnegative(),
+  lockedSeatIds: z.union([z.literal('all'), z.array(id)]).optional(),
 })
 type Operation = z.infer<typeof operationSchema>
 type Journal = { operations: Operation[] }
@@ -175,9 +180,14 @@ export class FederationCoordinator {
     const activity = this.host.seatActivityProvider(runId)
     return [...new Set([...activity.runningSeatIds, ...activity.pendingApprovalSeatIds])].sort()
   }
-  private idle(runId: string) {
+  private assertIdle(runId: string, scope: 'all' | ReadonlySet<string> = 'all') {
     const blocking = this.busy(runId)
-    if (blocking.length) throw new FederationError('TEAM_BUSY_REORG_BLOCKED', 'Team is busy', blocking)
+    const matched = scope === 'all' ? blocking : blocking.filter(seatId => scope.has(seatId))
+    if (matched.length) throw new FederationError('TEAM_BUSY_REORG_BLOCKED', 'Team is busy', matched)
+  }
+  private lockScopeOf(op: Operation): 'all' | ReadonlySet<string> {
+    if (op.lockedSeatIds === undefined) return 'all'
+    return op.lockedSeatIds === 'all' ? 'all' : new Set(op.lockedSeatIds)
   }
   private nodes(runId: string) {
     return this.topology.read(runId).seats.filter(s => s.status === 'active').map(s => nodeSchema.parse({
@@ -190,7 +200,7 @@ export class FederationCoordinator {
     const draft = 'seats' in input ? topologyDraftSchema.parse(input) : buildLeaderTransferDraft(seats, input.leaderSeatId)
     for (const node of draft.seats) {
       const old = seats.find(s => s.seatId === node.seatId)
-      if (old && (old.status !== 'active' || old.roleId !== node.roleId || old.currentSessionId !== node.currentSessionId ||
+      if (old && (old.status !== 'active' || old.currentSessionId !== node.currentSessionId ||
         old.currentGeneration !== node.currentGeneration)) invalid('Draft cannot replace a seat identity or generation')
     }
     validateTopology(runId, draft, run?.maxDepth)
@@ -211,8 +221,12 @@ export class FederationCoordinator {
       const old = prior.find(p => p.seatId === n.seatId)
       return old && old.displayName !== n.displayName ? [{ seatId: n.seatId, from: old.displayName, to: n.displayName }] : []
     })
+    const roleChanged = draft.seats.flatMap(n => {
+      const old = prior.find(p => p.seatId === n.seatId)
+      return old && old.roleId !== n.roleId ? [{ seatId: n.seatId, from: old.roleId, to: n.roleId }] : []
+    })
     const leaderChanged = run.leaderSeatId !== draft.leaderSeatId
-    return { revision: run.topologyRevision, busySeatIds: this.busy(runId), draft, leaderChanged, moved, renamed, added, removed,
+    return { revision: run.topologyRevision, busySeatIds: this.busy(runId), draft, leaderChanged, moved, renamed, roleChanged, added, removed,
       orphanedBriefs: briefs.filter(b => !b.archived && !childCount(draft.seats, b.ownerSeatId)),
       schedules: scheduleRows.filter(s => s.status !== 'ended' && (leaderChanged && s.ownerSeatId === run.leaderSeatId && s.scope !== 'seat' ||
         manualSchedules.some(move => move.scheduleId === s.scheduleId))),
@@ -288,16 +302,19 @@ export class FederationCoordinator {
     })
   }
 
-  private async perform(runId: string, step: Step, key: string, tx: FederationStore) {
+  private async perform(runId: string, step: Step, key: string, tx: FederationStore, lockScope: 'all' | ReadonlySet<string>) {
     switch (step.kind) {
       case 'topology':
-        await applyTopology(tx, step.request, () => this.host.seatActivityProvider(runId))
+        await applyTopology(tx, step.request, () => this.host.seatActivityProvider(runId), lockScope)
         break
       case 'create': await this.host.createSession(step.node); break
       case 'briefs': await this.applyBriefPatch(runId, step.changes); break
       case 'tasks': await this.taskChanges(runId, step.changes); break
       case 'schedule':
         await this.schedules.rebindSchedule({ runId, ...step.change, operationId: key, teamBusy: false })
+        break
+      case 'pauseSchedule':
+        await this.host.pauseSchedule?.(runId, step.scheduleId)
         break
       case 'workspace':
         await this.host.attachWorkspace(runId, step.to)
@@ -316,9 +333,10 @@ export class FederationCoordinator {
   }
 
   private async finish(runId: string, op: Operation, save: () => Promise<void>, tx: FederationStore) {
+    const lockScope = this.lockScopeOf(op)
     while (op.position < op.steps.length) {
-      this.idle(runId)
-      await this.perform(runId, op.steps[op.position], opKey(runId, op.operationId, op.position), tx)
+      this.assertIdle(runId, lockScope)
+      await this.perform(runId, op.steps[op.position], opKey(runId, op.operationId, op.position), tx, lockScope)
       op.position++
       await save()
     }
@@ -341,7 +359,10 @@ export class FederationCoordinator {
   }
 
   private execute(runId: string, operationId: string, kind: Operation['kind'], input: unknown,
-    plan: (journal: Journal) => Promise<Step[] | ((tasks: FederationTask[]) => Step[])>, resumePending = false) {
+    plan: (journal: Journal) => Promise<{
+      steps: Step[] | ((tasks: FederationTask[]) => Step[])
+      lockedSeatIds: 'all' | ReadonlySet<string>
+    }>, resumePending = false) {
     if (!operationId) throw new Error('Missing operation ID')
     const signature = digest(canonical({ kind, input }))
     return this.journal(runId, async (j, save, tx) => {
@@ -350,10 +371,11 @@ export class FederationCoordinator {
       if (prior && prior.signature !== signature) throw new FederationError('OPERATION_ID_CONFLICT')
       for (const op of j.operations) await this.finish(runId, op, save, tx)
       if (prior) return prior
-      this.idle(runId)
-      const planned = await plan(j)
+      const { steps: planned, lockedSeatIds } = await plan(j)
+      this.assertIdle(runId, lockedSeatIds)
+      const persistedLock = lockedSeatIds === 'all' ? 'all' as const : [...lockedSeatIds].sort()
       const publish = async (steps: Step[]) => {
-        const operation = operationSchema.parse({ kind, operationId, signature, steps, position: 0 })
+        const operation = operationSchema.parse({ kind, operationId, signature, steps, position: 0, lockedSeatIds: persistedLock })
         j.operations.push(operation)
         await save()
         return operation
@@ -377,7 +399,7 @@ export class FederationCoordinator {
     })
   }
 
-  private async checkSchedules(runId: string, nodes: Node[], changes: ScheduleChange[], rows: ScheduleBinding[]) {
+  private async checkSchedules(runId: string, nodes: Node[], changes: ScheduleChange[], rows: ScheduleBinding[], pausedIds: ReadonlySet<string> = new Set()) {
     if (new Set(changes.map(s => s.scheduleId)).size !== changes.length) throw new Error('Duplicate schedule change')
     for (const m of changes) {
       const b = rows.find(s => s.scheduleId === m.scheduleId)
@@ -389,7 +411,8 @@ export class FederationCoordinator {
         throw new Error('Native schedule target conflict in ' + runId)
     }
     if (rows.some(s => s.status !== 'ended' && !nodes.some(n => n.seatId === s.ownerSeatId) &&
-        !changes.some(m => m.scheduleId === s.scheduleId))) throw new Error('Move schedules before removing their owner')
+        !changes.some(m => m.scheduleId === s.scheduleId) && !pausedIds.has(s.scheduleId)))
+      throw new Error('Move schedules before removing their owner')
     return changes.map(change => ({ kind: 'schedule' as const, change,
       previousReportToParent: rows.find(row => row.scheduleId === change.scheduleId)!.reportToParent }))
   }
@@ -401,9 +424,12 @@ export class FederationCoordinator {
       const draft = topologyDraftSchema.parse(input.draft)
       validateTopology(runId, draft, maxDepth)
       const leader = draft.seats.find(n => n.seatId === draft.leaderSeatId)!
-      return [{ kind: 'topology', request: { runId, operationId: opKey(runId, operationId, 'topology'), expectedTopologyRevision: 0,
-        change: { kind: 'draft', draft, maxDepth } } }, ...draft.seats.map(node => ({ kind: 'create' as const, node })),
-        { kind: 'workspace', from: null, to: leader.currentSessionId }]
+      return {
+        lockedSeatIds: new Set<string>(),
+        steps: [{ kind: 'topology', request: { runId, operationId: opKey(runId, operationId, 'topology'), expectedTopologyRevision: 0,
+          change: { kind: 'draft', draft, maxDepth } } }, ...draft.seats.map(node => ({ kind: 'create' as const, node })),
+          { kind: 'workspace', from: null, to: leader.currentSessionId }],
+      }
     })
   }
 
@@ -413,6 +439,14 @@ export class FederationCoordinator {
       if (p.revision !== request.expectedTopologyRevision) throw new FederationError('TOPOLOGY_REVISION_CONFLICT')
       const { run } = this.topology.read(runId)
       const prior = this.nodes(runId)
+      const priorById = new Map(prior.map(n => [n.seatId, n]))
+      const survivingIds = new Set(p.draft.seats.map(n => n.seatId))
+      const nearestSurvivor = (seatId: string) => {
+        let cursor = priorById.get(seatId)?.parentSeatId ?? null
+        while (cursor && !survivingIds.has(cursor)) cursor = priorById.get(cursor)?.parentSeatId ?? null
+        return cursor ?? p.draft.leaderSeatId
+      }
+      const allSchedules = await this.schedules.list(runId)
       const moves = [...request.schedules ?? []]
       if (p.leaderChanged) {
         for (const b of p.schedules.filter(b => b.ownerSeatId === run!.leaderSeatId && (b.scope === 'team' || !b.scope && request.transferLeaderSchedules))) {
@@ -420,19 +454,81 @@ export class FederationCoordinator {
             fromSeatId: b.ownerSeatId, toSeatId: p.draft.leaderSeatId, expectedBindingRevision: b.bindingRevision })
         }
       }
+      const pauseSteps: Step[] = []
+      const pausedIds = new Set<string>()
+      for (const b of allSchedules) {
+        if (b.status === 'ended' || survivingIds.has(b.ownerSeatId) || moves.some(m => m.scheduleId === b.scheduleId)) continue
+        const policy = request.removedSeatSchedulePolicy ?? (this.host.pauseSchedule ? 'pause' : 'transfer_to_parent')
+        if (policy === 'pause' && this.host.pauseSchedule) {
+          pausedIds.add(b.scheduleId)
+          if (b.status === 'active') pauseSteps.push({ kind: 'pauseSchedule', scheduleId: b.scheduleId })
+        } else {
+          moves.push({
+            scheduleId: b.scheduleId,
+            fromSeatId: b.ownerSeatId,
+            toSeatId: nearestSurvivor(b.ownerSeatId),
+            expectedBindingRevision: b.bindingRevision,
+          })
+        }
+      }
       const changes = planBriefChanges(await this.briefs.list(runId), request.briefs ?? [], p.draft.seats)
-      const scheduleSteps = await this.checkSchedules(runId, p.draft.seats, moves, await this.schedules.list(runId))
-      const steps: Step[] = [{ kind: 'topology', request: { runId, operationId: opKey(runId, request.operationId, 'topology'),
+      const scheduleSteps = await this.checkSchedules(runId, p.draft.seats, moves, allSchedules, pausedIds)
+      let lockedSeatIds: 'all' | Set<string>
+      if (p.leaderChanged) {
+        lockedSeatIds = 'all'
+      } else {
+        lockedSeatIds = new Set<string>()
+        const touched = new Set<string>()
+        for (const m of p.moved) {
+          lockedSeatIds.add(m.seatId)
+          touched.add(m.seatId)
+          if (m.from) lockedSeatIds.add(m.from)
+          if (m.to) lockedSeatIds.add(m.to)
+        }
+        for (const r of p.roleChanged) {
+          lockedSeatIds.add(r.seatId)
+          touched.add(r.seatId)
+        }
+        for (const rem of p.removed) {
+          lockedSeatIds.add(rem.seatId)
+          touched.add(rem.seatId)
+          const children = prior.filter(c => c.parentSeatId === rem.seatId)
+          if (children.length) {
+            if (rem.parentSeatId) lockedSeatIds.add(rem.parentSeatId)
+            for (const c of children) lockedSeatIds.add(c.seatId)
+          }
+        }
+        for (const patch of changes) {
+          lockedSeatIds.add(patch.before.ownerSeatId)
+          lockedSeatIds.add(patch.after.ownerSeatId)
+        }
+        for (const s of moves) {
+          lockedSeatIds.add(s.fromSeatId)
+          lockedSeatIds.add(s.toSeatId)
+        }
+        if (touched.size && this.host.openDelegationsProvider) {
+          for (const edge of await this.host.openDelegationsProvider(runId)) {
+            if (touched.has(edge.fromSeatId) || touched.has(edge.toSeatId)) {
+              lockedSeatIds.add(edge.fromSeatId)
+              lockedSeatIds.add(edge.toSeatId)
+            }
+          }
+        }
+      }
+      const steps: Step[] = [...pauseSteps, { kind: 'topology', request: { runId, operationId: opKey(runId, request.operationId, 'topology'),
         expectedTopologyRevision: p.revision, change: { kind: 'draft', draft: p.draft } } }]
       for (const node of p.added) steps.push({ kind: 'create', node })
       if (changes.length) steps.push({ kind: 'briefs', changes })
       steps.push(...scheduleSteps)
-      return rows => {
-        const taskChanges = planTaskChanges(rows, prior, p.draft)
-        if (taskChanges.length) steps.push({ kind: 'tasks', changes: taskChanges })
-        if (p.leaderChanged) steps.push({ kind: 'workspace', from: prior.find(n => n.seatId === run!.leaderSeatId)!.currentSessionId,
-          to: p.draft.seats.find(n => n.seatId === p.draft.leaderSeatId)!.currentSessionId })
-        return steps
+      return {
+        lockedSeatIds,
+        steps: rows => {
+          const taskChanges = planTaskChanges(rows, prior, p.draft)
+          if (taskChanges.length) steps.push({ kind: 'tasks', changes: taskChanges })
+          if (p.leaderChanged) steps.push({ kind: 'workspace', from: prior.find(n => n.seatId === run!.leaderSeatId)!.currentSessionId,
+            to: p.draft.seats.find(n => n.seatId === p.draft.leaderSeatId)!.currentSessionId })
+          return steps
+        },
       }
     })
   }
@@ -442,9 +538,15 @@ export class FederationCoordinator {
       const nodes = this.nodes(runId)
       if (request.kind === 'brief') {
         const changes = planBriefChanges(await this.briefs.list(runId), [request.change], nodes)
-        return changes.length ? [{ kind: 'briefs', changes }] : []
+        const locked = new Set<string>()
+        for (const patch of changes) {
+          locked.add(patch.before.ownerSeatId)
+          locked.add(patch.after.ownerSeatId)
+        }
+        return { lockedSeatIds: locked, steps: changes.length ? [{ kind: 'briefs', changes }] : [] }
       }
-      return this.checkSchedules(runId, nodes, [request.change], await this.schedules.list(runId))
+      const locked = new Set<string>([request.change.fromSeatId, request.change.toSeatId])
+      return { lockedSeatIds: locked, steps: await this.checkSchedules(runId, nodes, [request.change], await this.schedules.list(runId)) }
     })
   }
 
@@ -457,7 +559,7 @@ export class FederationCoordinator {
       const steps: Step[] = [{ kind: 'create', node: next }, { kind: 'resetSchedules', old, next }, { kind: 'generation', old, next }]
       if (!old.parentSeatId) steps.push({ kind: 'workspace', from: old.currentSessionId, to: next.currentSessionId })
       steps.push({ kind: 'archive', sessionId: old.currentSessionId })
-      return steps
+      return { lockedSeatIds: new Set([seatId]), steps }
     }, operationId === undefined)
   }
 
@@ -507,25 +609,28 @@ export class FederationCoordinator {
             expectedBindingRevision: b.bindingRevision })
       }
       try { steps.push(...await this.checkSchedules(runId, nodes, reverseMoves, schedules)) } catch { return conflict() }
-      return rows => {
-        const reversals = new Map<string, TaskPatch>()
-        const restored = new Set(nodes.map(node => node.seatId))
-        for (const step of original.steps) {
-          if (step.kind !== 'tasks') continue
-          for (const { before, after } of step.changes) {
-            if (!same(rows.find(t => t.taskId === after.taskId), after)) return conflict()
-            const changedOwnership = before.ownerSeatId !== after.ownerSeatId || before.assignedBySeatId !== after.assignedBySeatId
-            if (changedOwnership ? restored.has(before.ownerSeatId) : visible(nodes, before.ownerSeatId).has(before.assignedBySeatId))
-              reversals.set(before.taskId, { before: after, after: before })
+      return {
+        lockedSeatIds: this.lockScopeOf(original),
+        steps: rows => {
+          const reversals = new Map<string, TaskPatch>()
+          const restored = new Set(nodes.map(node => node.seatId))
+          for (const step of original.steps) {
+            if (step.kind !== 'tasks') continue
+            for (const { before, after } of step.changes) {
+              if (!same(rows.find(t => t.taskId === after.taskId), after)) return conflict()
+              const changedOwnership = before.ownerSeatId !== after.ownerSeatId || before.assignedBySeatId !== after.assignedBySeatId
+              if (changedOwnership ? restored.has(before.ownerSeatId) : visible(nodes, before.ownerSeatId).has(before.assignedBySeatId))
+                reversals.set(before.taskId, { before: after, after: before })
+            }
           }
-        }
-        const tasks = planTaskChanges(rows.filter(task => !reversals.has(task.taskId)), this.nodes(runId),
-          { seats: nodes, leaderSeatId: restoredLeader })
-        const taskChanges = [...tasks, ...reversals.values()]
-        if (taskChanges.length) steps.push({ kind: 'tasks', changes: taskChanges })
-        const workspace = original.steps.find(s => s.kind === 'workspace')
-        if (workspace?.from) steps.push({ kind: 'workspace', from: workspace.to, to: workspace.from })
-        return steps
+          const tasks = planTaskChanges(rows.filter(task => !reversals.has(task.taskId)), this.nodes(runId),
+            { seats: nodes, leaderSeatId: restoredLeader })
+          const taskChanges = [...tasks, ...reversals.values()]
+          if (taskChanges.length) steps.push({ kind: 'tasks', changes: taskChanges })
+          const workspace = original.steps.find(s => s.kind === 'workspace')
+          if (workspace?.from) steps.push({ kind: 'workspace', from: workspace.to, to: workspace.from })
+          return steps
+        },
       }
     })
   }
