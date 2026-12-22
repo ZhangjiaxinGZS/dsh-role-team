@@ -21,7 +21,9 @@
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="MIT License" /></a>
     <a href="https://dshfind.com/en/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=en" alt="Listed on dshfind" /></a>
+    <!-- Uncomment after awesome-dsh-plugin PR is merged:
     <a href="https://awesome-dsh-plugin.com"><img src="https://awesome-dsh-plugin.com/badge.svg" alt="Awesome DSH Plugin" /></a>
+    -->
   </p>
 </div>
 
@@ -301,7 +303,7 @@ npm run build
 
 | Track | Documents | What You'll Find |
 |---|---|---|
-| **Engineering Deep-Dives (ZH)** | [Part 1 — Roles, Plain-Text Memory & Layered Orgs](docs/articles/01-roles-memory-and-layers.zh-CN.md)<br />[Part 2 — Runtime Mechanisms Under the Hood](docs/articles/02-runtime-mechanisms-under-the-hood.zh-CN.md) | Best conceptual entry point: failure-driven causal walkthroughs with 17 minimalist diagrams |
+| **Engineering Deep-Dives (EN & ZH)** | [Part 1 (EN)](docs/articles/01-roles-memory-and-layers.en.md) · [Part 2 (EN)](docs/articles/02-runtime-mechanisms-under-the-hood.en.md)<br />[上篇 (ZH)](docs/articles/01-roles-memory-and-layers.zh-CN.md) · [下篇 (ZH)](docs/articles/02-runtime-mechanisms-under-the-hood.zh-CN.md) | Best conceptual entry point: failure-driven causal walkthroughs with 17 minimalist diagrams |
 | **Formal Theory & Laws** | [10 Equations of Multi-Layer Federation](docs/FEDERATION-COLLABORATION-THEORY.md) · [5 Federation Iron Laws](docs/FEDERATION-IRON-LAWS.md) | Formal cost, Amdahl, optimal depth, 1-hop encapsulation, straggler & hot-evolution models + edge-case matrix |
 | **Architecture & APIs** | [Architecture Design](docs/DESIGN.md) · [Temporary Seats](docs/DESIGN-v0.5.0-TEMPORARY-SEATS.md) · [Host Runtime & RPC API](docs/HOST-API.md) | Cordis plugin hooks, persisted tables, control-plane tool contracts & bidirectional RPC specs |
 | **Benchmarks & Repro** | [Full Benchmark Ledger](docs/BENCHMARKS.md) · [Evaluation Protocol](docs/EVALUATION.md) · [Reproduction Guide](benchmarks/README.md) | Complete raw timings, token ledgers, cache rates, failure samples & runnable harnesses |
