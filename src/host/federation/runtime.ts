@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { dirname, join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-compaction'
@@ -1847,6 +1847,77 @@ export class FederationRuntime implements FederatedRuntimeView {
     agent.cancel({ kind: 'user' }, { keepInbox: true })
     return { accepted: true as const }
   }
+  private async collectLivePrivateSubagents(
+    seats: readonly FederatedSeat[],
+  ): Promise<Array<{ seatId: string; rootId: SessionId; childId: SessionId; depth: number; external: boolean }>> {
+    const subagents = this.ctx.get('subagents')
+    const agents = this.ctx.get('agents')
+    const byChild = new Map<SessionId, { seatId: string; rootId: SessionId; childId: SessionId; depth: number; external: boolean }>()
+    const record = (seatId: string, rootId: SessionId, childId: SessionId, depth: number, external: boolean) => {
+      if (childId === rootId) return
+      const prev = byChild.get(childId)
+      if (!prev) {
+        byChild.set(childId, { seatId, rootId, childId, depth, external })
+      } else {
+        if (depth > prev.depth) prev.depth = depth
+        prev.external = prev.external && external
+      }
+    }
+    const activeSeats = seats.filter(s => s.status === 'active')
+    const seatByRoot = new Map<SessionId, FederatedSeat>(activeSeats.map(s => [SessionId(s.currentSessionId), s]))
+
+    // 1. Tracked private subagents already observed via subagent/start (covers both local & external).
+    for (const [rootId, seat] of seatByRoot) {
+      for (const childId of this.activeSubagentsByRoot.get(rootId) ?? []) {
+        const childAgent = agents?.get(childId)
+        record(seat.seatId, rootId, childId, 1, !childAgent)
+      }
+    }
+
+    // 2. Live in-process subagent instances under any team seat (including nested & queued-inbox children).
+    if (agents && subagents) {
+      try {
+        for (const child of agents.list()) {
+          if (child.session.header.origin !== 'subagent') continue
+          const active = child.status === 'running'
+            || child.inbox.nextStep.length > 0
+            || child.inbox.nextTurn.length > 0
+          if (!active) continue
+          try {
+            const rootId = subagents.rootOf(child)?.id
+            const seat = rootId ? seatByRoot.get(rootId) : undefined
+            if (seat && rootId) record(seat.seatId, rootId, child.id, 1, false)
+          } catch { /* Transient startup/teardown without a live root. */ }
+        }
+      } catch { /* Optional agents/subagents service unavailable. */ }
+    }
+
+    // 3. Descendant catalogs for exact depth ordering (deepest-first) and external/non-local subagents.
+    if (subagents) {
+      await Promise.all(activeSeats.map(async seat => {
+        const rootId = SessionId(seat.currentSessionId)
+        try {
+          const descendants = await subagents.listDescendants(rootId)
+          for (const entry of descendants) {
+            if (entry.kind !== 'child') continue
+            const childAgent = agents?.get(entry.id)
+            const entryRunning = 'status' in entry
+              ? entry.status === 'running'
+              : entry.activity === 'running' && (entry.mode === 'external' || childAgent?.status !== 'idle')
+            const hasLiveWork = entryRunning
+              || childAgent?.status === 'running'
+              || (childAgent ? childAgent.inbox.nextStep.length > 0 || childAgent.inbox.nextTurn.length > 0 : false)
+              || this.activeSubagentsByRoot.get(rootId)?.has(entry.id) === true
+            if (!hasLiveWork) continue
+            record(seat.seatId, rootId, entry.id, entry.depth, entry.mode === 'external' || !childAgent)
+          }
+        } catch { /* Optional catalog read unavailable for this root. */ }
+      }))
+    }
+
+    return [...byChild.values()].sort((a, b) => b.depth - a.depth)
+  }
+
   async interruptTeam(runId: string): Promise<{ interruptedSeatIds: string[]; interruptedCount: number }> {
     this.active(runId)
     const { seats } = this.store.read(runId)
@@ -1856,11 +1927,18 @@ export class FederationRuntime implements FederatedRuntimeView {
     this.quiescenceWatchdog.cancelRun(runId)
     const targets: { seatId: string; agent: Agent; turn: number }[] = []
     const killedJobSeatIds: string[] = []
+    const interruptedSubagentSeatIds: string[] = []
     const jobsToKill: Array<{ seatId: string; owner: SessionId; job: BackgroundJobView }> = []
     const jobs = this.backgroundJobsService()
+    const subagents = this.ctx.get('subagents')
+    const seatAgents = new Map<SessionId, { seatId: string; agent: Agent }>()
+    const activeSeatSessionIds = new Set<SessionId>()
     for (const seat of seats) {
       if (seat.status !== 'active') continue
-      const agent = this.ctx.agents.get(SessionId(seat.currentSessionId))
+      const rootId = SessionId(seat.currentSessionId)
+      activeSeatSessionIds.add(rootId)
+      const agent = this.ctx.agents.get(rootId)
+      if (agent) seatAgents.set(rootId, { seatId: seat.seatId, agent })
       if (agent?.status === 'running') {
         const boundary = this.ctx.agents.turnBoundaryOf(agent.session)
         targets.push({
@@ -1870,39 +1948,209 @@ export class FederationRuntime implements FederatedRuntimeView {
         })
       }
       if (jobs?.kill) {
-        const owner = SessionId(seat.currentSessionId)
         for (const job of this.activeBackgroundJobs(seat.currentSessionId)) {
-          jobsToKill.push({ seatId: seat.seatId, owner, job })
+          jobsToKill.push({ seatId: seat.seatId, owner: rootId, job })
         }
       }
     }
-    this.settlement.suppressAbortedTurns(targets.map(({ agent, turn }) => ({ sessionId: agent.id, turn })))
-    for (const { agent } of targets) {
-      agent.cancel({ kind: 'user' })
-    }
-    if (jobs?.kill && jobsToKill.length) {
-      const waitPromises: Promise<unknown>[] = []
-      await Promise.allSettled(jobsToKill.map(async ({ seatId, owner, job }) => {
-        let waitP: Promise<unknown> | undefined
-        if (jobs.wait) {
-          try {
-            waitP = Promise.resolve(jobs.wait(job.id, 5_000, owner)).catch(() => undefined)
-          } catch { /* ignore wait setup error; still proceed to kill */ }
+
+    const liveSubagents = await this.collectLivePrivateSubagents(seats)
+    if (jobs?.kill) {
+      for (const sub of liveSubagents) {
+        for (const job of this.activeBackgroundJobs(sub.childId)) {
+          jobsToKill.push({ seatId: sub.seatId, owner: sub.childId, job })
         }
-        try {
-          await jobs.kill!(job.id, owner, 'team interrupted by user')
-          killedJobSeatIds.push(seatId)
-          if (waitP) waitPromises.push(waitP)
-        } catch (error) {
-          this.ctx.logger.warn(String(error))
+      }
+    }
+
+    const cancelledSubagentIds = new Set<SessionId>(liveSubagents.map(s => s.childId))
+    const affectedSessionIds = new Set<SessionId>([...activeSeatSessionIds, ...cancelledSubagentIds])
+    const seatsWithSubagents = new Set<SessionId>(liveSubagents.map(s => s.rootId))
+    const trackedPendingEnd = new Set<SessionId>(
+      liveSubagents
+        .filter(s => s.external || this.subagentRootByChild.has(s.childId))
+        .map(s => s.childId),
+    )
+
+    // Hold idle seats that own cancelled private subagents in non-turn maintenance
+    // (without calling drainDescendants, which permanently closes subagent admission on the root),
+    // and drop subagent-settled notices from those cancelled children so dsh-subagent's
+    // notifySettlement cannot ghost-wake the paused seat into a new LLM turn.
+    const releaseMaintenance = Promise.withResolvers<void>()
+    let subagentCleanupDone = false
+    const maintenanceHeld = new Set<SessionId>()
+    const maintenancePromises: Promise<unknown>[] = []
+    const holdSeatMaintenance = (agent: Agent) => {
+      if (subagentCleanupDone || maintenanceHeld.has(agent.id) || agent.status !== 'idle') return
+      const runMaintenance = (agent as unknown as {
+        runMaintenance?: <T>(task: (signal: AbortSignal) => Promise<T>) => Promise<T>
+      }).runMaintenance
+      if (typeof runMaintenance !== 'function') return
+      try {
+        maintenanceHeld.add(agent.id)
+        const p = runMaintenance.call(agent, () => releaseMaintenance.promise)
+        maintenancePromises.push(Promise.resolve(p).catch(() => undefined))
+      } catch {
+        maintenanceHeld.delete(agent.id)
+      }
+    }
+
+    const removeSuppressedSettlement = (agent: Agent, message: { id: MessageId; source?: { kind?: string; senderSessionId?: SessionId } }) => {
+      if (!affectedSessionIds.has(agent.id)) return
+      const src = message.source
+      const isCancelledSettlement = src?.kind === 'subagent-settled'
+        && src.senderSessionId !== undefined
+        && cancelledSubagentIds.has(src.senderSessionId)
+      const isMessageToCancelledChild = cancelledSubagentIds.has(agent.id)
+        && (src?.kind === 'subagent-settled' || src?.kind === 'agent-message')
+      if (!isCancelledSettlement && !isMessageToCancelledChild) return
+      try { agent.inbox.remove(message.id) } catch { /* Already claimed or discarded. */ }
+    }
+
+    const localChildIdleWaits: Promise<unknown>[] = []
+    let onTrackedEndsEmpty: (() => void) | undefined
+    const checkAllEnded = () => {
+      if (trackedPendingEnd.size === 0) onTrackedEndsEmpty?.()
+    }
+
+    const disposers: Array<() => void> = []
+    try {
+      disposers.push(this.ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+        removeSuppressedSettlement(agent, message as { id: MessageId; source?: { kind?: string; senderSessionId?: SessionId } })
+      }))
+      disposers.push(this.ctx.on('subagent/end', info => {
+        if (trackedPendingEnd.delete(info.id)) checkAllEnded()
+      }))
+      // Note: Do NOT resolve trackedPendingEnd on 'agent/disposed'! In @deepseek-ai/dsh-subagent,
+      // handle.dispose() emits 'agent/disposed' BEFORE notifySettlement() delivers 'subagent-settled'
+      // to the parent; only 'subagent/end' is guaranteed to fire AFTER notifySettlement() completes.
+      disposers.push(this.ctx.on('subagent/start', info => {
+        const rootId = this.resolvePrivateSubagentRoot(info.id, info.parentSessionId)
+        if (!rootId || !activeSeatSessionIds.has(rootId)) return
+        cancelledSubagentIds.add(info.id)
+        affectedSessionIds.add(info.id)
+        seatsWithSubagents.add(rootId)
+        trackedPendingEnd.add(info.id)
+        const seatInfo = seatAgents.get(rootId)
+        if (seatInfo) {
+          interruptedSubagentSeatIds.push(seatInfo.seatId)
+          holdSeatMaintenance(seatInfo.agent)
+        }
+        const racedChild = this.ctx.agents.get(info.id)
+        if (racedChild) {
+          racedChild.cancel({ kind: 'user' })
+          if (typeof racedChild.whenIdle === 'function') {
+            localChildIdleWaits.push(Promise.resolve(racedChild.whenIdle()).catch(() => undefined))
+          }
+        } else {
+          try { subagents?.interrupt(info.id, { kind: 'user' }) } catch { /* ignore */ }
         }
       }))
-      if (waitPromises.length) await Promise.allSettled(waitPromises)
+      disposers.push(this.ctx.on('agent/status', ({ agent, status }) => {
+        if (status === 'idle' && seatsWithSubagents.has(agent.id)) {
+          holdSeatMaintenance(agent)
+        }
+      }))
+
+      for (const rootId of seatsWithSubagents) {
+        const seatInfo = seatAgents.get(rootId)
+        if (seatInfo && seatInfo.agent.status === 'idle') {
+          holdSeatMaintenance(seatInfo.agent)
+        }
+      }
+
+      this.settlement.suppressAbortedTurns(targets.map(({ agent, turn }) => ({ sessionId: agent.id, turn })))
+      for (const { agent } of targets) {
+        agent.cancel({ kind: 'user' })
+      }
+
+      // Cancel private descendant subagents deepest-first so children cannot wake intermediate parents.
+      for (const sub of liveSubagents) {
+        const childAgent = this.ctx.agents.get(sub.childId)
+        if (childAgent) {
+          childAgent.cancel({ kind: 'user' })
+          if (typeof childAgent.whenIdle === 'function') {
+            localChildIdleWaits.push(Promise.resolve(childAgent.whenIdle()).catch(() => undefined))
+          }
+          interruptedSubagentSeatIds.push(sub.seatId)
+        } else if (subagents?.interrupt) {
+          try {
+            subagents.interrupt(sub.childId, { kind: 'user' })
+            interruptedSubagentSeatIds.push(sub.seatId)
+          } catch (error) {
+            this.ctx.logger.warn(String(error))
+          }
+        }
+      }
+
+      if (jobs?.kill && jobsToKill.length) {
+        const waitPromises: Promise<unknown>[] = []
+        await Promise.allSettled(jobsToKill.map(async ({ seatId, owner, job }) => {
+          let waitP: Promise<unknown> | undefined
+          if (jobs.wait) {
+            try {
+              waitP = Promise.resolve(jobs.wait(job.id, 5_000, owner)).catch(() => undefined)
+            } catch { /* ignore wait setup error; still proceed to kill */ }
+          }
+          try {
+            await jobs.kill!(job.id, owner, 'team interrupted by user')
+            killedJobSeatIds.push(seatId)
+            if (waitP) waitPromises.push(waitP)
+          } catch (error) {
+            this.ctx.logger.warn(String(error))
+          }
+        }))
+        if (waitPromises.length) await Promise.allSettled(waitPromises)
+      }
+
+      if (localChildIdleWaits.length || trackedPendingEnd.size > 0) {
+        const waits: Promise<unknown>[] = [...localChildIdleWaits]
+        if (trackedPendingEnd.size > 0) {
+          waits.push(new Promise<void>(resolve => {
+            onTrackedEndsEmpty = resolve
+            checkAllEnded()
+          }))
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const settledAll = Promise.allSettled(waits)
+        const timeout = new Promise<void>(resolve => {
+          timer = setTimeout(resolve, 5_000)
+          timer.unref?.()
+        })
+        await Promise.race([settledAll, timeout])
+        if (timer) clearTimeout(timer)
+        onTrackedEndsEmpty = undefined
+      }
+
+      // Final belt-and-suspenders sweep for any subagent-settled notices queued on affected seats.
+      for (const rootId of seatsWithSubagents) {
+        const agent = seatAgents.get(rootId)?.agent
+        if (!agent) continue
+        for (const msg of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
+          removeSuppressedSettlement(agent, msg as { id: MessageId; source?: { kind?: string; senderSessionId?: SessionId } })
+        }
+      }
+      for (const childId of cancelledSubagentIds) {
+        const childAgent = this.ctx.agents.get(childId)
+        if (!childAgent || childAgent.status === 'idle') {
+          this.setPrivateSubagentActive(childId, false)
+        }
+      }
+    } finally {
+      subagentCleanupDone = true
+      releaseMaintenance.resolve()
+      if (maintenancePromises.length) await Promise.allSettled(maintenancePromises)
+      for (const dispose of disposers) dispose()
     }
+
     await this.transport.waitForRunDeliveries(runId)
     await this.settlement.closeAllOpenDelegations(runId)
     this.emit('tasks', runId)
-    const interruptedSeatIds = [...new Set([...targets.map(t => t.seatId), ...killedJobSeatIds])]
+    const interruptedSeatIds = [...new Set([
+      ...targets.map(t => t.seatId),
+      ...killedJobSeatIds,
+      ...interruptedSubagentSeatIds,
+    ])]
     return { interruptedSeatIds, interruptedCount: interruptedSeatIds.length }
   }
   async updateLeaderPolicy(runId: string, policy: LeaderPolicy) {

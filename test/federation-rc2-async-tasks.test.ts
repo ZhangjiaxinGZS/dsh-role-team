@@ -2216,4 +2216,283 @@ describe('v0.7.0-rc.2: Pure Async, Unified Task Projection, Anti-Split-Brain, Sc
       expect(memoryWriteFields.safeParse({ when: 'Valid trigger', title: bad }).success).toBe(false)
     }
   })
+
+  it('Block 10.8: interruptTeam stops real dsh-subagent spawned & nested private subagents, suppresses real notifySettlement ghost wakeups, clears busySeatIds, and keeps roots able to spawn again', async () => {
+    const team = await createFourLayerTeam('zh')
+    const { runId } = team.run
+    const dev1 = await seatAgent(team, 'dev-1')
+    const dev2 = await seatAgent(team, 'dev-2')
+
+    const holdChild = Promise.withResolvers<void>()
+    const holdGrandchild = Promise.withResolvers<void>()
+    const holdDev2 = Promise.withResolvers<void>()
+    let dev1ModelCalls = 0
+    let dev2ModelCalls = 0
+    let child1Id: SessionId | undefined
+    let grandchildId: SessionId | undefined
+    let child2Id: SessionId | undefined
+
+    model.script = async req => {
+      if (req.sessionId === dev1.id) {
+        dev1ModelCalls++
+        return { text: 'dev1 response' }
+      }
+      if (req.sessionId === dev2.id) {
+        dev2ModelCalls++
+        return {
+          text: 'dev2 done',
+          beforeFinish: signal => new Promise<void>(resolve => {
+            if (signal?.aborted) { resolve(); return }
+            const done = () => resolve()
+            holdDev2.promise.then(done)
+            signal?.addEventListener('abort', done, { once: true })
+          }),
+        }
+      }
+      if (req.sessionId === child1Id) {
+        return {
+          text: 'child1 done',
+          beforeFinish: signal => new Promise<void>(resolve => {
+            if (signal?.aborted) { resolve(); return }
+            const done = () => resolve()
+            holdChild.promise.then(done)
+            signal?.addEventListener('abort', done, { once: true })
+          }),
+        }
+      }
+      if (req.sessionId === grandchildId) {
+        return {
+          text: 'grandchild done',
+          beforeFinish: signal => new Promise<void>(resolve => {
+            if (signal?.aborted) { resolve(); return }
+            const done = () => resolve()
+            holdGrandchild.promise.then(done)
+            signal?.addEventListener('abort', done, { once: true })
+          }),
+        }
+      }
+      if (req.sessionId === child2Id) {
+        return { text: 'post-pause child succeeded' }
+      }
+      return { text: 'ok' }
+    }
+
+    try {
+      // 1. Spawn a REAL private subagent under idle dev1, and a REAL nested grandchild under child1!
+      const act1 = await ctx.subagents.startActivation({
+        provider: 'spawn',
+        parent: dev1,
+        name: 'worker-sub',
+        label: 'worker-sub',
+        delivery: 'parent',
+        prompt: [{ type: 'text', text: 'Run long background research' }],
+        maxDepth: 2,
+        signal: new AbortController().signal,
+      })
+      child1Id = act1.childId
+      const child1Agent = ctx.agents.get(child1Id)!
+      expect(child1Agent).toBeDefined()
+      await vi.waitFor(() => { expect(child1Agent.status).toBe('running') }, { timeout: 3_000 })
+
+      const actGrand = await ctx.subagents.startActivation({
+        provider: 'spawn',
+        parent: child1Agent,
+        name: 'leaf-sub',
+        label: 'leaf-sub',
+        delivery: 'parent',
+        prompt: [{ type: 'text', text: 'Run nested leaf subtask' }],
+        maxDepth: 2,
+        signal: new AbortController().signal,
+      })
+      grandchildId = actGrand.childId
+      const grandAgent = ctx.agents.get(grandchildId)!
+      expect(grandAgent).toBeDefined()
+      await vi.waitFor(() => { expect(grandAgent.status).toBe('running') }, { timeout: 3_000 })
+
+      // Also start dev2 running a normal turn in parallel
+      dev2.followup(createUserMessage({ content: [{ type: 'text', text: 'normal dev2 work' }], source: { kind: 'user' } }))
+      await vi.waitFor(() => { expect(dev2.status).toBe('running') }, { timeout: 3_000 })
+
+      // Verify dev1 itself is IDLE while its private subagents are running, yet UI reports dev-1 busy!
+      expect(dev1.status).toBe('idle')
+      const detailBefore = await service.getFederatedTeam({ runId })
+      expect(detailBefore.busySeatIds).toEqual(expect.arrayContaining(['dev-1', 'dev-2']))
+
+      const dev1TurnsBefore = dev1.session.ownEvents().filter(e => e.type === 'turn/start').length
+
+      // 2. Call whole-team pause!
+      const stopped = await service.interruptTeam({ runId })
+      expect(stopped.interruptedSeatIds).toEqual(expect.arrayContaining(['dev-1', 'dev-2']))
+
+      // Both real subagent activations MUST settle as aborted (not still running)!
+      const [res1, resGrand] = await Promise.all([act1.result, actGrand.result])
+      expect(res1.stopReason).toBe('aborted')
+      expect(resGrand.stopReason).toBe('aborted')
+
+      await Promise.all([dev1.whenIdle(), dev2.whenIdle()])
+      await sleep(120)
+
+      // 3. ZERO ghost wakeups on dev1 from real dsh-subagent notifySettlement!
+      expect(dev1.status).toBe('idle')
+      expect(dev1ModelCalls).toBe(0)
+      expect(dev1.session.ownEvents().filter(e => e.type === 'turn/start')).toHaveLength(dev1TurnsBefore)
+
+      // 4. Busy state cleared cleanly!
+      const detailAfter = await service.getFederatedTeam({ runId })
+      expect(detailAfter.busySeatIds).toEqual([])
+
+      // 5. CRITICAL: dev1 root is NOT bricked by closingRoots — it can spawn a new real subagent after pause!
+      const act2 = await ctx.subagents.startActivation({
+        provider: 'spawn',
+        parent: dev1,
+        name: 'resumed-sub',
+        label: 'resumed-sub',
+        delivery: 'parent',
+        prompt: [{ type: 'text', text: 'Quick check after resume' }],
+        maxDepth: 2,
+        signal: new AbortController().signal,
+      })
+      child2Id = act2.childId
+      const res2 = await act2.result
+      expect(res2.stopReason).toBe('completed')
+      await dev1.whenIdle()
+      expect(dev1ModelCalls).toBeGreaterThanOrEqual(1)
+    } finally {
+      holdChild.resolve()
+      holdGrandchild.resolve()
+      holdDev2.resolve()
+      await Promise.allSettled([dev1.whenIdle(), dev2.whenIdle()])
+    }
+  })
+
+  it('Block 10.9: interruptTeam stops external private subagents and awaits/kills ctx.jobs owned by private subagents without waking idle parents', async () => {
+    const team = await createFourLayerTeam('zh')
+    const { runId } = team.run
+    const dev1 = await seatAgent(team, 'dev-1')
+    const dev2 = await seatAgent(team, 'dev-2')
+
+    const extChildId = 'sub-external-1' as SessionId
+    const holdChild1 = Promise.withResolvers<void>()
+    let child1Id: SessionId | undefined
+    let dev1ModelCalls = 0
+    let dev2ModelCalls = 0
+
+    model.script = async req => {
+      if (req.sessionId === dev1.id) { dev1ModelCalls++; return { text: 'dev1' } }
+      if (req.sessionId === dev2.id) { dev2ModelCalls++; return { text: 'dev2' } }
+      if (req.sessionId === child1Id) {
+        return {
+          text: 'child1 done',
+          beforeFinish: signal => new Promise<void>(resolve => {
+            if (signal?.aborted) { resolve(); return }
+            const done = () => resolve()
+            holdChild1.promise.then(done)
+            signal?.addEventListener('abort', done, { once: true })
+          }),
+        }
+      }
+      return { text: 'ok' }
+    }
+
+    const act1 = await ctx.subagents.startActivation({
+      provider: 'spawn',
+      parent: dev1,
+      name: 'job-owner-sub',
+      label: 'job-owner-sub',
+      delivery: 'parent',
+      prompt: [{ type: 'text', text: 'Spawn bg job' }],
+      maxDepth: 2,
+      signal: new AbortController().signal,
+    })
+    child1Id = act1.childId
+    const child1Agent = ctx.agents.get(child1Id)!
+    await vi.waitFor(() => { expect(child1Agent.status).toBe('running') }, { timeout: 3_000 })
+
+    // Mock ctx.jobs with a live job owned by child1Id (subagent session!)
+    let jobStatus: 'running' | 'killed' = 'running'
+    const jobWaitResolvers: Array<() => void> = []
+    let jobWaitedBeforeKill = false
+    const jobsMock = {
+      list(caller?: SessionId) {
+        if (caller === child1Id && jobStatus === 'running') {
+          return [{ id: 'job-sub-1', owner: child1Id, status: 'running' as const }]
+        }
+        return []
+      },
+      wait(id: string) {
+        if (id === 'job-sub-1' && jobStatus === 'running') {
+          jobWaitedBeforeKill = true
+          return new Promise<void>(resolve => { jobWaitResolvers.push(resolve) })
+        }
+        return Promise.resolve()
+      },
+      async kill(id: string) {
+        if (id === 'job-sub-1') {
+          jobStatus = 'killed'
+          for (const r of jobWaitResolvers.splice(0)) r()
+        }
+      },
+    }
+
+    let externalInterrupted = false
+    let externalActive = true
+    const realSubagents = ctx.subagents
+    const origListDescendants = realSubagents.listDescendants.bind(realSubagents)
+    const origInterrupt = realSubagents.interrupt.bind(realSubagents)
+    const listSpy = vi.spyOn(realSubagents, 'listDescendants').mockImplementation(async (rootId, signal) => {
+      if (rootId === dev2.id && externalActive) {
+        return [{ kind: 'child', id: extChildId, parentId: dev2.id, depth: 1, mode: 'external', activity: 'running' } as never]
+      }
+      return origListDescendants(rootId, signal)
+    })
+    const intSpy = vi.spyOn(realSubagents, 'interrupt').mockImplementation((targetId, auth) => {
+      if (targetId === extChildId) {
+        externalInterrupted = true
+        externalActive = false
+        queueMicrotask(() => {
+          dev2.followup(createUserMessage({
+            content: [{ type: 'text', text: 'External subagent stopped.' }],
+            source: {
+              kind: 'subagent-settled',
+              form: 'notice',
+              summary: 'External subagent stopped.',
+              stopReason: 'aborted',
+              senderSessionId: extChildId,
+            } as never,
+          }))
+          ctx.emit('subagent/end', { id: extChildId, parentSessionId: dev2.id, stopReason: 'aborted' } as never)
+        })
+        return
+      }
+      return origInterrupt(targetId, auth)
+    })
+    const origGet = ctx.get.bind(ctx)
+    const getSpy = vi.spyOn(ctx, 'get').mockImplementation(((name: string) => {
+      if (name === 'jobs') return jobsMock
+      return origGet(name as never)
+    }) as never)
+
+    try {
+      ctx.emit('subagent/start', { id: extChildId, parentSessionId: dev2.id } as never)
+      const stopped = await service.interruptTeam({ runId })
+      expect(stopped.interruptedSeatIds).toEqual(expect.arrayContaining(['dev-1', 'dev-2']))
+      expect(jobWaitedBeforeKill).toBe(true)
+      expect(jobStatus).toBe('killed')
+      expect(externalInterrupted).toBe(true)
+
+      const res1 = await act1.result
+      expect(res1.stopReason).toBe('aborted')
+      await Promise.all([dev1.whenIdle(), dev2.whenIdle()])
+      await sleep(100)
+      expect(dev1ModelCalls).toBe(0)
+      expect(dev2ModelCalls).toBe(0)
+      expect((await service.getFederatedTeam({ runId })).busySeatIds).toEqual([])
+    } finally {
+      listSpy.mockRestore()
+      intSpy.mockRestore()
+      getSpy.mockRestore()
+      holdChild1.resolve()
+      await Promise.allSettled([dev1.whenIdle(), dev2.whenIdle()])
+    }
+  })
 })

@@ -763,19 +763,42 @@ export class TeamRuntime {
     const { run, seats } = this.getTeam(runId)
     if (run.status !== 'active') throw new Error('Team is not active')
     const interruptedSeatIds: string[] = []
-    for (const seat of seats) {
-      if (seat.status !== 'active') continue
+    const activeSeats = seats.filter(s => s.status === 'active')
+    const seatBySession = new Map<string, string>(activeSeats.map(s => [s.currentSessionId, s.seatId]))
+    const subagents = this.native.ctx.get('subagents')
+    // Also stop any running private descendant subagents spawned beneath team seats (deepest-first).
+    if (subagents) {
+      try {
+        const descendants = await subagents.listDescendants(run.rootSessionId as SessionId)
+        const nonSeatRunning = descendants
+          .filter((d): d is Extract<typeof d, { kind: 'child' }> => d.kind === 'child' && !seatBySession.has(d.id))
+          .sort((a, b) => b.depth - a.depth)
+        for (const child of nonSeatRunning) {
+          const childAgent = this.native.ctx.agents?.get(child.id)
+          const active = childAgent?.status === 'running'
+            || (child.mode === 'external' && child.activity === 'running')
+            || ('status' in child && child.status === 'running')
+          if (!active) continue
+          if (childAgent) childAgent.cancel({ kind: 'user' })
+          else subagents.interrupt(child.id, { kind: 'user' })
+          const ownerSeatId = seatBySession.get(child.parentId) ?? activeSeats.find(s => s.currentSessionId === run.rootSessionId)?.seatId
+          if (ownerSeatId) interruptedSeatIds.push(ownerSeatId)
+        }
+      } catch { /* Optional descendant catalog unavailable. */ }
+    }
+    for (const seat of activeSeats) {
       const id = seat.currentSessionId as SessionId
       const agent = this.native.ctx.agents?.get(id)
       if (agent?.status !== 'running') continue
-      if (seat.parentSeatId && this.native.ctx.get('subagents')) {
-        this.native.ctx.subagents.interruptByUser(id)
+      if (seat.parentSeatId && subagents) {
+        subagents.interruptByUser(id)
       } else {
         agent.cancel({ kind: 'user' })
       }
       interruptedSeatIds.push(seat.seatId)
     }
-    return { interruptedSeatIds, interruptedCount: interruptedSeatIds.length }
+    const uniqueSeatIds = [...new Set(interruptedSeatIds)]
+    return { interruptedSeatIds: uniqueSeatIds, interruptedCount: uniqueSeatIds.length }
   }
   async archiveImpact(runId: string) {
     const { rootSessionId } = this.getTeam(runId).run
