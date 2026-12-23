@@ -17,7 +17,7 @@
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff" alt="npm version" /></a>
     <img src="https://img.shields.io/badge/DSH-0.3.x-4D6BFE?style=flat-square" alt="DeepSeek Harness compatibility" />
-    <img src="https://img.shields.io/badge/tests-1%2C277%20passing-10b981?style=flat-square" alt="1,277 passing unit tests" />
+    <img src="https://img.shields.io/badge/tests-1%2C279%20passing-10b981?style=flat-square" alt="1,279 passing unit tests" />
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="MIT License" /></a>
     <a href="https://dshfind.com/en/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=en" alt="Listed on dshfind" /></a>
@@ -40,7 +40,7 @@
 
 ```sh
 # Install into DeepSeek Harness (0.3.x) in 10 seconds — zero parallel runtimes, zero vector DBs
-dsh plugin add dsh-role-team@0.7.0-rc.2
+dsh plugin add dsh-role-team
 ```
 
 > Web/Desktop profile flags, Mainland China mirror, isolated local build, and lossless `0.6.x` migration are in [Quick Start & Upgrade](#quick-start--upgrade).
@@ -205,7 +205,7 @@ Each of the 7 mechanisms below was engineered from real failure modes surfaced d
 
 ## Benchmarks & Honest Scope
 
-All numbers below come from isolated-host runs with deterministic external graders and independent re-judging (`0` cherry-picking), backed by **1,277 / 1,277** passing automated tests (37 test files). Raw ledgers, failure breakdowns, and reproduction scripts live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+All numbers below come from isolated-host runs with deterministic external graders and independent re-judging (`0` cherry-picking), backed by **1,279 / 1,279** passing automated tests (37 test files). Raw ledgers, failure breakdowns, and reproduction scripts live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ### A. Multi-Layer Topology Scaling
 
@@ -266,17 +266,17 @@ There is no universal topology (forcing 3 layers onto 12 independent tasks slowe
 
 ```sh
 # Install into your active DSH profile
-dsh plugin add dsh-role-team@0.7.0-rc.2
+dsh plugin add dsh-role-team
 
 # Or target Web / Desktop profiles explicitly
-dsh plugin --profile web add dsh-role-team@0.7.0-rc.2
-dsh plugin --profile desktop add dsh-role-team@0.7.0-rc.2
+dsh plugin --profile web add dsh-role-team
+dsh plugin --profile desktop add dsh-role-team
 
 # Mainland China registry mirror
-npm_config_registry=https://registry.npmmirror.com dsh plugin add dsh-role-team@0.7.0-rc.2
+npm_config_registry=https://registry.npmmirror.com dsh plugin add dsh-role-team
 ```
 
-> **DSH Desktop UI install**: Open **Plugins → Add plugin**, enter `dsh-role-team@0.7.0-rc.2`, and confirm (users in Mainland China can switch the registry source to `registry.npmmirror.com`; Desktop and Web maintain separate profiles).
+> **DSH Desktop UI install**: Open **Plugins → Add plugin**, enter `dsh-role-team`, and confirm (users in Mainland China can switch the registry source to `registry.npmmirror.com`; Desktop and Web maintain separate profiles).
 
 <details>
 <summary>Build and test from a local checkout (isolated loopback profile, zero touch to ~/.dsh)</summary>

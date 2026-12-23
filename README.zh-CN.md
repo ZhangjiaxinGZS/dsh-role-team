@@ -17,7 +17,7 @@
   <p>
     <a href="https://www.npmjs.com/package/dsh-role-team"><img src="https://img.shields.io/npm/v/dsh-role-team?style=flat-square&amp;color=4b6fff&amp;label=npm" alt="npm 版本" /></a>
     <img src="https://img.shields.io/badge/DSH-0.3.x-4D6BFE?style=flat-square" alt="DeepSeek Harness 兼容版本" />
-    <img src="https://img.shields.io/badge/tests-1%2C277%20passing-10b981?style=flat-square" alt="1,277 项自动化测试通过" />
+    <img src="https://img.shields.io/badge/tests-1%2C279%20passing-10b981?style=flat-square" alt="1,279 项自动化测试通过" />
     <a href="https://github.com/ZhangjiaxinGZS/dsh-role-team/stargazers"><img src="https://img.shields.io/github/stars/ZhangjiaxinGZS/dsh-role-team?style=flat-square" alt="GitHub Stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/ZhangjiaxinGZS/dsh-role-team?style=flat-square&amp;label=%E8%AE%B8%E5%8F%AF" alt="MIT 许可证" /></a>
     <a href="https://dshfind.com/zh/plugins/ZhangjiaxinGZS/dsh-role-team?ref=badge"><img src="https://dshfind.com/api/badge/ZhangjiaxinGZS/dsh-role-team?lang=zh" alt="dshfind 收录" /></a>
@@ -36,7 +36,7 @@
 
 ```sh
 # 10 秒装进 DeepSeek Harness（0.3.x），零外部依赖、零向量库
-dsh plugin add dsh-role-team@0.7.0-rc.2
+dsh plugin add dsh-role-team
 ```
 
 > 中国大陆加速镜像、Web / Desktop 分端安装、本地源码隔离试跑及 `0.6.x` 一键迁移，见文末 [快速开始与升级迁移](#快速开始与升级迁移)。
@@ -216,7 +216,7 @@ update_scoped_brief({ text, ownScopes: ["src/payments/index.ts"], expectedHash }
 
 ## 双判实测与诚实适用边界
 
-全部数据均产自隔离真实 DeepSeek Harness 宿主、外部确定性评测器与独立复核（零挑样本），并配有 **1,277 / 1,277** 项全绿自动化测试（37 个测试文件）。完整原始账本、失败样本与复现脚本见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+全部数据均产自隔离真实 DeepSeek Harness 宿主、外部确定性评测器与独立复核（零挑样本），并配有 **1,279 / 1,279** 项全绿自动化测试（37 个测试文件）。完整原始账本、失败样本与复现脚本见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 <p align="center">
   <img src="docs/articles/assets/fig9-layers-contrast.png" alt="单人 vs 2 层 vs 3 层 vs 4 层在 Jinja 851 与 Cookiecutter 367 上的实测对比" width="88%" />
@@ -281,17 +281,17 @@ update_scoped_brief({ text, ownScopes: ["src/payments/index.ts"], expectedHash }
 
 ```sh
 # 安装到当前默认配置
-dsh plugin add dsh-role-team@0.7.0-rc.2
+dsh plugin add dsh-role-team
 
 # 或分别指定 Web / Desktop 配置
-dsh plugin --profile web add dsh-role-team@0.7.0-rc.2
-dsh plugin --profile desktop add dsh-role-team@0.7.0-rc.2
+dsh plugin --profile web add dsh-role-team
+dsh plugin --profile desktop add dsh-role-team
 
 # 中国大陆 npm 镜像加速
-npm_config_registry=https://registry.npmmirror.com dsh plugin add dsh-role-team@0.7.0-rc.2
+npm_config_registry=https://registry.npmmirror.com dsh plugin add dsh-role-team
 ```
 
-> **DSH 桌面端可视化安装**：侧栏打开 **插件 → 添加插件**，输入 `dsh-role-team@0.7.0-rc.2` 即可安装（中国大陆用户可直接在安装源中选择「中国大陆镜像源」`registry.npmmirror.com`；桌面端与 Web 端各自使用独立 profile）。
+> **DSH 桌面端可视化安装**：侧栏打开 **插件 → 添加插件**，输入 `dsh-role-team` 即可安装（中国大陆用户可直接在安装源中选择「中国大陆镜像源」`registry.npmmirror.com`；桌面端与 Web 端各自使用独立 profile）。
 
 <details>
 <summary>从本地源码隔离构建并试跑（零触碰你现有的 ~/.dsh）</summary>

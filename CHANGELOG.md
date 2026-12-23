@@ -4,6 +4,22 @@ All notable changes to `dsh-role-team` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-23
+
+First stable `0.7.x` release, graduating the federated multi-root multi-agent runtime, pure-async host kernel (`stagedReports`, `pendingSchedules`, `QuestionCoalescer`, `interruptEpoch`), live `ctx.jobs` & private subagent activity awareness, anti-split-brain arbitrary-layer intervention, localized locks, and DSH Go / mobile workbench from `0.7.0-rc.1`–`0.7.0-rc.2`.
+
+### Fixed & Improved (since `0.7.0-rc.2`)
+- **Clean whole-team pause with private subagents & subagent-owned background jobs (`interruptTeam`)**:
+  - Cancels all live private descendant subagents (local, nested grandchild, and external) deepest-first, plus awaits and kills `ctx.jobs` owned by both seats and their private subagents.
+  - Holds affected idle seats inside native `agent.runMaintenance()` with a scoped `subagent-settled` inbox guard until `subagent/end` completes—preventing `dsh-subagent`'s `notifySettlement` from ghost-waking paused seats while keeping every seat reusable for future subagents (avoiding `drainDescendants`'s permanent root-closing latch).
+  - Updated legacy `native-tree-v1` `interruptTeam` to stop non-seat running descendant subagents deepest-first as well.
+- **Unified skill-based experience layering & compaction recovery in coaching sessions**:
+  - Replaced full-body experience inlining in private role coaching sessions with the shared `installMemoryLayering` (`role-exp-*` scoped runtime skills) and `ExperienceJournal` compaction recovery—cutting coaching prompt size dramatically for experience-rich roles (preventing single-message context bloat and upstream CLI truncation) while preserving live skill refresh on create/revise/delete/external-edit conflicts and accepting either `memoryId` or `role-exp-<memoryId>` in coaching CRUD tools.
+- **Cleaner workbench footer**: Removed the redundant bottom `.rt-async-progress-bar` banner now that live running/delegated/approval states are already surfaced cleanly in the top member bar, expanded tree, and sidebar.
+- **Documentation & Verification**:
+  - Published native English two-part engineering deep dives (`docs/articles/01-roles-memory-and-layers.en.md`, `02-runtime-mechanisms-under-the-hood.en.md`) with 23 localized diagrams (`docs/articles/assets-en/`), added `screenshots.json`, and updated `README.md` / `README.zh-CN.md` for stable `v0.7.0` installation.
+  - Verified with **1,279 / 1,279** passing automated tests across 37 test suites (including real `@deepseek-ai/dsh-subagent` nested-subagent pause regression tests).
+
 ## [0.7.0-rc.2] - 2026-12-22
 
 ### Added
