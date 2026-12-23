@@ -19,6 +19,10 @@ export interface MemoryLayeringOptions {
   baseMemoryHashes?: () => Readonly<Record<string, string>> | undefined
   /** Latest published revision number used in [New rN] / [Updated rN] tags. */
   revisionOf?: () => number | undefined
+  /** Include exact memoryId in skill catalog/content and inline fallback (used by coaching CRUD tools). */
+  includeMemoryId?: boolean
+  /** Custom hint text when memories are exposed via the role-exp-* skill channel. */
+  onDemandHint?: (count: number) => string
 }
 
 function skillName(id: string) {
@@ -95,8 +99,9 @@ export function installMemoryLayering(
               if (prevHash === undefined) tag = locale === 'en' ? `[New r${rev}] ` : `[新增 r${rev}] `
               else if (prevHash !== memoryContentHash(entry)) tag = locale === 'en' ? `[Updated r${rev}] ` : `[已更新 r${rev}] `
             }
+            const prefix = options?.includeMemoryId ? `[Role experience ${meta.id}] ` : '[Role experience] '
             return { name, locator: meta.id, provider: 'role-team-experience', source: 'runtime', rank: Number.MAX_SAFE_INTEGER,
-              description: tag + '[Role experience] ' + meta.title + (meta.when ? ' — ' + meta.when : ''),
+              description: tag + prefix + meta.title + (meta.when ? ' — ' + meta.when : ''),
               whenToUse: meta.when, invocation: { modelInvocable: true, userInvocable: false } }
           })
           return { candidates, complete: inherited.complete }
@@ -105,8 +110,9 @@ export function installMemoryLayering(
           if (viewOptions.scope !== agent) return
           const entry = plan().onDemand.find(m => m.meta.id === candidate.locator)
           if (!entry) return
-          const { title } = entry.meta
-          const content = title && !entry.body.startsWith(title) ? title + '\n' + entry.body : entry.body
+          const { title, id } = entry.meta
+          const body = title && !entry.body.startsWith(title) ? title + '\n' + entry.body : entry.body
+          const content = options?.includeMemoryId ? `[memoryId: ${id}]\n` + body : body
           return { ...candidate, content }
         },
       }
@@ -121,6 +127,15 @@ export function installMemoryLayering(
       return next()
     }, { prepend: true })
   }
+  const formatInline = (entry: MemorySnapshot['memories'][number]) =>
+    options?.includeMemoryId ? `[${entry.meta.id}] ` + inlineText(entry) : inlineText(entry)
+  const formatHint = (count: number) => {
+    if (!count) return ''
+    if (options?.onDemandHint) return options.onDemandHint(count)
+    return locale === 'en'
+      ? `There are ${count} role-exp-* experiences. Inspect the task inputs first, then use skill only for entries whose descriptions match.`
+      : `另有 ${count} 条 role-exp-* 角色经验。先查看当前任务输入确认具体场景，再仅对描述命中的条目用 skill 查阅全文。`
+  }
   let latchedBaseContext: string | undefined
   return {
     refresh: plan,
@@ -131,17 +146,11 @@ export function installMemoryLayering(
         // hot upgrades and never both rewrite the static prefix and double-inject via <role-upgrade-delta>.
         if (latchedBaseContext !== undefined) return latchedBaseContext
         const { inline, onDemand } = splitMemories(base.memories, channelAvailable(base))
-        const hint = !onDemand.length ? '' : locale === 'en'
-          ? `There are ${onDemand.length} role-exp-* experiences. Inspect the task inputs first, then use skill only for entries whose descriptions match.`
-          : `另有 ${onDemand.length} 条 role-exp-* 角色经验。先查看当前任务输入确认具体场景，再仅对描述命中的条目用 skill 查阅全文。`
-        latchedBaseContext = [inline.map(inlineText).join('\n').slice(0, 16000), hint].filter(Boolean).join('\n')
+        latchedBaseContext = [inline.map(formatInline).join('\n').slice(0, 16000), formatHint(onDemand.length)].filter(Boolean).join('\n')
         return latchedBaseContext
       }
       const { inline, onDemand } = plan()
-      const hint = !onDemand.length ? '' : locale === 'en'
-        ? `There are ${onDemand.length} role-exp-* experiences. Inspect the task inputs first, then use skill only for entries whose descriptions match.`
-        : `另有 ${onDemand.length} 条 role-exp-* 角色经验。先查看当前任务输入确认具体场景，再仅对描述命中的条目用 skill 查阅全文。`
-      return [inline.map(inlineText).join('\n').slice(0, 16000), hint].filter(Boolean).join('\n')
+      return [inline.map(formatInline).join('\n').slice(0, 16000), formatHint(onDemand.length)].filter(Boolean).join('\n')
     },
   }
 }

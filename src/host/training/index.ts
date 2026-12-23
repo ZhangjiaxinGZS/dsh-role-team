@@ -5,10 +5,12 @@ import { directory } from '../role-store/files.js'
 import { z } from 'zod'
 import { deletedExperienceDiff, experienceDiff, roleDiff, trainingReceipt, trainingRecordType, type TrainingReceipt } from '../../shared/role-diff.js'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { fileId, roleMeta, memoryMeta, memoryWriteFields, type EditResult, type IndexRecord } from '../../shared/index.js'
+import { roleExperienceSkillName } from '../../shared/role-delta.js'
 import type { Input } from '../../shared/runtime.js'
 import { coachingGuidance } from './write-boundary.js'
 import { RoleStore } from '../role-store/index.js'
@@ -18,6 +20,7 @@ import { trainingTools, workspacePath, installRolePrompt } from '../isolation/in
 import { installTeamReview } from './team-review.js'
 import type { FederatedRuntimeView } from '../federation/types.js'
 import type { TeamRuntime } from '../team-runtime/index.js'
+import { ExperienceJournal, installMemoryLayering } from '../team-runtime/memory-layering.js'
 import type { NativeTeam } from '../team-runtime/native.js'
 
 type Training = IndexRecord<'training_sessions'>
@@ -234,7 +237,25 @@ export class TrainingRuntime {
         : undefined
     }
     let snapshot = await loadSnapshot()
-    const readPublishedExperience = async (memoryId: string, changed: string) => {
+    let refreshMemories: (() => void) | undefined
+    const syncSnapshot = async () => {
+      snapshot = await loadSnapshot()
+      refreshMemories?.()
+    }
+    const resolveMemoryId = (raw: string) => {
+      const memories = snapshot?.memories ?? []
+      if (memories.some(m => m.meta.id === raw)) return raw
+      if (raw.startsWith('role-exp-')) {
+        const direct = memories.filter(m => roleExperienceSkillName(m.meta.id) === raw)
+        if (direct.length === 1) return direct[0].meta.id
+        const stripped = raw.replace(/-\d+$/, '')
+        const baseMatch = memories.filter(m => roleExperienceSkillName(m.meta.id) === stripped)
+        if (baseMatch.length === 1) return baseMatch[0].meta.id
+      }
+      return raw
+    }
+    const readPublishedExperience = async (rawMemoryId: string, changed: string) => {
+      const memoryId = resolveMemoryId(rawMemoryId)
       const known = snapshot?.memories.find(m => m.meta.id === memoryId)
       if (!known) throw new Error('Unknown published experience for this role')
       // Other tools in this turn may publish unrelated edits. Check only the target
@@ -243,10 +264,10 @@ export class TrainingRuntime {
       const current = file && parseMarkdown(file.text, memoryMeta, memoryId, 'memory.md')
       if (!file || !current || current.body !== known.body
         || current.meta.title !== known.meta.title || current.meta.when !== known.meta.when) {
-        snapshot = await loadSnapshot()
+        await syncSnapshot()
         throw new Error(changed)
       }
-      return { current, file }
+      return { memoryId, current, file }
     }
     const presets = this.native.ctx.get('permissionPresets')
     if (row.initializing && presets) {
@@ -262,6 +283,56 @@ export class TrainingRuntime {
     const locale = row.locale ?? 'zh'
     const guidance = coachingGuidance[locale]
     const reviewPrompt = await installTeamReview(team, agent, row, scope)
+    const emptySnapshot = { role: { meta: { id: row.roleId, name: row.roleId }, body: '' }, memories: [] }
+    const memories = installMemoryLayering(
+      agent,
+      () => snapshot ?? emptySnapshot,
+      locale,
+      scope,
+      {
+        includeMemoryId: true,
+        onDemandHint: (count) => locale === 'en'
+          ? `There are ${count} saved role-exp-* long-term experiences. Inspect the current request first, and call skill on matching entries to read full contents before answering from, revising, or deleting them.`
+          : `已保存 ${count} 条 role-exp-* 长期经验。先看当前问题，仅对相关条目调用 skill 查阅完整正文；修订（revise_experience）或删除（delete_experience）前先用 skill 核对原文。`,
+      },
+    )
+    refreshMemories = () => { memories.refresh() }
+    const experienceJournal = new ExperienceJournal()
+    let backlog: SessionEvent[] | undefined = []
+    const stopJournal = scope.on('session/event', (session, e) => {
+      if (session !== agent.session || !session.isOwnSeq(e.seq)) return
+      if (backlog) backlog.push(e)
+      else experienceJournal.observe(e)
+    })
+    try {
+      const query = scope.get('sessionQuery')
+      if (query) {
+        using cut = await query.observeSession(agent.id, { projectionMode: 'none' })
+        for (let i: number = cut.inheritedEventCount; i < cut.events.length; i++) experienceJournal.observe(cut.events[i])
+        for (const e of backlog) if (e.seq > cut.cursor) experienceJournal.observe(e)
+      }
+      backlog = undefined
+    } catch (error) { stopJournal(); throw error }
+    scope.on('agent/pre-step', async (payload, next) => {
+      if (payload.agent !== agent) return next()
+      const decision = await next()
+      if (decision.kind !== 'enter') return decision
+      const en = locale === 'en'
+      const recovery = experienceJournal.recovery(en)
+      if (!recovery) return decision
+      const { text: body, names, restored } = recovery
+      const notice = createUserMessage({
+        source: {
+          kind: 'team-experience-recovery',
+          form: 'notice',
+          names,
+          restored,
+          summary: en ? 'Compacted experiences' : '已压缩的经验',
+        },
+        content: [{ type: 'text', text: body }],
+      })
+      return { ...decision, messages: [...decision.messages, notice] }
+    })
     installRolePrompt(agent, () =>
       [
         row.locale === 'en'
@@ -275,7 +346,7 @@ export class TrainingRuntime {
         snapshot?.role.meta.name ?? row.roleId,
         snapshot?.role.meta.summary,
         snapshot?.role.body,
-        ...(snapshot?.memories.map((m) => '[' + m.meta.id + '] ' + m.meta.title + (m.meta.when ? ' — ' + m.meta.when : '') + '\n' + m.body) ?? []),
+        memories.context(),
       ]
         .filter(Boolean)
         .join('\n'),
@@ -331,7 +402,7 @@ export class TrainingRuntime {
             })
             if (!result.ok && result.code === 'conflict') {
               base = result.current
-              snapshot = await loadSnapshot()
+              await syncSnapshot()
               throw new Error(
                 'Role changed. Merge your updates with these current settings: ' + (base?.text ?? ''),
               )
@@ -342,26 +413,29 @@ export class TrainingRuntime {
             if (!result.unchanged && diff.changes.length) receipt = { kind: 'role-team-change', revision: status.publishedRevision!,
               summary: diff.summary, changes: diff.changes }
           } else if (name === 'delete_experience') {
-            const { memoryId } = inputs[3].parse(args)
-            const changed = 'The experience changed. Review the latest experience and confirm deletion again.'
-            const { current, file } = await readPublishedExperience(memoryId, changed)
+            const { memoryId: rawMemoryId } = inputs[3].parse(args)
+            const changed = 'The experience changed. Reload it via skill to review the latest experience and confirm deletion again.'
+            const { memoryId, current, file } = await readPublishedExperience(rawMemoryId, changed)
             const result = await this.roles.deleteDocument({ ...ref, memoryId, expectedHash: file.hash })
             if (!result.ok && result.code === 'conflict') {
-              snapshot = await loadSnapshot()
+              await syncSnapshot()
               throw new Error(changed)
             }
             const { status } = saved(result)
             receipt = { kind: 'role-team-change', revision: status.publishedRevision!,
               ...deletedExperienceDiff({ ...current.meta, body: current.body }) }
           } else if (name === 'revise_experience') {
-            const { memoryId, title, body, when } = inputs[2].parse(args)
-            const { current, file } = await readPublishedExperience(
-              memoryId, 'The experience changed. Check the updated role profile before editing.',
-            )
+            const { memoryId: rawMemoryId, title, body, when } = inputs[2].parse(args)
+            const changed = 'The experience changed. Reload it via skill to inspect the latest content before editing.'
+            const { memoryId, current, file } = await readPublishedExperience(rawMemoryId, changed)
             const meta = { ...current.meta, title, when, load: 'on_demand' as const }
             const result = await this.roles.saveDocumentWithOutcome({
               ...ref, memoryId, expectedHash: file.hash, text: serializeMarkdown(meta, body),
             })
+            if (!result.ok && result.code === 'conflict') {
+              await syncSnapshot()
+              throw new Error(changed)
+            }
             const { status } = saved(result)
             if (!result.unchanged) receipt = { kind: 'role-team-change',
               revision: status.publishedRevision!, ...experienceDiff({ ...current.meta, body: current.body }, { ...meta, body }) }
@@ -372,7 +446,7 @@ export class TrainingRuntime {
           if (receipt) appendPluginRecord(agent.session, trainingRecordType, {
             callId: exec.callId ?? 'rt-' + receipt.revision, receipt,
           })
-          snapshot = await loadSnapshot()
+          await syncSnapshot()
           return receipt ?? null
         },
       }),

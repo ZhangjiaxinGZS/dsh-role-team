@@ -3025,28 +3025,56 @@ it('accepts old RPC load values, writes on_demand and deduplicates legacy files 
   await expect(service.rememberExperience({ ...input, when: 'A different situation' })).rejects.toThrow('different trigger')
 })
 
-it('M3 coaches see every full card and metadata-only revisions return a routing diff', async () => {
+it('M3 coaches layer experiences through role-exp-* skills on demand and metadata-only revisions return a routing diff', async () => {
+  await ctx.plugin(SkillRegistry)
+  registerSkillTool()
   const training = await service.createTraining({ roleId, mode: 'coach' })
   const { sessionId } = training
   const body = 'a'.repeat(17000) + 'first-end'
+  const secondBody = 'b'.repeat(17000) + 'second-end'
   await tool(sessionId, 'remember_experience', { ...memoryFields, body, when: 'old trigger' })
-  await tool(sessionId, 'remember_experience', { ...memoryFields, body: 'b'.repeat(17000) + 'second-end' })
+  await tool(sessionId, 'remember_experience', { ...memoryFields, body: secondBody })
   const agent = ctx.agents.get(sessionId as SessionId)!
   const text = (await agent.ctx.systemPrompt.assemble({ scope: agent })).sections.find(s => s.name === 'role-team-role')!.text
   expect(text).not.toContain('on_demand')
-  expect(text).toContain('old trigger')
-  expect(text).toContain('first-end')
-  expect(text).toContain('second-end')
+  expect(text).toContain('role-exp-*')
+  // Full experience bodies are served via scoped role-exp-* skills instead of bloating the static coaching prompt.
+  expect(text).not.toContain('first-end')
+  expect(text).not.toContain('second-end')
   const cards = (await service.readSnapshot(roleId, 3)).memories
-  const { meta } = cards.find(m => m.body === body)!
-  const args = { memoryId: meta.id, title: meta.title, body, when: 'new trigger' }
+  const firstCard = cards.find(m => m.body === body)!
+  const secondCard = cards.find(m => m.body === secondBody)!
+  const catalog = await ctx.skills.list({ scope: agent })
+  const firstSkill = catalog.find(s => s.name === 'role-exp-' + firstCard.meta.id)!
+  const secondSkill = catalog.find(s => s.name === 'role-exp-' + secondCard.meta.id)!
+  expect(firstSkill.description).toContain(firstCard.meta.id)
+  expect(firstSkill.description).toContain('old trigger')
+  expect(secondSkill.description).toContain(secondCard.meta.id)
+  // Scoped skills return full untruncated bodies (beyond 16KB) and include [memoryId: ...].
+  const firstContent = (await ctx.skills.get(firstSkill.name, { scope: agent }))?.content ?? ''
+  const secondContent = (await ctx.skills.get(secondSkill.name, { scope: agent }))?.content ?? ''
+  expect(firstContent).toContain('[memoryId: ' + firstCard.meta.id + ']')
+  expect(firstContent).toContain('first-end')
+  expect(secondContent).toContain('second-end')
+  // Coaching tools accept either exact memoryId or role-exp-<memoryId> skill name seamlessly.
+  const { meta } = firstCard
+  const args = { memoryId: 'role-exp-' + meta.id, title: meta.title, body, when: 'new trigger' }
   expect(await tool(sessionId, 'revise_experience', args)).toMatchObject({
     isError: false, meta: { changes: [{ routingHunks: [{ lines: ['-when: old trigger', '+when: new trigger'] }] }] },
   })
-  for (const [name, fields] of [['revise_experience', args], ['remember_experience', { ...memoryFields, body: 'another entry' }]] as const) {
+  const updatedCatalog = await ctx.skills.list({ scope: agent })
+  expect(updatedCatalog.find(s => s.name === firstSkill.name)?.description).toContain('new trigger')
+  for (const [name, fields] of [['revise_experience', { ...args, memoryId: meta.id }], ['remember_experience', { ...memoryFields, body: 'another entry' }]] as const) {
     expect((await tool(sessionId, name, { ...fields, when: 'For every bash result, check the exit code.' })).isError).toBe(false)
   }
   expect((await service.readSnapshot(roleId, 4)).memories.find(m => m.meta.id === meta.id)?.meta).toMatchObject({ load: 'on_demand', when: 'new trigger' })
+  // External edit conflict refreshes the scoped skill registry and delete_experience removes the skill.
+  const secondFile = (await service.readDocument({ roleId, memoryId: secondCard.meta.id }))!
+  await writeFile(join(folder, 'roles', roleId, 'memories', secondCard.meta.id + '.md'), secondFile.text.replace('second-end', 'external-tail'))
+  expect(await tool(sessionId, 'delete_experience', { memoryId: secondSkill.name })).toMatchObject({ isError: true })
+  expect((await ctx.skills.get(secondSkill.name, { scope: agent }))?.content).toContain('external-tail')
+  expect(await tool(sessionId, 'delete_experience', { memoryId: secondSkill.name })).toMatchObject({ isError: false })
+  expect(await ctx.skills.get(secondSkill.name, { scope: agent })).toBeUndefined()
 })
 
 it.each(['remember_experience', 'revise_experience'])('requires complete routing and a title for %s before publishing', async name => {
