@@ -27,10 +27,24 @@ export const timingFields = {
 }
 export const toolTiming = z.strictObject(timingFields)
 export function scheduleTiming(input: Partial<z.infer<typeof toolTiming>>) {
-  const { kind, ...fields } = input
-  if (kind === 'daily' || kind === 'weekly' || kind === 'cron') return { kind, [kind]: fields }
-  if (!kind && !Object.keys(fields).length) return undefined
-  return { kind, ...fields }
+  const { kind, after_seconds, at, time, time_zone, weekdays, expression, every_seconds, rrule } = input
+  if (!kind) {
+    const hasAny = after_seconds !== undefined || at !== undefined || time !== undefined || time_zone !== undefined ||
+      weekdays !== undefined || expression !== undefined || every_seconds !== undefined || rrule !== undefined
+    if (!hasAny) return undefined
+    return input
+  }
+  const omitUndefined = <T extends Record<string, unknown>>(obj: T) =>
+    Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined))
+  switch (kind) {
+    case 'after': return omitUndefined({ kind, after_seconds })
+    case 'at': return omitUndefined({ kind, at })
+    case 'every': return omitUndefined({ kind, every_seconds })
+    case 'rrule': return omitUndefined({ kind, rrule })
+    case 'daily': return { kind, daily: omitUndefined({ time, time_zone }) }
+    case 'weekly': return { kind, weekly: omitUndefined({ time, time_zone, weekdays }) }
+    case 'cron': return { kind, cron: omitUndefined({ expression, time_zone }) }
+  }
 }
 function rule(task: ScheduleCatalogEntry): Timing {
   switch (task.kind) {

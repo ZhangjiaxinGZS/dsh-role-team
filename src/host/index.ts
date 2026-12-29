@@ -1,6 +1,8 @@
+import { randomBytes } from 'node:crypto'
 import { readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
+import { z } from 'zod'
 import { Service, type Context, type Volatile } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-file-reference'
 import type RemoteAccess from '@deepseek-ai/dsh-api-remote-access'
@@ -13,13 +15,27 @@ import { FederationError } from '../shared/federation.js'
 import { ScopedBriefError } from './federation/briefs.js'
 import { FederationRuntime } from './federation/runtime.js'
 import { FederationStore, federationDomain } from './federation/store.js'
+import { withFederationFile } from './federation/tasks.js'
 import { TeamRuntime } from './team-runtime/index.js'
 import { NativeTeam } from './team-runtime/native.js'
 import { reviewTeams } from './training/team-review.js'
 import { runtimeMethods, type Input } from '../shared/runtime.js'
 import { defaultRoleDir, RoleStore } from './role-store/index.js'
 import { repository, teamDomain } from './storage/index.js'
-import type { DeleteRequest, EditRequest, FileRef, RoleTeamRpc } from '../shared/index.js'
+import {
+  modelPreset,
+  type DeleteRequest,
+  type EditRequest,
+  type FileRef,
+  type ModelPreset,
+  type RoleTeamRpc,
+} from '../shared/index.js'
+
+const MAX_MODEL_PRESETS = 50
+const modelPresetsFile = z.strictObject({
+  version: z.literal(1),
+  presets: z.array(modelPreset),
+})
 
 type FederationFailureDetails = {
   blockingSeatNames?: string[]
@@ -221,7 +237,23 @@ export default class RoleTeamService extends TypertRemoteService implements Role
         if (visible(canonical) && (await stat(canonical)).isDirectory()) return canonical
       } catch { /* Missing, unreadable, or dangling entry. */ }
     }
-    const paths = await Promise.all((this.ctx.get('workspaceRegistry')?.list() ?? []).map(ws => directory(ws.path)))
+    const registry = this.ctx.get('workspaceRegistry')
+    const workspacePath = (ws: { defaultEnvironmentId?: unknown; path?: string }) => {
+      if (ws.defaultEnvironmentId !== undefined && registry?.environments?.mainDirectory) {
+        try {
+          return registry.environments.mainDirectory(ws.defaultEnvironmentId as never)
+        } catch {
+          return undefined
+        }
+      }
+      return ws.path
+    }
+    const paths = await Promise.all(
+      (registry?.list() ?? []).map(ws => {
+        const dir = workspacePath(ws as { defaultEnvironmentId?: unknown; path?: string })
+        return dir ? directory(dir) : undefined
+      }),
+    )
     const workspaces = [...new Set(paths.filter((p): p is string => p !== undefined))]
     const requested = path?.trim() ? resolve(path.trim()) : workspaces[0] ?? homedir()
     let current = await directory(requested)
@@ -295,8 +327,17 @@ export default class RoleTeamService extends TypertRemoteService implements Role
   @Remote async interruptFederatedSeat(request: Input<'interruptFederatedSeat'>) {
     return this.federationCall(request.runId, fed => fed.interrupt(runtimeMethods.interruptFederatedSeat[0].parse(request)))
   }
+  @Remote async closeFederatedDelegation(request: Input<'closeFederatedDelegation'>) {
+    return this.federationCall(request.runId, fed => fed.closeFederatedDelegation(runtimeMethods.closeFederatedDelegation[0].parse(request)))
+  }
   @Remote async dispatchTask(request: Input<'dispatchTask'>) {
     return this.federationCall(request.runId, fed => fed.dispatchTask(runtimeMethods.dispatchTask[0].parse(request)))
+  }
+  @Remote async resumeInterruptedTeam(request: Input<'resumeInterruptedTeam'>) {
+    return this.federationCall(request.runId, fed => fed.resumeInterruptedTeam(runtimeMethods.resumeInterruptedTeam[0].parse(request)))
+  }
+  @Remote async dismissInterruptedSnapshot(request: Input<'dismissInterruptedSnapshot'>) {
+    return this.federationCall(request.runId, fed => fed.dismissInterruptedSnapshot(runtimeMethods.dismissInterruptedSnapshot[0].parse(request)))
   }
 
   @Remote async createTeam(request: Input<'createTeam'>) {
@@ -495,6 +536,13 @@ export default class RoleTeamService extends TypertRemoteService implements Role
     return runtime.renameTeam(request)
   }
 
+  @Remote async forkTeam(request: Input<'forkTeam'>) {
+    const parsed = runtimeMethods.forkTeam[0].parse(request)
+    await this.readyRuntime()
+    if (this.federated?.hasRun(parsed.runId)) return this.federationCall(parsed.runId, fed => fed.forkTeam(parsed))
+    throw new Error('Only federated teams support whole-team fork')
+  }
+
   @Remote async interruptTeam(request: Input<'interruptTeam'>) {
     const { runId } = runtimeMethods.interruptTeam[0].parse(request)
     const runtime = await this.readyRuntime()
@@ -579,10 +627,102 @@ export default class RoleTeamService extends TypertRemoteService implements Role
     return (await this.readyRuntime()).native.models()
   }
   @Remote async selectSeatModel(request: Input<'selectSeatModel'>) {
+    const parsed = runtimeMethods.selectSeatModel[0].parse(request)
     const runtime = await this.readyRuntime()
-    const seat = this.federated?.findSeat(request.seatId)
-    if (seat) return this.federationCall(seat.runId, fed => fed.select(request))
-    return runtime.selectSeatModel(request)
+    const seat = this.federated?.findSeat(parsed.seatId)
+    if (seat) return this.federationCall(seat.runId, fed => fed.select(parsed))
+    return runtime.selectSeatModel(parsed)
+  }
+
+  @Remote async roleDefaultFollowers(request: Input<'roleDefaultFollowers'>) {
+    runtimeMethods.roleDefaultFollowers[0].parse(request)
+    const runtime = await this.readyRuntime()
+    const fed = await this.readyFederation()
+    const rows = [...fed.activeRoleFollowers()]
+    for (const run of this.index.runs.list()) {
+      if (run.status !== 'active') continue
+      const { seats } = runtime.getTeam(run.runId)
+      for (const s of seats) {
+        if (s.status !== 'active' || s.removedAt || s.removing || s.joining || !s.roleId) continue
+        rows.push({
+          runId: run.runId,
+          teamTitle: run.title,
+          seatId: s.seatId,
+          displayName: s.displayName,
+          roleId: s.roleId,
+          generation: s.currentGeneration,
+          modelSource: s.modelSource ?? 'role-default',
+          ...(s.selection ? { selection: s.selection } : {}),
+          editable: s.parentSeatId !== null,
+        })
+      }
+    }
+    return rows
+  }
+
+  private presetsRoot() {
+    if (!this.roles) throw new Error('Role store is not initialized')
+    return dirname(this.roles.root)
+  }
+
+  @Remote async listModelPresets(request: Input<'listModelPresets'>) {
+    runtimeMethods.listModelPresets[0].parse(request)
+    return withFederationFile(
+      this.presetsRoot(),
+      'model-presets.json',
+      () => ({ version: 1 as const, presets: [] as ModelPreset[] }),
+      (raw) => modelPresetsFile.parse(raw),
+      async (doc) => [...doc.presets].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    )
+  }
+
+  @Remote async saveModelPreset(request: Input<'saveModelPreset'>) {
+    const parsed = runtimeMethods.saveModelPreset[0].parse(request)
+    const name = parsed.name.trim()
+    const nameKey = name.toLowerCase()
+    return withFederationFile(
+      this.presetsRoot(),
+      'model-presets.json',
+      () => ({ version: 1 as const, presets: [] as ModelPreset[] }),
+      (raw) => modelPresetsFile.parse(raw),
+      async (doc, save) => {
+        const byId = parsed.id ? doc.presets.find((p) => p.id === parsed.id) : undefined
+        const byName = doc.presets.find((p) => p.name.trim().toLowerCase() === nameKey)
+        const id = byId?.id ?? parsed.id ?? byName?.id ?? randomBytes(16).toString('hex')
+        const entry: ModelPreset = {
+          id,
+          name,
+          ...(parsed.defaultModel ? { defaultModel: parsed.defaultModel } : {}),
+          roleModels: parsed.roleModels,
+          updatedAt: new Date().toISOString(),
+        }
+        doc.presets = [
+          entry,
+          ...doc.presets.filter((p) => p.id !== id && p.name.trim().toLowerCase() !== nameKey),
+        ]
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+          .slice(0, MAX_MODEL_PRESETS)
+        await save()
+        return entry
+      },
+    )
+  }
+
+  @Remote async deleteModelPreset(request: Input<'deleteModelPreset'>) {
+    const { id } = runtimeMethods.deleteModelPreset[0].parse(request)
+    return withFederationFile(
+      this.presetsRoot(),
+      'model-presets.json',
+      () => ({ version: 1 as const, presets: [] as ModelPreset[] }),
+      (raw) => modelPresetsFile.parse(raw),
+      async (doc, save) => {
+        const before = doc.presets.length
+        doc.presets = doc.presets.filter((p) => p.id !== id)
+        if (doc.presets.length === before) return false
+        await save()
+        return true
+      },
+    )
   }
 
   @Remote async resetSeat(request: Input<'resetSeat'>) {

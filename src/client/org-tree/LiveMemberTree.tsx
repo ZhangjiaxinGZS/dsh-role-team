@@ -54,8 +54,11 @@ export interface LiveMemberTreeProps {
   seatMenuOpen?: boolean
   activeDelegations?: Detail['activeDelegations']
   busySeatIds?: readonly string[]
+  backgroundJobSeatIds?: readonly string[]
   hostBusySessionIds?: ReadonlySet<string>
+  hostBgJobSessionIds?: ReadonlySet<string>
   pendingApprovalSeatIds?: readonly string[]
+  interruptedSnapshot?: Detail['interruptedSnapshot']
   select(seatId: string): void
   openContext?(event: MouseEvent<HTMLElement>, seat: Seat): void
   onOpenBrief?: (target: { kind: 'charter' } | { kind: 'group'; seatId: string }) => void
@@ -65,6 +68,7 @@ export interface LiveMemberTreeProps {
     seat: Seat,
     badge?: 'orgTreeLeaderBadge' | 'orgTreeManagerBadge',
     extraWorkingIds?: ReadonlySet<string>,
+    backgroundJobIds?: ReadonlySet<string>,
   ): ReactNode
 }
 
@@ -1412,6 +1416,25 @@ function MemberTree(props: LiveMemberTreeProps) {
     return activeSeatsList.map((s) => s.seatId).filter((seatId) => raw.has(seatId))
   }, [props.active, activeSeatsList, approvalIds, props.pendingApprovalSeatIds, detail?.pendingApprovalSeatIds, activeDelegations])
   const approvalSeatSet = useMemo(() => new Set(approvalSeatIds), [approvalSeatIds])
+  const backgroundJobSeatSet = useMemo(() => {
+    if (!props.active) return new Set<string>()
+    return new Set<string>([
+      ...(props.backgroundJobSeatIds ?? []),
+      ...(detail?.backgroundJobSeatIds ?? []),
+    ])
+  }, [props.active, props.backgroundJobSeatIds, detail?.backgroundJobSeatIds])
+  const hostBgJobSessionIds = useMemo(() => {
+    if (!props.active) return undefined
+    const set = new Set<string>(props.hostBgJobSessionIds ?? [])
+    if (backgroundJobSeatSet.size) {
+      for (const seat of activeSeatsList) {
+        if (backgroundJobSeatSet.has(seat.seatId)) set.add(seat.currentSessionId)
+      }
+    }
+    return set.size ? set : undefined
+  }, [props.active, props.hostBgJobSessionIds, backgroundJobSeatSet, activeSeatsList])
+  const interruptedSnapshot = props.interruptedSnapshot ?? detail?.interruptedSnapshot ?? null
+  const [resumingInterrupted, setResumingInterrupted] = useState(false)
   const workingSeatSet = useMemo(() => {
     if (!props.active) return new Set<string>()
     const sessionToSeat = new Map(activeSeatsList.map((s) => [s.currentSessionId, s.seatId]))
@@ -1422,7 +1445,33 @@ function MemberTree(props: LiveMemberTreeProps) {
     }
     return set
   }, [props.active, activeSeatsList, workingIds, props.busySeatIds, detail?.busySeatIds])
-  const hasRunning = props.active && (working > 0 || approval > 0 || approvalSeatIds.length > 0 || activeDelegations.length > 0)
+  const activeThinkingCount = useMemo(
+    () => [...workingSeatSet].filter((id) => !backgroundJobSeatSet.has(id)).length,
+    [workingSeatSet, backgroundJobSeatSet],
+  )
+  const bgJobOnlyCount = backgroundJobSeatSet.size
+  const hasRunning = props.active && (working > 0 || approval > 0 || approvalSeatIds.length > 0 || activeDelegations.length > 0 || bgJobOnlyCount > 0)
+  const canResumeInterrupted = props.active && !hasRunning && !!interruptedSnapshot?.entries.length
+  const handleResumeInterrupted = useCallback(() => {
+    if (resumingInterrupted) return
+    setResumingInterrupted(true)
+    void call('resumeInterruptedTeam', { runId: props.runId })
+      .then(() => {
+        const leaderSeat = activeSeatsList.find((s) => s.parentSeatId === null)
+        if (leaderSeat) props.select(leaderSeat.seatId)
+        props.onChanged()
+      })
+      .catch(() => {})
+      .finally(() => setResumingInterrupted(false))
+  }, [resumingInterrupted, call, props.runId, activeSeatsList, props.select, props.onChanged])
+  const handleDismissInterrupted = useCallback(() => {
+    if (resumingInterrupted) return
+    setResumingInterrupted(true)
+    void call('dismissInterruptedSnapshot', { runId: props.runId })
+      .then(() => props.onChanged())
+      .catch(() => {})
+      .finally(() => setResumingInterrupted(false))
+  }, [resumingInterrupted, call, props.runId, props.onChanged])
   useEffect(() => {
     const element = strip.current
     if (!element || props.mobile) return
@@ -1587,13 +1636,41 @@ function MemberTree(props: LiveMemberTreeProps) {
               <path d="m3.5 6 4.5 4.5L12.5 6" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
             <strong>{count}</strong>
-            {approvalSeatIds.length === 0 && (working > 0 || activeDelegations.length > 0) && (
+            {approvalSeatIds.length === 0 && (activeThinkingCount > 0 || bgJobOnlyCount > 0 || activeDelegations.length > 0) && (
               <small className="rt-live-status">
-                <span className="rt-seat-dot" aria-hidden="true" data-status={working > 0 ? 'seatWorking' : 'seatDelegated'} />
-                {t(working > 0 ? 'liveTreeRunningCount' : 'liveTreeDelegatedCount').replace('{n}', String(working || activeDelegations.length))}
+                <span
+                  className="rt-seat-dot"
+                  aria-hidden="true"
+                  data-status={activeThinkingCount > 0 ? 'seatWorking' : bgJobOnlyCount > 0 ? 'seatBackgroundJob' : 'seatDelegated'}
+                />
+                {t(activeThinkingCount > 0 ? 'liveTreeRunningCount' : bgJobOnlyCount > 0 ? 'liveTreeBgJobCount' : 'liveTreeDelegatedCount')
+                  .replace('{n}', String(activeThinkingCount || bgJobOnlyCount || activeDelegations.length))}
               </small>
             )}
           </button>
+          {canResumeInterrupted && interruptedSnapshot && (
+            <span className="rt-live-resume-group">
+              <button
+                type="button"
+                className="rt-live-resume-team"
+                disabled={resumingInterrupted}
+                title={t('resumeInterruptedTeamHint')}
+                onClick={handleResumeInterrupted}
+              >
+                {t('resumeInterruptedTeam').replace('{n}', String(interruptedSnapshot.entries.length))}
+              </button>
+              <button
+                type="button"
+                className="rt-live-resume-dismiss"
+                disabled={resumingInterrupted}
+                aria-label={t('dismissInterruptedSnapshot')}
+                title={t('dismissInterruptedSnapshot')}
+                onClick={handleDismissInterrupted}
+              >
+                ×
+              </button>
+            </span>
+          )}
           {approvalSeatIds.length > 0 && (
             <button
               type="button"
@@ -1636,7 +1713,7 @@ function MemberTree(props: LiveMemberTreeProps) {
                 onClick={() => selectMember(seat.seatId)}
                 onContextMenu={e => props.openContext?.(e, seat)}
               >
-                {props.renderSeatLabel(seat, !seat.parentSeatId ? 'orgTreeLeaderBadge' : manager ? 'orgTreeManagerBadge' : undefined, hostBusySessionIds)}
+                {props.renderSeatLabel(seat, !seat.parentSeatId ? 'orgTreeLeaderBadge' : manager ? 'orgTreeManagerBadge' : undefined, hostBusySessionIds, hostBgJobSessionIds)}
               </button>
             ))}
           </div>
@@ -1730,9 +1807,16 @@ function MemberTree(props: LiveMemberTreeProps) {
                       className="rt-live-row"
                       data-actions-open={picker?.seatId === id || undefined}
                       data-selected={props.target === id || undefined}
+                      data-selectable={(!!member && !(picker?.kind === 'rename' && picker.seatId === id)) || undefined}
                       data-linked-hover={(hoveredSeat?.source === 'strip' && hoveredSeat.seatId === id) || undefined}
                       onMouseEnter={() => setHoveredSeat({ seatId: id, source: 'tree' })}
                       onMouseLeave={() => setHoveredSeat((prev) => (prev?.seatId === id && prev.source === 'tree' ? undefined : prev))}
+                      onClick={(e) => {
+                        if (!member || (picker?.kind === 'rename' && picker.seatId === id)) return
+                        const target = e.target instanceof Element ? e.target : null
+                        if (target?.closest('button,input,textarea,select,a,[contenteditable=true],.rt-live-actions,.rt-live-chip-wrap')) return
+                        selectMember(id)
+                      }}
                       onContextMenu={member && ((e) => props.openContext?.(e, member))}
                     >
                       {manager ? (
@@ -1882,11 +1966,21 @@ function MemberTree(props: LiveMemberTreeProps) {
                             return <small className="rt-live-row-status" data-status="buffered">{t('liveTreeStatusBuffered')}</small>
                           }
                           const elapsed = formatElapsed(incoming.startedAt)
+                          if (backgroundJobSeatSet.has(id)) {
+                            return (
+                              <small className="rt-live-row-status" data-status="bg-job">
+                                {elapsed ? `${t('liveTreeStatusBackgroundJob')} · ${elapsed}` : t('liveTreeStatusBackgroundJob')}
+                              </small>
+                            )
+                          }
                           return (
                             <small className="rt-live-row-status" data-status="working">
                               {elapsed ? `${t('liveTreeStatusWorking')} · ${elapsed}` : t('liveTreeStatusWorking')}
                             </small>
                           )
+                        }
+                        if (backgroundJobSeatSet.has(id)) {
+                          return <small className="rt-live-row-status" data-status="bg-job">{t('liveTreeStatusBackgroundJob')}</small>
                         }
                         if (outgoing.length > 0 && !workingSeatSet.has(id)) {
                           const done = outgoing.filter((d) => d.settledBuffered).length

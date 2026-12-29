@@ -1,6 +1,12 @@
 import { useCallback, useSyncExternalStore, type ComponentType } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
-import type { SessionListState, SessionSearchResultItem, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
+import type {
+  SessionListState,
+  SessionSearchFrame,
+  SessionSearchItem,
+  SessionSearchStreamRequest,
+  SessionSummary,
+} from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionStatus, SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type {
   LocaleNamespaceMap,
@@ -8,12 +14,15 @@ import type {
   StoredEntry,
 } from '@deepseek-ai/dsh-client-ui-slots'
 import type { WorkspaceBrowserProps } from '@deepseek-ai/dsh-client-ui-workspace/client'
+import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { Run, Ui } from './ui.js'
+import { openWorkspaceTeam } from './navigation.js'
+import { friendlyError, type Run, type Ui } from './ui.js'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
     'roleTeam.ws.directoryFlow': SlotMap['sidebar.workspaces.directoryFlow']
+    'roleTeam.ws.headerAction': SlotMap['sidebar.workspaces.header.action']
     'roleTeam.ws.rowAction': SlotMap['sidebar.workspaces.session.row.action']
     'roleTeam.ws.rowLeading': SlotMap['sidebar.session.row.leading']
     'roleTeam.ws.rowTrailing': SlotMap['sidebar.session.row.trailing']
@@ -23,6 +32,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 const MIRROR_OUTLETS = {
   'sidebar.workspaces.directoryFlow': 'roleTeam.ws.directoryFlow',
+  'sidebar.workspaces.header.action': 'roleTeam.ws.headerAction',
   'sidebar.workspaces.session.row.action': 'roleTeam.ws.rowAction',
   'sidebar.session.row.leading': 'roleTeam.ws.rowLeading',
   'sidebar.session.row.trailing': 'roleTeam.ws.rowTrailing',
@@ -37,6 +47,7 @@ const SINGLE_CHILD_SLOTS = new Set<NativeChildSlot>(['sidebar.workspaces.directo
 export interface TeamFoldingSnapshot {
   readonly hiddenToLeader: ReadonlyMap<SessionId, SessionId>
   readonly leaderToActiveMembers: ReadonlyMap<SessionId, readonly SessionId[]>
+  readonly leaderToFederatedRun: ReadonlyMap<SessionId, { readonly runId: string; readonly title: string }>
   readonly leaderHasActiveDelegations: ReadonlySet<SessionId>
   readonly leaderHasPendingApproval: ReadonlySet<SessionId>
   readonly leaderHasBusySubwork: ReadonlySet<SessionId>
@@ -46,6 +57,7 @@ export interface TeamFoldingSnapshot {
 export const EMPTY_FOLDING_SNAPSHOT: TeamFoldingSnapshot = {
   hiddenToLeader: new Map(),
   leaderToActiveMembers: new Map(),
+  leaderToFederatedRun: new Map(),
   leaderHasActiveDelegations: new Set(),
   leaderHasPendingApproval: new Set(),
   leaderHasBusySubwork: new Set(),
@@ -56,6 +68,7 @@ export function buildTeamFoldingSnapshot(runs: readonly Run[]): TeamFoldingSnaps
   if (!runs.length) return EMPTY_FOLDING_SNAPSHOT
   const hiddenToLeader = new Map<SessionId, SessionId>()
   const leaderToActiveMembers = new Map<SessionId, readonly SessionId[]>()
+  const leaderToFederatedRun = new Map<SessionId, { readonly runId: string; readonly title: string }>()
   const leaderHasActiveDelegations = new Set<SessionId>()
   const leaderHasPendingApproval = new Set<SessionId>()
   const leaderHasBusySubwork = new Set<SessionId>()
@@ -66,6 +79,9 @@ export function buildTeamFoldingSnapshot(runs: readonly Run[]): TeamFoldingSnaps
     const leaderId = run.rootSessionId as SessionId
     leaders.add(leaderId)
     knownSessions.add(leaderId)
+    if (run.engine === 'federated-roots-v1') {
+      leaderToFederatedRun.set(leaderId, { runId: run.runId, title: run.title })
+    }
     if (run.status === 'active') {
       if ((run.activeDelegationCount ?? 0) > 0) leaderHasActiveDelegations.add(leaderId)
       if ((run.pendingApprovalCount ?? 0) > 0) leaderHasPendingApproval.add(leaderId)
@@ -91,6 +107,7 @@ export function buildTeamFoldingSnapshot(runs: readonly Run[]): TeamFoldingSnaps
   if (
     !hiddenToLeader.size &&
     !leaderToActiveMembers.size &&
+    !leaderToFederatedRun.size &&
     !leaderHasActiveDelegations.size &&
     !leaderHasPendingApproval.size &&
     !leaderHasBusySubwork.size
@@ -100,6 +117,7 @@ export function buildTeamFoldingSnapshot(runs: readonly Run[]): TeamFoldingSnaps
   return {
     hiddenToLeader,
     leaderToActiveMembers,
+    leaderToFederatedRun,
     leaderHasActiveDelegations,
     leaderHasPendingApproval,
     leaderHasBusySubwork,
@@ -277,12 +295,21 @@ export function projectSessionStatuses(
 }
 
 export function projectSearchResults(
-  items: readonly SessionSearchResultItem[],
+  items: readonly SessionSearchItem[],
   index: TeamFoldingSnapshot,
-): SessionSearchResultItem[] {
-  if (!index.hiddenToLeader.size || !items.length) return [...items]
-  const seen = new Set<SessionId>()
-  const out: SessionSearchResultItem[] = []
+  seen: Set<SessionId> = new Set<SessionId>(),
+): SessionSearchItem[] {
+  if (!items.length) return []
+  if (!index.hiddenToLeader.size) {
+    const out: SessionSearchItem[] = []
+    for (const item of items) {
+      if (seen.has(item.sessionId)) continue
+      seen.add(item.sessionId)
+      out.push(item)
+    }
+    return out
+  }
+  const out: SessionSearchItem[] = []
   for (const item of items) {
     const mapped = index.hiddenToLeader.get(item.sessionId) ?? item.sessionId
     if (seen.has(mapped)) continue
@@ -297,10 +324,15 @@ function sameSnapshot(a: TeamFoldingSnapshot, b: TeamFoldingSnapshot): boolean {
   if (
     a.hiddenToLeader.size !== b.hiddenToLeader.size
     || a.leaderToActiveMembers.size !== b.leaderToActiveMembers.size
+    || a.leaderToFederatedRun.size !== b.leaderToFederatedRun.size
     || a.leaderHasActiveDelegations.size !== b.leaderHasActiveDelegations.size
     || a.leaderHasPendingApproval.size !== b.leaderHasPendingApproval.size
     || a.leaderHasBusySubwork.size !== b.leaderHasBusySubwork.size
   ) return false
+  for (const [k, v] of a.leaderToFederatedRun) {
+    const bv = b.leaderToFederatedRun.get(k)
+    if (!bv || bv.runId !== v.runId || bv.title !== v.title) return false
+  }
   for (const [k, v] of a.hiddenToLeader) {
     if (b.hiddenToLeader.get(k) !== v) return false
   }
@@ -359,6 +391,7 @@ function mirrorRootSlot(ctx: Context, source: NativeChildSlot, outlet: MirroredC
 export const TEAM_MUTATION_METHODS = new Set([
   'createFederatedTeam',
   'createTeam',
+  'forkTeam',
   'commitTeamReorg',
   'undoTeamReorg',
   'resetSeat',
@@ -371,12 +404,28 @@ export const TEAM_MUTATION_METHODS = new Set([
   'deleteTeam',
 ])
 
+type ContextMenusLike = {
+  register(contribution: {
+    id: string
+    target: 'session'
+    order: number
+    observe?: (target: { readonly sessionId: SessionId }) => readonly unknown[]
+    resolve: (target: { readonly sessionId: SessionId }) => readonly {
+      id: string
+      label: string
+      icon?: { key: string }
+      run: () => void | Promise<void>
+    }[]
+  }): () => void
+  notify(text: string, success?: boolean): void
+}
+
 /**
  * Shadow `sidebar.workspaces` at priority -1 to fold non-leader team member sessions
  * and historical seat generations into each team's single leader row under its workspace,
  * while preserving all native workspace controls, child slots, and store state.
  */
-export function registerSidebarTeamFolding(ctx: Context, call: Ui['call']): () => void {
+export function registerSidebarTeamFolding(ctx: Context, call: Ui['call'], t?: Ui['t']): () => void {
   if (typeof ctx.slots.entries !== 'function' || typeof ctx.slots.subscribe !== 'function') {
     return () => {}
   }
@@ -503,9 +552,28 @@ export function registerSidebarTeamFolding(ctx: Context, call: Ui['call']): () =
       ) as WorkspaceBrowserProps['useSessionStatus']
 
       const searchSessions = useCallback(
-        async (query: string, signal: AbortSignal) => {
-          const result = await rawSearchSessions(query, signal)
-          return { ...result, items: projectSearchResults(result.items, snapshot) }
+        (request: SessionSearchStreamRequest, signal: AbortSignal): AsyncIterable<SessionSearchFrame> => {
+          const stream = rawSearchSessions(request, signal) as
+            | AsyncIterable<SessionSearchFrame>
+            | Promise<{ items: readonly SessionSearchItem[] }>
+          // Graceful compatibility with DSH 0.3.x Promise-returning searchSessions.
+          if (stream && typeof (stream as Promise<unknown>).then === 'function' && !(Symbol.asyncIterator in stream)) {
+            return (stream as Promise<{ items: readonly SessionSearchItem[] }>).then((result) => ({
+              ...result,
+              items: projectSearchResults(result.items, snapshot),
+            })) as unknown as AsyncIterable<SessionSearchFrame>
+          }
+          return (async function* () {
+            const seen = new Set<SessionId>()
+            for await (const frame of stream as AsyncIterable<SessionSearchFrame>) {
+              if (frame.type === 'matches') {
+                const items = projectSearchResults(frame.items, snapshot, seen)
+                if (items.length) yield { ...frame, items }
+              } else {
+                yield frame
+              }
+            }
+          })()
         },
         [rawSearchSessions],
       )
@@ -547,6 +615,7 @@ export function registerSidebarTeamFolding(ctx: Context, call: Ui['call']): () =
           locale: base.locale as keyof LocaleNamespaceMap,
           children: {
             'roleTeam.ws.directoryFlow': { kind: 'single', scope: 'root' },
+            'roleTeam.ws.headerAction': { kind: 'list', scope: 'root' },
             'roleTeam.ws.rowAction': { kind: 'list', scope: 'root' },
             'roleTeam.ws.rowLeading': { kind: 'list', scope: 'root', inline: true },
             'roleTeam.ws.rowTrailing': { kind: 'list', scope: 'root', inline: true },
@@ -567,6 +636,50 @@ export function registerSidebarTeamFolding(ctx: Context, call: Ui['call']): () =
       teardown()
     }
   })
+
+  if (t && typeof ctx.inject === 'function') {
+    const foldingStore = { subscribe, getSnapshot }
+    const forkingRuns = new Set<string>()
+    ctx.inject(['contextMenus' as never], (scope) => {
+      const menus = scope.get('contextMenus' as never) as ContextMenusLike | undefined
+      if (!menus || typeof menus.register !== 'function') return
+      scope.effect(() => menus.register({
+        id: 'roleTeam.forkTeam',
+        target: 'session',
+        order: 310,
+        observe: () => {
+          const locale = scope.get('locale')
+          return locale ? [foldingStore, locale] : [foldingStore]
+        },
+        resolve: ({ sessionId }) => {
+          const info = snapshot.leaderToFederatedRun.get(sessionId)
+          if (!info) return []
+          return [{
+            id: 'forkTeam',
+            label: t('forkTeam'),
+            icon: { key: 'workspace.fork' },
+            run: () => {
+              if (forkingRuns.has(info.runId)) return
+              forkingRuns.add(info.runId)
+              void call('forkTeam', { runId: info.runId }).then(
+                (created) => {
+                  refresh()
+                  menus.notify(t('forkTeamSuccess').replace('{title}', () => created.title), true)
+                  openWorkspaceTeam(created.runId, created.rootSessionId)
+                  scope.get('layout')?.selectPanel('role-team' as MainPanelId)
+                },
+                (error: unknown) => {
+                  menus.notify(friendlyError(t, error), false)
+                },
+              ).finally(() => {
+                forkingRuns.delete(info.runId)
+              })
+            },
+          }]
+        },
+      }))
+    })
+  }
 
   return refresh
 }

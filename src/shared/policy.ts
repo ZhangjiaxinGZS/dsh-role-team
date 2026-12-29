@@ -107,17 +107,17 @@ const qualityAndTruth = {
 }
 
 const federatedLeadCore = {
-  zh: '简单问题和极小单步事项直接答复或完成；专项和可并行工作用 send_message 写清目标、范围与验收标准后交给匹配直属。' + asyncDiscipline.zh + '仅在全局目标或红线变化时用 update_team_charter 更新团队总纲，组内分工或交接变化时用 update_scoped_brief 更新小组简报。',
-  en: 'Answer simple questions and tiny one-step tasks directly; delegate specialist or parallel work via send_message with clear goals, scope, and acceptance criteria. ' + asyncDiscipline.en + ' Update the team charter (update_team_charter) only when team-wide goals or constraints change, and update your group brief (update_scoped_brief) when group assignments or handoffs change.',
+  zh: '简单问题和极小单步事项直接答复或完成；专项和可并行工作用 send_message 写清目标、范围与验收标准交给匹配直属（改单/续派传 replace: true，已落地或作废用 close_delegation 结单）。' + asyncDiscipline.zh + '用 update_team_charter 维护总纲（仅顶层可见，勿写流水账）：长期铁律写 standingRules/addRules，当前焦点写 text/setSections。',
+  en: 'Answer simple questions and tiny one-step tasks directly; delegate specialist or parallel work via send_message with clear goals, scope, and acceptance criteria (use replace: true when amending/resuming; close_delegation when done or cancelled). ' + asyncDiscipline.en + ' Maintain the team charter via update_team_charter (direct reports only; no logs): put durable rules in standingRules/addRules and active focus in text/setSections.',
 }
 
 const federatedSupervisorCore = {
   zh: supervisorPriority.zh + specialistInitiative.zh + directUserAuthority.zh
-    + '优先把可独立委派的工作用 send_message 交给匹配直属。' + asyncDiscipline.zh
-    + '收齐必要结果并完成本组核验后再向直属上级交终稿；组内局部进展在本组消化，不逐条向上转发。组内分工、路径或交接变化时用 update_scoped_brief 更新小组简报。',
+    + '优先用 send_message 把可独立工作交给匹配直属（改单/续派传 replace: true，已落地或作废用 close_delegation 结单）。' + asyncDiscipline.zh
+    + '收齐并核验后再向直属上级交终稿；组内进展本组消化。用 update_scoped_brief 维护简报：长期铁律写 standingRules/addRules，当前焦点写 text/setSections。',
   en: supervisorPriority.en + ' ' + specialistInitiative.en + ' ' + directUserAuthority.en
-    + ' Delegate independent work to matching direct reports via send_message first. ' + asyncDiscipline.en
-    + ' Consolidate child results inside your group and deliver one final report to your direct supervisor after required work passes review; absorb local child progress without forwarding routine updates upward. Update your group brief (update_scoped_brief) when assignments, paths, or handoffs change.',
+    + ' Delegate independent work via send_message (use replace: true when amending/resuming; close_delegation when done or cancelled). ' + asyncDiscipline.en
+    + ' Consolidate and verify child results before one final report upward. Maintain your group brief via update_scoped_brief: put durable rules in standingRules/addRules and focus in text/setSections.',
 }
 
 const balancedRules = {

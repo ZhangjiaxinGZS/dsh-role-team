@@ -7,7 +7,16 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { installMemoryLayering } from './memory-layering.js'
 import { installAddMember } from './add-member.js'
 import { digest } from '../role-store/markdown.js'
-import { permissionPresetId, roleNameKey, type IndexRecord, type Snapshot, type ModelChoice } from '../../shared/index.js'
+import {
+  permissionPresetId,
+  resolveSeatModelSource,
+  roleNameKey,
+  sameModelChoice,
+  type IndexRecord,
+  type ModelChoice,
+  type ModelSource,
+  type Snapshot,
+} from '../../shared/index.js'
 import { runtimeMethods, type Input } from '../../shared/runtime.js'
 import { RoleStore } from '../role-store/index.js'
 import { generationKey, type Index } from '../storage/index.js'
@@ -167,9 +176,14 @@ export class TeamRuntime {
     if (!run) throw new Error('Team not found')
     // The stored displayName is the seat's historical fallback. Resolve labels on read
     // so a new publication is visible without rewriting seat or generation records.
-    const seats = this.index.seats.list().filter(s => s.runId === runId).map(s => ({
-      ...s, displayName: (s.roleId ? this.roles.published(s.roleId)?.role.meta.name : undefined) ?? s.displayName,
-    }))
+    const seats = this.index.seats.list().filter(s => s.runId === runId).map(s => {
+      const meta = s.roleId ? this.roles.published(s.roleId)?.role.meta : undefined
+      return {
+        ...s,
+        displayName: meta?.name ?? s.displayName,
+        modelSource: resolveSeatModelSource(s.modelSource, s.selection, s.roleId, meta?.defaultModel),
+      }
+    })
     const reserved = new Set(seats.map(s => roleNameKey(s.displayName)))
     const counts = new Map<string, number>()
     for (const seat of seats) {
@@ -248,7 +262,8 @@ export class TeamRuntime {
       await this.native.ctx.llm.resolveCallConfig(
         choice as Parameters<typeof this.native.ctx.llm.resolveCallConfig>[0],
       )
-      const updated = await this.index.seats.update(s.seatId, (row) => ({ ...row, selection: choice }))
+      const source: ModelSource = input.source ?? 'override'
+      const updated = await this.index.seats.update(s.seatId, (row) => ({ ...row, selection: choice, modelSource: source }))
       const live = this.native.ctx.agents.get(s.currentSessionId as SessionId)
       if (live) this.native.select(live, choice)
       if (s.roleId) await this.remember(s.roleId, choice)
@@ -270,19 +285,55 @@ export class TeamRuntime {
       this.restoringModel.delete(agent.id)
     }
   }
+  private readonly syncingLeaderTitles = new Set<string>()
+  private readonly archivingRuns = new Set<string>()
+  private readonly unarchivingRuns = new Set<string>()
   observeSessions() {
     const { ctx } = this.native
     ctx.on('workspace/session-archived', ({ sessionId }) => {
       const run = this.index.runs.list().find(r => r.rootSessionId === sessionId && r.status === 'active')
       if (!run) return
+      this.archivingRuns.add(run.runId)
       // The registry emits inside its own write queue. Admit follow-up work without waiting on it.
       void this.ordered(run.runId, async () => {
         if (this.index.runs.get(run.runId)?.status === 'active' && this.native.isArchived(sessionId))
           await this.finishArchive(run.runId)
-      }).catch(error => ctx.logger.warn(`Could not sync archived team ${run.runId}: ${String(error)}`))
+      })
+        .catch(error => ctx.logger.warn(`Could not sync archived team ${run.runId}: ${String(error)}`))
+        .finally(() => { this.archivingRuns.delete(run.runId) })
+    })
+    ctx.on('workspace/session-unarchiving', ({ sessionId }) => {
+      const run = this.index.runs.list().find(
+        r => r.rootSessionId === sessionId && (r.status === 'archived' || this.archivingRuns.has(r.runId)),
+      )
+      if (!run || this.unarchivingRuns.has(run.runId)) return
+      // Schedule outside the workspace write queue so unarchiving sibling seats never deadlocks.
+      queueMicrotask(() => {
+        void this.unarchiveTeam(run.runId).catch(error =>
+          ctx.logger.warn(`Could not sync unarchived team ${run.runId}: ${String(error)}`),
+        )
+      })
     })
     ctx.on('session/event', (session, event) => {
       if (!session.id.startsWith('rt-')) return
+      if (
+        event.type === 'session/title' &&
+        event.data.source?.kind === 'user' &&
+        !this.native.isSyncingTitle(session.id) &&
+        !this.syncingLeaderTitles.has(session.id)
+      ) {
+        const run = this.index.runs.list().find(r => r.rootSessionId === session.id)
+        if (run) {
+          const nextTitle = event.data.title.trim().replace(/^(?:团队|Team)\s*·\s*/u, '').trim()
+          if (nextTitle && nextTitle.length <= 160 && nextTitle !== run.title) {
+            this.syncingLeaderTitles.add(session.id)
+            void this.renameTeam({ runId: run.runId, title: nextTitle })
+              .catch(error => ctx.logger.warn(`Could not sync renamed team ${run.runId}: ${String(error)}`))
+              .finally(() => { this.syncingLeaderTitles.delete(session.id) })
+          }
+        }
+        return
+      }
       const source = event.type === 'user/message' ? event.data.source : undefined
       if (source?.kind === 'team-roster') {
         const g = this.index.generations.list().find(g => g.sessionId === session.id)
@@ -381,8 +432,8 @@ export class TeamRuntime {
     runId: string,
     parentSeatId: string | null,
     snap: SeatSnapshot,
-    { seatId, sessionId = 'rt-child-' + randomUUID(), displayName, selection }:
-      { seatId: string; sessionId?: string; displayName?: string; selection?: ModelChoice },
+    { seatId, sessionId = 'rt-child-' + randomUUID(), displayName, selection, modelSource }:
+      { seatId: string; sessionId?: string; displayName?: string; selection?: ModelChoice; modelSource?: ModelSource },
   ) {
     const seat: Seat = {
       seatId,
@@ -390,6 +441,7 @@ export class TeamRuntime {
       parentSeatId,
       roleId: snap.roleId,
       ...(selection && { selection }),
+      ...(modelSource && { modelSource }),
       displayName: displayName ?? snap.role.meta.name,
       currentGeneration: 1,
       currentSessionId: sessionId,
@@ -442,10 +494,16 @@ export class TeamRuntime {
       createdAt: new Date().toISOString(),
     })
     try {
+      const roleDefault = snap.role.meta.defaultModel
+      const modelSource: ModelSource =
+        !parsed.model || (roleDefault !== undefined && sameModelChoice(parsed.model, roleDefault))
+          ? 'role-default'
+          : 'override'
       await this.reserve(runId, null, snap, {
         seatId,
         sessionId: rootSessionId,
         ...(parsed.model && { selection: parsed.model }),
+        modelSource,
       })
       await this.native.create(rootSessionId, cwd, parsed.agentPreset)
       await this.native.enable(rootSessionId)
@@ -530,7 +588,17 @@ export class TeamRuntime {
       const snap = input.roleId === null ? blankSnapshot({ seatId, displayName: input.displayName }) : await this.latest(input.roleId)
       if (input.model) await this.native.ctx.llm.resolveCallConfig(input.model as Parameters<typeof this.native.ctx.llm.resolveCallConfig>[0])
       const selection = input.model ?? (input.roleId === null ? this.currentModel(parent) : undefined)
-      const seat = await this.reserve(run.runId, parent.seatId, snap, { seatId, displayName: input.displayName, selection })
+      const roleDefault = snap.role.meta.defaultModel
+      const modelSource: ModelSource =
+        !input.model || (roleDefault !== undefined && sameModelChoice(input.model, roleDefault))
+          ? 'role-default'
+          : 'override'
+      const seat = await this.reserve(run.runId, parent.seatId, snap, {
+        seatId,
+        displayName: input.displayName,
+        selection,
+        modelSource,
+      })
       try {
         await this.native.spawn(
           run.rootSessionId,
@@ -825,21 +893,28 @@ export class TeamRuntime {
       if (!run) throw new Error('Team not found')
       if (run.status === 'active') return { runId, status: 'active' as const }
       if (run.status !== 'archived') throw new Error('Only archived teams can be restored')
-      await this.native.ctx.workspaceRegistry.unarchiveSession(run.rootSessionId as SessionId)
-      const seats = this.index.seats.list().filter(s => s.runId === runId && s.status === 'active')
-      for (const seat of seats) {
-        if (seat.currentSessionId !== run.rootSessionId) {
-          await this.native.ctx.workspaceRegistry.unarchiveSession(seat.currentSessionId as SessionId)
+      this.unarchivingRuns.add(runId)
+      try {
+        if (this.native.isArchived(run.rootSessionId)) {
+          await this.native.ctx.workspaceRegistry.unarchiveSession(run.rootSessionId as SessionId)
         }
+        const seats = this.index.seats.list().filter(s => s.runId === runId && s.status === 'active')
+        for (const seat of seats) {
+          if (seat.currentSessionId !== run.rootSessionId && this.native.isArchived(seat.currentSessionId)) {
+            await this.native.ctx.workspaceRegistry.unarchiveSession(seat.currentSessionId as SessionId)
+          }
+        }
+        const restored = await this.index.runs.update(runId, r => ({
+          ...r,
+          status: 'active',
+          updatedAt: new Date().toISOString(),
+        }))
+        await this.native.attachLeader(restored)
+        await this.reattachLive()
+        return { runId, status: 'active' as const }
+      } finally {
+        this.unarchivingRuns.delete(runId)
       }
-      const restored = await this.index.runs.update(runId, r => ({
-        ...r,
-        status: 'active',
-        updatedAt: new Date().toISOString(),
-      }))
-      await this.native.attachLeader(restored)
-      await this.reattachLive()
-      return { runId, status: 'active' as const }
     })
   }
   private async finishArchive(runId: string) {

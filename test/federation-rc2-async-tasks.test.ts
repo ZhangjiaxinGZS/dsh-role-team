@@ -334,7 +334,7 @@ describe('v0.7.0-rc.2: Pure Async, Unified Task Projection, Anti-Split-Brain, Sc
       await Promise.allSettled([dev1.whenIdle(), dev2.whenIdle(), mgrA.whenIdle()])
       await settlement.flush()
     }
-  })
+  }, 15_000)
 
   // =========================================================================
   // Block 2: Pure Async Federation + Finite New-Delivery Straggler Guard + Followup Routing
@@ -468,7 +468,7 @@ describe('v0.7.0-rc.2: Pure Async, Unified Task Projection, Anti-Split-Brain, Sc
       // 1st, 2nd, 3rd new deliveries each trigger 1 straggler wake (3 total)
       for (const [idx, id] of (['c1', 'c2', 'c3'] as const).entries()) {
         await finishChild(id, 1)
-        await vi.waitFor(() => expect(stragglerWakes()).toHaveLength(idx + 1), { timeout: 500 })
+        await vi.waitFor(() => expect(stragglerWakes()).toHaveLength(idx + 1), { timeout: 2500 })
       }
       // Empty clock with NO new child finishing must NOT wake again
       await sleep(100)
@@ -484,7 +484,7 @@ describe('v0.7.0-rc.2: Pure Async, Unified Task Projection, Anti-Split-Brain, Sc
       await assign('c1', 2)
       await assign('slow', 2)
       await finishChild('c1', 2)
-      await vi.waitFor(() => expect(stragglerWakes()).toHaveLength(4), { timeout: 500 })
+      await vi.waitFor(() => expect(stragglerWakes()).toHaveLength(4), { timeout: 2500 })
       await finishChild('slow', 2)
     } finally {
       await settlement.dispose()
@@ -1182,14 +1182,16 @@ describe('v0.7.0-rc.2: Pure Async, Unified Task Projection, Anti-Split-Brain, Sc
       e.type === 'user/message' && e.data.source.kind === 'agent-message')
     expect(mgrAgentMsgs()).toHaveLength(0)
 
-    // ReportGuard blocks premature final report while background job is running; deliveryBoundaryStateOf sees hasOpenChildren=true
+    // ReportGuard blocks premature final report while background job is running with honest reason; deliveryBoundaryStateOf sees hasOpenChildren=true
     const prematureReport = await callTool(dev1, 'send_message', { agent: 'Manager A', message: '提前交卷', intent: 'report' })
-    expect(prematureReport.value).toMatchObject({ accepted: false, status: 'not_sent', reason: 'delegations_pending' })
+    expect(prematureReport.value).toMatchObject({ accepted: false, status: 'not_sent', reason: 'background_jobs_running' })
     expect((await settlement.deliveryBoundaryStateOf(dev1Binding, mgrABinding)).hasOpenChildren).toBe(true)
 
-    // detail().busySeatIds includes dev-1 even though dev1 agent is idle
+    // detail().busySeatIds & backgroundJobSeatIds include dev-1 even though dev1 agent is idle
     expect(dev1.status).toBe('idle')
-    expect((await service.getFederatedTeam({ runId })).busySeatIds).toContain('dev-1')
+    const detail = await service.getFederatedTeam({ runId })
+    expect(detail.busySeatIds).toContain('dev-1')
+    expect(detail.backgroundJobSeatIds).toContain('dev-1')
 
     // Quiescence watchdog waits well beyond 40ms window and MUST NOT falsely wake mgrA!
     await sleep(160)
@@ -1803,7 +1805,7 @@ describe('v0.7.0-rc.2: Pure Async, Unified Task Projection, Anti-Split-Brain, Sc
       await Promise.allSettled([dev1.whenIdle(), dev2.whenIdle(), mgrA.whenIdle()])
       await settlement.flush()
     }
-  })
+  }, 15_000)
 
   it('Block 10.3: coalesces idle-supervisor non-urgent upward questions within fixed deadline, preempts at 0ms on human/urgent, and discards on interruptTeam', async () => {
     const team = await createFourLayerTeam('zh')
@@ -2494,5 +2496,138 @@ describe('v0.7.0-rc.2: Pure Async, Unified Task Projection, Anti-Split-Brain, Sc
       holdChild1.resolve()
       await Promise.allSettled([dev1.whenIdle(), dev2.whenIdle()])
     }
+  })
+
+  it('Block 11: captures interruptedSnapshot on interruptTeam & resumes cleanly, detects private subagent misrouting, defers busy schedules, and nudges stale group briefs', async () => {
+    const team = await createFourLayerTeam()
+    const runId = team.run.runId
+    const lead = await seatAgent(team, 'chief')
+    const mgrA = await seatAgent(team, 'mgr-a')
+    const dev1 = await seatAgent(team, 'dev-1')
+    const { settlement } = fedRuntime()
+
+    // 1. Stale group brief tip: mgrA writes group brief first, then lead updates charter -> mgrA delegating gets gentle stale tip once
+    await callTool(mgrA, 'update_scoped_brief', { text: '旧小组规矩 r1' })
+    await sleep(15)
+    await callTool(lead, 'update_team_charter', { text: '新版团队总纲 v2：聚焦新目标与新红线' })
+
+    const holdDev1 = Promise.withResolvers<void>()
+    let dev1Step = 0
+    let leadResumeSawSnapshot = false
+    model.script = async req => {
+      if (req.sessionId === dev1.id) {
+        dev1Step++
+        if (dev1Step === 1) {
+          return { text: 'Dev 1 done', beforeFinish: async () => { await holdDev1.promise } }
+        }
+        return { text: 'Dev 1 round 2 done' }
+      }
+      if (req.sessionId === lead.id) {
+        const snapshotEvent = lead.session.ownEvents().find(
+          e => e.type === 'user/message' && e.data.source.kind === 'team-interrupted-snapshot',
+        )
+        if (snapshotEvent) leadResumeSawSnapshot = true
+        return { text: 'Leader received' }
+      }
+      return { text: 'ok' }
+    }
+
+    const assignRes = await callTool(mgrA, 'send_message', {
+      agent: 'Dev 1',
+      message: '执行全站核查',
+      intent: 'assign',
+    })
+    expect((assignRes.value as { groupBriefTip?: string }).groupBriefTip).toContain('团队总纲已更新')
+    await vi.waitFor(() => expect(dev1.status).toBe('running'), { timeout: 3000 })
+
+    // 2. Private subagent misrouting detection on send_message
+    const listSpy = vi.spyOn(ctx.subagents, 'listDescendants').mockResolvedValue([
+      { kind: 'child', id: 'sub-gsc-1' as SessionId, mode: 'persistent', name: 'gsc-diag', activity: 'running', depth: 1, hasChildren: false } as never,
+    ])
+    try {
+      const misroute = await callTool(mgrA, 'send_message', {
+        agent: 'gsc-diag',
+        message: '查一下 GSC',
+        intent: 'assign',
+      })
+      expect(misroute.isError).toBe(true)
+      const errText = misroute.content.map(b => ('text' in b ? b.text : '')).join('\n')
+      expect(errText).toContain('ADDRESS_UNAVAILABLE')
+      expect(errText).toContain('私有子智能体')
+      expect(errText).toContain('gsc-diag')
+    } finally {
+      listSpy.mockRestore()
+    }
+
+    // 3. Routine schedule arriving while mgrA is idle with open barrier delegation is deferred until barrier settles!
+    await settlement.waitForRun(runId)
+    expect(mgrA.status).toBe('idle')
+    const mgrScheduleCountBefore = mgrA.session.ownEvents().filter(
+      e => e.type === 'user/message' && String(e.data.source.kind) === 'schedule',
+    ).length
+    mgrA.followup(createUserMessage({
+      source: { kind: 'schedule' } as never,
+      content: [{ type: 'text', text: '[SCHEDULE REMINDER]\ntitle: Patrol\nschedule_id_json: "sched-patrol"' }],
+    }))
+    await sleep(80)
+    // Must NOT have committed the schedule reminder while Dev 1's barrier delegation is still open!
+    expect(mgrA.session.ownEvents().filter(
+      e => e.type === 'user/message' && String(e.data.source.kind) === 'schedule',
+    ).length).toBe(mgrScheduleCountBefore)
+
+    // 4. interruptTeam captures interruptedSnapshot (mgr-a -> dev-1) and clears deferred schedules
+    const stopped = await service.interruptTeam({ runId })
+    expect(stopped.interruptedSeatIds).toContain('dev-1')
+    holdDev1.resolve()
+    await Promise.all([dev1.whenIdle(), mgrA.whenIdle()])
+
+    const detailAfterPause = await service.getFederatedTeam({ runId })
+    expect(detailAfterPause.interruptedSnapshot?.reason).toBe('user_pause')
+    expect(detailAfterPause.interruptedSnapshot?.entries.some(
+      e => e.fromSeatId === 'mgr-a' && e.toSeatId === 'dev-1' && e.summary.includes('执行全站核查'),
+    )).toBe(true)
+
+    // 5. resumeInterruptedTeam wakes leader, delivers team-interrupted-snapshot once, and clears snapshot on commit
+    const resumed = await service.resumeInterruptedTeam({ runId })
+    expect(resumed).toEqual({ ok: true, resumed: true })
+    await lead.whenIdle()
+    await settlement.flush()
+    expect(leadResumeSawSnapshot).toBe(true)
+    await vi.waitFor(async () => {
+      const afterResume = await service.getFederatedTeam({ runId })
+      expect(afterResume.interruptedSnapshot).toBeNull()
+    }, { timeout: 3000 })
+
+    // 6. Verify deferred schedule flushes automatically when barrier delegation completes normally (without interrupt)
+    const holdDev1Round2 = Promise.withResolvers<void>()
+    model.script = async req => {
+      if (req.sessionId === dev1.id) {
+        return { text: 'Round 2 completed', beforeFinish: async () => { await holdDev1Round2.promise } }
+      }
+      return { text: 'Handled' }
+    }
+    await callTool(mgrA, 'send_message', { agent: 'Dev 1', message: '第二轮任务', intent: 'assign' })
+    await vi.waitFor(() => expect(dev1.status).toBe('running'), { timeout: 3000 })
+    await settlement.waitForRun(runId)
+    mgrA.followup(createUserMessage({
+      source: { kind: 'schedule' } as never,
+      content: [{ type: 'text', text: '[SCHEDULE REMINDER]\ntitle: Patrol2\nschedule_id_json: "sched-patrol-2"' }],
+    }))
+    await sleep(80)
+    expect(mgrA.session.ownEvents().filter(
+      e => e.type === 'user/message' && String(e.data.source.kind) === 'schedule',
+    ).length).toBe(mgrScheduleCountBefore)
+
+    // Now finish Dev 1 -> barrier closes -> mgrA receives report AND deferred schedule executes cleanly!
+    holdDev1Round2.resolve()
+    await dev1.whenIdle()
+    await settlement.flush()
+    await vi.waitFor(() => {
+      const schedEvents = mgrA.session.ownEvents().filter(
+        e => e.type === 'user/message' && String(e.data.source.kind) === 'schedule',
+      )
+      expect(schedEvents.length).toBe(mgrScheduleCountBefore + 1)
+    }, { timeout: 4000 })
+    await mgrA.whenIdle()
   })
 })

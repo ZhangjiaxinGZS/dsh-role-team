@@ -90,21 +90,24 @@ describe('FederationCoordinator', () => {
     expect(calls).toHaveLength(7)
   })
 
-  it('transfers leadership, hands off the brief and schedules, attaches before detaching, and undoes', async () => {
+  it('transfers leadership, auto-archives promoted manager brief, hands off schedules, attaches before detaching, and undoes', async () => {
     await create()
-    const source = await brief('guide', 'A')
+    const source = await brief('guide', 'B')
     await schedule('A')
-    const request = { ...transfer(), briefs: [{ ...source, targetSeatId: 'B' }], transferLeaderSchedules: true }
+    const request = { ...transfer(), transferLeaderSchedules: true }
     const p = await coordinator.previewReorg(runId, request.draft)
     expect(p).toMatchObject({ leaderChanged: true, busySeatIds: [], schedules: [{ scheduleId: 'alarm' }] })
     expect(p.moved).toContainEqual({ seatId: 'A', from: null, to: 'B' })
     await coordinator.commitReorg(runId, request)
     expect(calls.slice(-4)).toEqual(['schedule session-B', 'attach session-B', 'title session-B', 'detach session-A'])
-    expect(await coordinator.briefs.readParentBrief(runId, 'B')).toMatchObject({ text: 'guide' })
+    // Promoted leader B's previous group brief is preserved as archived (not deleted).
+    expect(await coordinator.briefs.readParentBrief(runId, 'B')).toBeNull()
+    expect((await coordinator.briefs.list(runId)).find(b => b.briefId === source.briefId))
+      .toMatchObject({ ownerSeatId: 'B', text: 'guide', archived: true })
     expect(topology.read(runId).run?.topologyRevision).toBe(2)
     await coordinator.undoOperation(runId, 'handoff')
     expect(calls.slice(-4)).toEqual(['schedule session-A', 'attach session-A', 'title session-A', 'detach session-B'])
-    expect(await coordinator.briefs.readParentBrief(runId, 'A')).toMatchObject({ text: 'guide' })
+    expect(await coordinator.briefs.readParentBrief(runId, 'B')).toMatchObject({ text: 'guide', archived: false })
     expect(topology.read(runId).run?.leaderSeatId).toBe('A')
   })
 

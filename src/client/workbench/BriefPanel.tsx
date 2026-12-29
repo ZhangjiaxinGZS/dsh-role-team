@@ -1,7 +1,15 @@
 import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useCallback, useEffect, useId, useImperativeHandle, useRef, useState, type ReactNode, type RefObject } from 'react'
-import { BRIEF_RAW_LIMIT, BRIEF_UNIT_LIMIT, CHARTER_UNIT_LIMIT, GROUP_BRIEF_UNIT_LIMIT, countBriefUnits } from '../../shared/brief-length.js'
-import { resolveBriefAttribution, type BriefActorRole } from '../../shared/federation-briefs.js'
+import {
+  BRIEF_RAW_LIMIT,
+  BRIEF_UNIT_LIMIT,
+  CHARTER_UNIT_LIMIT,
+  GROUP_BRIEF_UNIT_LIMIT,
+  STANDING_RULES_RAW_LIMIT,
+  STANDING_RULES_UNIT_LIMIT,
+  countBriefUnits,
+} from '../../shared/brief-length.js'
+import { hasBriefContent, resolveBriefAttribution, type BriefActorRole } from '../../shared/federation-briefs.js'
 import type { TeamBrief } from '../../shared/index.js'
 import { Modal, Notice, teamError, useAction, useLoad, useUi, type Run, type FederatedTeamDetail } from '../ui.js'
 
@@ -11,11 +19,15 @@ export type BriefGuard = (leave: () => void) => void
 
 export type BriefDestination = { kind: 'charter' } | { kind: 'group'; seatId: string }
 export type BriefTarget = BriefDestination & { seq: number }
-type BriefKind = BriefDestination['kind']
+type BriefKind = 'charter' | 'group'
 
 type Props = { run: Run; guard: RefObject<BriefGuard> }
-type Document = TeamBrief & { briefId?: string; bindingRevision?: number; updatedByRole?: BriefActorRole }
-type Save = (text: string, base: Document | null) => Promise<{ ok: true } | { ok: false; current: Document | null }>
+type Document = TeamBrief & { briefId?: string; bindingRevision?: number; updatedByRole?: BriefActorRole; standingRules?: string }
+type Save = (
+  text: string,
+  base: Document | null,
+  standingRules?: string,
+) => Promise<{ ok: true } | { ok: false; current: Document | null }>
 const attributionLabel = {
   user: 'briefUpdatedByUser', leader: 'briefUpdatedByLeader', supervisor: 'briefUpdatedByManager',
 } as const
@@ -45,24 +57,43 @@ function ScopedBriefPanel({ run, guard, federation, section = 'charter', briefTa
   const team = loaded.data
   const candidates = team?.seats.filter(s => s.status === 'active') ?? []
   const managers = new Set(candidates.map(s => s.parentSeatId))
-  const owners = candidates.filter(s => managers.has(s.seatId))
-  const owner = owners.find(s => s.seatId === selected) ?? owners.find(s => s.seatId === team?.run.leaderSeatId) ?? owners[0]
+  // One-manager-one-board: Team Lead owns Team Charter only; Group Briefs belong strictly to middle managers.
+  const owners = candidates.filter(s => s.seatId !== team?.run.leaderSeatId && managers.has(s.seatId))
+  const owner = owners.find(s => s.seatId === selected) ?? owners[0]
+  const archivedBriefs = (team?.briefs ?? [])
+    .filter(b => b.archived && hasBriefContent(b))
+    .sort((a, b) => b.bindingRevision - a.bindingRevision)
+  const seatNames = new Map((team?.seats ?? []).map(s => [s.seatId, s.displayName]))
   useEffect(() => {
     if (section !== 'group' || briefTarget?.kind !== 'group' || !team || seen.current === briefTarget.seq) return
     seen.current = briefTarget.seq
-    if (owner?.seatId !== briefTarget.seatId) selectOwner(briefTarget.seatId)
-  }, [team, briefTarget, section, owner?.seatId, selectOwner])
+    if (owners.some(o => o.seatId === briefTarget.seatId) && owner?.seatId !== briefTarget.seatId) {
+      selectOwner(briefTarget.seatId)
+    }
+  }, [team, briefTarget, section, owners, owner?.seatId, selectOwner])
   if (!team) return loaded.error ? <Notice>{loaded.error}</Notice> : <p>{t('loading')}</p>
   const current = (detail: FederatedTeamDetail) => detail.briefs.find(b => !b.archived && b.ownerSeatId === owner?.seatId) ?? null
-  const write: Save = async (text, base) => {
-    const result = await call('saveScopedBrief', { runId: run.runId, ownerSeatId: owner.seatId, text,
-      briefId: base?.briefId ?? null, expectedHash: base?.hash ?? null, expectedBindingRevision: base?.bindingRevision ?? null })
+  const write: Save = async (text, base, standingRules) => {
+    const result = await call('saveScopedBrief', {
+      runId: run.runId,
+      ownerSeatId: owner!.seatId,
+      text,
+      ...(standingRules !== undefined && { standingRules }),
+      briefId: base?.briefId ?? null,
+      expectedHash: base?.hash ?? null,
+      expectedBindingRevision: base?.bindingRevision ?? null,
+    })
     if (result.ok) return { ok: true }
     if (result.error !== 'BRIEF_CONFLICT') throw new Error(teamError(t, result.error) ?? result.error)
     return { ok: false, current: current(await read()) }
   }
-  const saveCharter: Save = async (text, base) => {
-    const result = await call('saveTeamCharter', { runId: run.runId, text, expectedHash: base?.hash ?? null })
+  const saveCharter: Save = async (text, base, standingRules) => {
+    const result = await call('saveTeamCharter', {
+      runId: run.runId,
+      text,
+      ...(standingRules !== undefined && { standingRules }),
+      expectedHash: base?.hash ?? null,
+    })
     if (result.ok) return { ok: true }
     if (result.error !== 'BRIEF_CONFLICT') throw new Error(teamError(t, result.error) ?? result.error)
     return { ok: false, current: (await read()).charter ?? null }
@@ -73,13 +104,41 @@ function ScopedBriefPanel({ run, guard, federation, section = 'charter', briefTa
     {candidates.length <= 1 ? <p>{t('briefSoloTeamHint')}</p> : section === 'charter' ?
       <BriefEditor key="charter" kind="charter" run={editorRun} guard={guard} brief={team.charter ?? null}
         write={saveCharter} refresh={loaded.refresh} />
-    : owner && <>
-      <BriefOwnerPicker team={team} owners={owners} owner={owner} onPick={id => {
-        if (owner.seatId !== id) selectOwner(id)
-      }} />
-      <BriefEditor key={'group:' + owner.seatId} kind="group" ownerIsRoot={owner.seatId === team.run.leaderSeatId}
-        run={editorRun} guard={guard} brief={current(team)}
-        write={write} refresh={loaded.refresh} />
+    : <>
+      {owner ? <>
+        <BriefOwnerPicker team={team} owners={owners} owner={owner} onPick={id => {
+          if (owner.seatId !== id) selectOwner(id)
+        }} />
+        <BriefEditor key={'group:' + owner.seatId} kind="group" ownerIsRoot={false}
+          run={editorRun} guard={guard} brief={current(team)}
+          write={write} refresh={loaded.refresh} />
+      </> : <p>{t('groupBriefNoMiddleManagers')}</p>}
+      {archivedBriefs.length > 0 && (
+        <details className="rt-brief-archived">
+          <summary>{t('briefArchivedListTitle').replace('{count}', String(archivedBriefs.length))}</summary>
+          <div className="rt-brief-archived-list">
+            {archivedBriefs.map(item => (
+              <article key={item.briefId} className="rt-brief-archived-item">
+                <header>
+                  <strong>{seatNames.get(item.ownerSeatId) ?? item.ownerSeatId}</strong>
+                  <small><time dateTime={item.updatedAt}>{new Date(item.updatedAt).toLocaleString()}</time></small>
+                </header>
+                <div className="rt-brief-body">
+                  {item.standingRules?.trim() && (
+                    <div className="rt-standing-rules-box">
+                      <strong className="rt-standing-rules-title">{t('standingRulesLabel')}</strong>
+                      <MarkdownText text={item.standingRules} omitHtml labels={{ code: { copyLabel: t('copyCode'), copiedLabel: t('copiedCode') }, footnotes: t('footnotes') }} />
+                    </div>
+                  )}
+                  {item.text.trim() && (
+                    <MarkdownText text={item.text} omitHtml labels={{ code: { copyLabel: t('copyCode'), copiedLabel: t('copiedCode') }, footnotes: t('footnotes') }} />
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+        </details>
+      )}
     </>}
   </section>
 }
@@ -103,16 +162,20 @@ function BriefOwnerPicker({ team, owners, owner, onPick }: {
     else setOpen(next)
   }
 
-  const badge = (seat: BriefOwner) => <span className="rt-lead-badge">
-    {t(seat.seatId === team.run.leaderSeatId ? 'orgTreeLeaderBadge' : 'orgTreeManagerBadge')}</span>
-
-  const children = new Map<string | null, BriefOwner[]>()
+  const badge = <span className="rt-lead-badge">{t('orgTreeManagerBadge')}</span>
+  const ownerIds = new Set(owners.map(o => o.seatId))
+  const children = new Map<string, BriefOwner[]>()
+  const roots: BriefOwner[] = []
   for (const seat of owners) {
-    const siblings = children.get(seat.parentSeatId)
-    if (siblings) siblings.push(seat)
-    else children.set(seat.parentSeatId, [seat])
+    if (seat.parentSeatId && ownerIds.has(seat.parentSeatId)) {
+      const siblings = children.get(seat.parentSeatId)
+      if (siblings) siblings.push(seat)
+      else children.set(seat.parentSeatId, [seat])
+    } else {
+      roots.push(seat)
+    }
   }
-  const written = new Set(team.briefs.filter(b => !b.archived && b.text.trim()).map(b => b.ownerSeatId))
+  const written = new Set(team.briefs.filter(b => !b.archived && hasBriefContent(b)).map(b => b.ownerSeatId))
   function branch(seat: BriefOwner): ReactNode {
     const reports = children.get(seat.seatId)
     return <li key={seat.seatId}>
@@ -121,7 +184,7 @@ function BriefOwnerPicker({ team, owners, owner, onPick }: {
         changeOpen(false)
         onPick(seat.seatId)
       }}>
-        <span>{seat.displayName}</span>{badge(seat)}
+        <span>{seat.displayName}</span>{badge}
         <small data-written={written.has(seat.seatId)}>{t(written.has(seat.seatId) ? 'briefHasContent' : 'briefIsEmpty')}</small>
       </button>
       {reports && <ul>{reports.map(branch)}</ul>}
@@ -139,12 +202,13 @@ function BriefOwnerPicker({ team, owners, owner, onPick }: {
       }
     }}>
     <button type="button" ref={trigger} aria-expanded={open} aria-controls={listId}
+      title={t('briefSwitchTreeHint')}
       className="rt-brief-owner-trigger" onClick={() => changeOpen(true)}>
-      <span>{owner.displayName}</span>{badge(owner)}
-      <small>{t('briefSwitchTreeHint')}</small><span aria-hidden="true">▾</span>
+      <span>{owner.displayName}</span>{badge}
+      <span className="rt-brief-owner-caret" aria-hidden="true">▾</span>
     </button>
     <ul ref={list} id={listId} className="rt-brief-tree-popover" aria-hidden={!open} aria-label={t('scopedBriefsTitle')}>
-      {children.get(null)?.map(branch)}
+      {roots.map(branch)}
     </ul>
   </div>
 }
@@ -156,27 +220,38 @@ function BriefEditor({ run, guard, brief, error, write, refresh, kind, ownerIsRo
 }) {
   const { t } = useUi()
   const action = useAction()
-  const [draft, setDraft] = useState<{ text: string; original: string; base: Document | null }>()
+  const [draft, setDraft] = useState<{ text: string; standingRules: string; base: Document | null }>()
   const [conflict, setConflict] = useState<Document | null>()
   const [departure, setDeparture] = useState<() => void>()
   const active = run.status === 'active'
-  const rawTooLong = !!draft && draft.text.length > BRIEF_RAW_LIMIT
-  const units = draft && !rawTooLong ? countBriefUnits(draft.text) : 0
   const charter = kind === 'charter'
+  const supportsStandingRules = charter || kind === 'group'
   const label = t(charter ? 'charterTab' : kind === 'group' ? 'groupBriefTab' : 'teamBrief')
   const limit = charter ? CHARTER_UNIT_LIMIT : kind === 'group' ? GROUP_BRIEF_UNIT_LIMIT : BRIEF_UNIT_LIMIT
   const lengthHint = charter ? 'charterLengthHint' : kind === 'group' ? 'groupBriefLengthHint' : 'briefLengthHint'
-  const warning = rawTooLong ? 'briefRawLengthHint' : units > limit ? lengthHint : undefined
+  const rawTooLong = !!draft && draft.text.length > BRIEF_RAW_LIMIT
+  const units = draft && !rawTooLong ? countBriefUnits(draft.text) : 0
+  const rulesRawTooLong = !!draft && supportsStandingRules && draft.standingRules.length > STANDING_RULES_RAW_LIMIT
+  const rulesUnits = draft && supportsStandingRules && !rulesRawTooLong ? countBriefUnits(draft.standingRules) : 0
+  const rulesWarning = rulesRawTooLong
+    ? 'standingRulesRawLengthHint'
+    : rulesUnits > STANDING_RULES_UNIT_LIMIT
+      ? 'standingRulesLengthHint'
+      : undefined
+  const warning = rawTooLong ? 'briefRawLengthHint' : units > limit ? lengthHint : rulesWarning
+  const isDirty = !!draft && (
+    draft.text !== (draft.base?.text ?? '') ||
+    (supportsStandingRules && draft.standingRules !== (draft.base?.standingRules ?? ''))
+  )
 
   useImperativeHandle(guard, () => leave => {
     if (action.busy) return
-    if (draft && draft.text !== draft.original) setDeparture(() => leave)
+    if (isDirty) setDeparture(() => leave)
     else leave()
   })
 
   function edit(current: Document | null) {
-    const text = current?.text ?? ''
-    setDraft({ text, original: text, base: current })
+    setDraft({ text: current?.text ?? '', standingRules: current?.standingRules ?? '', base: current })
     setConflict(undefined)
   }
 
@@ -184,7 +259,8 @@ function BriefEditor({ run, guard, brief, error, write, refresh, kind, ownerIsRo
     if (!draft || !active || warning) return
     void action.run(async () => {
       setDeparture(undefined)
-      const result = await write(draft.text, base)
+      const rulesChanged = supportsStandingRules && draft.standingRules !== (base?.standingRules ?? '')
+      const result = await write(draft.text, base, rulesChanged ? draft.standingRules : undefined)
       if (!result.ok) {
         setConflict(result.current)
         return
@@ -196,6 +272,7 @@ function BriefEditor({ run, guard, brief, error, write, refresh, kind, ownerIsRo
     })
   }
 
+  const hasContent = hasBriefContent(brief)
   return <section className="rt-brief-panel" aria-label={label}>
     <Notice>{error || action.error}</Notice>
     {draft && active ? <>
@@ -204,22 +281,61 @@ function BriefEditor({ run, guard, brief, error, write, refresh, kind, ownerIsRo
         <button disabled={action.busy} onClick={() => edit(conflict)}>{t('briefUseLatest')}</button>
         <button disabled={action.busy || !!warning} onClick={() => save(conflict)}>{t('briefOverwrite')}</button>
       </div>}
-      <textarea autoFocus aria-label={label} value={draft.text} disabled={action.busy}
-        onChange={e => setDraft({ ...draft, text: e.target.value })}/>
+      {supportsStandingRules && (
+        <div className="rt-standing-rules-editor">
+          <div className="rt-standing-rules-head">
+            <label htmlFor={`rules-${kind}`}>{t('standingRulesLabel')}</label>
+            <small data-warning={!!rulesWarning || undefined}>
+              {rulesRawTooLong ? draft.standingRules.length : rulesUnits} / {rulesRawTooLong ? STANDING_RULES_RAW_LIMIT : STANDING_RULES_UNIT_LIMIT}
+            </small>
+          </div>
+          <small>{t('standingRulesHint')}</small>
+          <textarea
+            id={`rules-${kind}`}
+            className="rt-standing-rules-textarea"
+            aria-label={t('standingRulesLabel')}
+            placeholder={t('standingRulesPlaceholder')}
+            value={draft.standingRules}
+            disabled={action.busy}
+            onChange={e => setDraft({ ...draft, standingRules: e.target.value })}
+          />
+        </div>
+      )}
+      {supportsStandingRules && (
+        <div className="rt-standing-rules-head">
+          <span>{t('currentFocusLabel')}</span>
+        </div>
+      )}
+      <textarea
+        autoFocus
+        aria-label={label}
+        placeholder={t(charter ? 'charterPlaceholder' : kind === 'group' ? 'groupBriefPlaceholder' : 'emptyBriefHint')}
+        value={draft.text}
+        disabled={action.busy}
+        onChange={e => setDraft({ ...draft, text: e.target.value })}
+      />
       {warning && <small className="rt-brief-warning">{t(warning)}</small>}
       <footer><small data-warning={!!warning || undefined}>{rawTooLong ? draft.text.length : units} / {rawTooLong ? BRIEF_RAW_LIMIT : limit}</small>
         <button disabled={action.busy} onClick={() => { setDraft(undefined); setConflict(undefined); action.clear() }}>{t('cancel')}</button>
         <button className="rt-primary" disabled={action.busy || !!warning || conflict !== undefined} onClick={() => save(draft.base)}>{t('save')}</button>
       </footer>
-    </> : brief === undefined ? !error && t('loading') : brief ? <>
+    </> : brief === undefined ? !error && t('loading') : hasContent && brief ? <>
       <header><small><time dateTime={brief.updatedAt}>{new Date(brief.updatedAt).toLocaleString()}</time> · {t(attributionLabel[resolveBriefAttribution(brief, ownerIsRoot)])}</small>
         {active && <button onClick={() => edit(brief)}>{t('edit')}</button>}</header>
       <div className="rt-brief-body">
-        <MarkdownText text={brief.text} omitHtml labels={{ code: { copyLabel: t('copyCode'), copiedLabel: t('copiedCode') }, footnotes: t('footnotes') }}/>
+        {supportsStandingRules && brief.standingRules?.trim() && (
+          <section className="rt-standing-rules-box" aria-label={t('standingRulesLabel')}>
+            <strong className="rt-standing-rules-title">{t('standingRulesLabel')}</strong>
+            <MarkdownText text={brief.standingRules} omitHtml labels={{ code: { copyLabel: t('copyCode'), copiedLabel: t('copiedCode') }, footnotes: t('footnotes') }}/>
+          </section>
+        )}
+        {brief.text.trim() && (
+          <MarkdownText text={brief.text} omitHtml labels={{ code: { copyLabel: t('copyCode'), copiedLabel: t('copiedCode') }, footnotes: t('footnotes') }}/>
+        )}
       </div>
     </> : <>
       <strong>{t(charter ? 'charterEmpty' : kind === 'group' ? 'briefIsEmpty' : 'emptyBrief')}</strong>
-      {kind !== 'group' && <p>{t(charter ? 'charterEmptyHint' : 'emptyBriefHint')}</p>}
+      <p>{t(charter ? 'charterEmptyHint' : kind === 'group' ? 'groupBriefEmptyHint' : 'emptyBriefHint')}</p>
       {active && <button className="rt-primary" onClick={() => edit(null)}>{t(charter ? 'charterCreate' : 'createBrief')}</button>}
     </>}
     {departure && draft && <Modal title={t('briefUnsaved')} close={() => setDeparture(undefined)}>

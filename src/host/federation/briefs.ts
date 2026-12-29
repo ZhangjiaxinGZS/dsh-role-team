@@ -3,8 +3,31 @@ import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { lockFederationPath } from './lock.js'
 import { z } from 'zod'
-import { BRIEF_RAW_LIMIT, GROUP_BRIEF_UNIT_LIMIT, CHARTER_UNIT_LIMIT, countBriefUnits } from '../../shared/brief-length.js'
-import { briefTargetError, planBriefDelivery, scopedBrief, teamCharter, type BriefActorRole, type TeamCharter, type BriefCursor, type BriefSeat, type ScopedBrief } from '../../shared/federation-briefs.js'
+import {
+  BRIEF_RAW_LIMIT,
+  CHARTER_UNIT_LIMIT,
+  GROUP_BRIEF_UNIT_LIMIT,
+  STANDING_RULES_RAW_LIMIT,
+  STANDING_RULES_UNIT_LIMIT,
+  countBriefUnits,
+} from '../../shared/brief-length.js'
+import {
+  applyMarkdownSectionPatch,
+  applyStandingRulesPatch,
+  briefTargetError,
+  hasBriefContent,
+  mergeStandingRules,
+  planBriefDelivery,
+  scopedBrief,
+  teamCharter,
+  type BriefActorRole,
+  type BriefCursor,
+  type BriefSeat,
+  type BriefSectionPatch,
+  type ScopedBrief,
+  type StandingRulesPatch,
+  type TeamCharter,
+} from '../../shared/federation-briefs.js'
 import { directory, missing, readFileText, stageText } from '../role-store/files.js'
 import { digest } from '../role-store/markdown.js'
 
@@ -41,12 +64,39 @@ function checkVersion(brief: ScopedBrief | undefined, hash: string | null, revis
     throw new ScopedBriefError('BRIEF_CONFLICT', summary(brief))
 }
 
-function checkedText(text: string, updatedBy: ScopedBrief['updatedBy'], limit = GROUP_BRIEF_UNIT_LIMIT) {
+function checkedText(
+  text: string,
+  updatedBy: ScopedBrief['updatedBy'],
+  limit = GROUP_BRIEF_UNIT_LIMIT,
+  allowEmpty = false,
+) {
   if (text.length > BRIEF_RAW_LIMIT) throw new Error('Team brief exceeds ' + BRIEF_RAW_LIMIT + ' raw characters')
   if (countBriefUnits(text) > limit) throw new Error('Team brief exceeds ' + limit + ' words or CJK characters')
   const trimmed = text.trim()
-  if (updatedBy === 'leader' && !trimmed) throw new Error('Team brief cannot be blank')
+  if (!allowEmpty && updatedBy === 'leader' && !trimmed) throw new Error('Team brief cannot be blank')
   return updatedBy === 'leader' || !trimmed ? trimmed : text
+}
+
+function checkedStandingRules(raw: string | undefined): string {
+  const value = (raw ?? '').trim()
+  if (!value) return ''
+  if (value.length > STANDING_RULES_RAW_LIMIT) {
+    throw new Error('Standing rules exceed ' + STANDING_RULES_RAW_LIMIT + ' raw characters')
+  }
+  if (countBriefUnits(value) > STANDING_RULES_UNIT_LIMIT) {
+    throw new Error('Standing rules exceed ' + STANDING_RULES_UNIT_LIMIT + ' words or CJK characters')
+  }
+  return value
+}
+
+function briefDigest(text: string, standingRules?: string) {
+  return standingRules ? digest(JSON.stringify([standingRules, text])) : digest(text)
+}
+
+function charterDigest(revision: number, text: string, standingRules?: string) {
+  return standingRules
+    ? digest(JSON.stringify([revision, standingRules, text]))
+    : digest(JSON.stringify([revision, text]))
 }
 
 export function userEditedBrief({ updatedBySeatId: _seat, updatedByRole: _role, ...brief }: ScopedBrief) {
@@ -123,31 +173,64 @@ export class ScopedBriefStore {
 
   async readCharter(runId: string) {
     const charter = await this.cached(runId, 'charter.json', this.charters, null, this.charterRecord)
-    return charter?.text ? { ...charter } : null
+    return hasBriefContent(charter) ? { ...charter! } : null
   }
 
-  async saveCharter(input: { runId: string; text: string; expectedHash: string | null; updatedBy: TeamCharter['updatedBy']
-    updatedBySeatId?: string; updatedByRole?: BriefActorRole }) {
+  async saveCharter(input: {
+    runId: string
+    text?: string
+    sectionPatch?: BriefSectionPatch
+    standingRules?: string
+    rulesPatch?: StandingRulesPatch
+    expectedHash: string | null
+    updatedBy: TeamCharter['updatedBy']
+    updatedBySeatId?: string
+    updatedByRole?: BriefActorRole
+  }) {
     const { runId, updatedBy, updatedBySeatId, updatedByRole } = input
-    const text = checkedText(input.text, updatedBy, CHARTER_UNIT_LIMIT)
     const dir = await this.dir(runId, true)
     if (!dir) throw new Error('Charter directory unavailable')
     const release = await lockFederationPath(dir)
     try {
       const previous = await this.charterRecord(dir, runId)
-      const visible = previous?.text ? previous : null
+      const visible = hasBriefContent(previous) ? previous : null
       if ((visible?.hash ?? null) !== input.expectedHash) throw new ScopedBriefError('BRIEF_CONFLICT')
-      if ((visible?.text ?? '') === text) return visible
+      const hasRulesEdit = input.standingRules !== undefined || input.rulesPatch !== undefined
+      const rawRules = hasRulesEdit
+        ? applyStandingRulesPatch(visible?.standingRules, {
+            ...(input.standingRules !== undefined && { standingRules: input.standingRules }),
+            ...input.rulesPatch,
+          })
+        : (visible?.standingRules ?? '')
+      const standingRules = checkedStandingRules(rawRules)
+      const hasTextEdit = input.sectionPatch !== undefined || input.text !== undefined
+      const rawText = input.sectionPatch
+        ? applyMarkdownSectionPatch(visible?.text ?? '', input.sectionPatch)
+        : (input.text !== undefined ? input.text : (visible?.text ?? ''))
+      const clearingAll = Boolean(visible) && rawText === '' && standingRules === ''
+      const text = clearingAll
+        ? ''
+        : checkedText(rawText, updatedBy, CHARTER_UNIT_LIMIT, Boolean(standingRules) || !hasTextEdit)
+      if (!text && !standingRules && updatedBy === 'leader' && !visible) {
+        throw new Error('Team brief cannot be blank')
+      }
+      if ((visible?.text ?? '') === text && (visible?.standingRules ?? '') === standingRules) return visible
       const revision = (previous?.revision ?? 0) + 1
-      const charter = teamCharter.parse({ runId, text, hash: digest(JSON.stringify([revision, text])), revision,
-        updatedBy, updatedAt: new Date().toISOString(),
+      const charter = teamCharter.parse({
+        runId,
+        text,
+        ...(standingRules && { standingRules }),
+        hash: charterDigest(revision, text, standingRules || undefined),
+        revision,
+        updatedBy,
+        updatedAt: new Date().toISOString(),
         ...(updatedBy === 'leader' && {
           updatedByRole: updatedByRole ?? 'leader',
           ...(updatedBySeatId !== undefined && { updatedBySeatId }),
         }),
       })
       await this.commit(runId, join(dir, 'charter.json'), this.charters, { ...charter })
-      return text ? charter : null
+      return hasBriefContent(charter) ? charter : null
     } finally { await release() }
   }
 
@@ -194,6 +277,7 @@ export class ScopedBriefStore {
       const target = rows.find(row => !row.archived && row.ownerSeatId === targetSeatId)
       if (target && target === source) return target
       let text = source?.text ?? ''
+      let standingRules = source?.standingRules ?? ''
       const bindingRevision = nextBindingRevision(rows)
       const updatedAt = new Date().toISOString()
       if (target) {
@@ -201,12 +285,19 @@ export class ScopedBriefStore {
           throw new ScopedBriefError('BRIEF_TARGET_OCCUPIED', summary(source), summary(target))
         if (target.hash !== input.expectedTargetHash || target.bindingRevision !== input.expectedTargetBindingRevision)
           throw new ScopedBriefError('BRIEF_CONFLICT', summary(source), summary(target))
-        if (input.conflictMode === 'merge') text = checkedText([target.text, text].filter(Boolean).join('\n\n'), 'user')
+        if (input.conflictMode === 'merge') {
+          text = checkedText([target.text, text].filter(Boolean).join('\n\n'), 'user', GROUP_BRIEF_UNIT_LIMIT, true)
+          standingRules = checkedStandingRules(mergeStandingRules(target.standingRules, standingRules))
+        }
         rows[rows.indexOf(target)] = { ...userEditedBrief(target), archived: true, bindingRevision, updatedAt }
       } else if (input.conflictMode || input.expectedTargetHash !== undefined || input.expectedTargetBindingRevision !== undefined) {
         throw new ScopedBriefError('BRIEF_CONFLICT', summary(source))
       }
-      return { runId, briefId, ownerSeatId: targetSeatId, bindingRevision, text, hash: digest(text), updatedBy: 'user', updatedAt, archived: false }
+      return {
+        runId, briefId, ownerSeatId: targetSeatId, bindingRevision, text,
+        ...(standingRules && { standingRules }),
+        hash: briefDigest(text, standingRules || undefined), updatedBy: 'user', updatedAt, archived: false,
+      }
     })
   }
 
@@ -221,29 +312,83 @@ export class ScopedBriefStore {
     })
   }
 
-  writeSupervisorBrief(input: { runId: string; ownerSeatId: string; text: string; updatedByRole?: BriefActorRole
-    expectedHash?: string; expectedBindingRevision?: number }) {
+  writeSupervisorBrief(input: {
+    runId: string
+    ownerSeatId: string
+    text?: string
+    sectionPatch?: BriefSectionPatch
+    standingRules?: string
+    rulesPatch?: StandingRulesPatch
+    updatedByRole?: BriefActorRole
+    expectedHash?: string
+    expectedBindingRevision?: number
+  }) {
     return this.mutate(input.runId, rows => {
       const current = rows.find(b => b.ownerSeatId === input.ownerSeatId && !b.archived)
       if ((input.expectedHash !== undefined && input.expectedHash !== current?.hash) ||
           (input.expectedBindingRevision !== undefined && input.expectedBindingRevision !== current?.bindingRevision))
         throw new ScopedBriefError('BRIEF_CONFLICT', summary(current))
-      // Only an explicit empty string can withdraw an existing supervisor brief.
-      const text = current && input.text === '' ? '' : checkedText(input.text, 'leader')
-      if (current?.text === text) return current
-      return { runId: input.runId, briefId: current?.briefId ?? randomUUID(), ownerSeatId: input.ownerSeatId,
-        bindingRevision: current?.bindingRevision ?? nextBindingRevision(rows), text, hash: digest(text),
-        archived: false, updatedBy: 'leader', updatedBySeatId: input.ownerSeatId,
-        updatedByRole: input.updatedByRole ?? 'supervisor', updatedAt: new Date().toISOString() }
+      const hasRulesEdit = input.standingRules !== undefined || input.rulesPatch !== undefined
+      const rawRules = hasRulesEdit
+        ? applyStandingRulesPatch(current?.standingRules, {
+            ...(input.standingRules !== undefined && { standingRules: input.standingRules }),
+            ...input.rulesPatch,
+          })
+        : (current?.standingRules ?? '')
+      const standingRules = checkedStandingRules(rawRules)
+      const hasTextEdit = input.sectionPatch !== undefined || input.text !== undefined
+      const rawText = input.sectionPatch
+        ? applyMarkdownSectionPatch(current?.text ?? '', input.sectionPatch)
+        : (input.text !== undefined ? input.text : (current?.text ?? ''))
+      // Only an explicit empty string (with no remaining standing rules) can withdraw an existing supervisor brief.
+      const clearingAll = Boolean(current) && rawText === '' && standingRules === ''
+      const text = clearingAll
+        ? ''
+        : checkedText(rawText, 'leader', GROUP_BRIEF_UNIT_LIMIT, Boolean(standingRules) || !hasTextEdit)
+      if (!text && !standingRules && !current) {
+        throw new Error('Team brief cannot be blank')
+      }
+      if (current && current.text === text && (current.standingRules ?? '') === standingRules) return current
+      return {
+        runId: input.runId,
+        briefId: current?.briefId ?? randomUUID(),
+        ownerSeatId: input.ownerSeatId,
+        bindingRevision: current?.bindingRevision ?? nextBindingRevision(rows),
+        text,
+        ...(standingRules && { standingRules }),
+        hash: briefDigest(text, standingRules || undefined),
+        archived: false,
+        updatedBy: 'leader',
+        updatedBySeatId: input.ownerSeatId,
+        updatedByRole: input.updatedByRole ?? 'supervisor',
+        updatedAt: new Date().toISOString(),
+      }
     })
   }
 
-  saveScopedBrief(input: { runId: string; briefId: string; text: string; updatedBy: ScopedBrief['updatedBy'] } & ExpectedVersion) {
+  saveScopedBrief(input: {
+    runId: string
+    briefId: string
+    text: string
+    standingRules?: string
+    updatedBy: ScopedBrief['updatedBy']
+  } & ExpectedVersion) {
     return this.edit(input, brief => {
-      const text = checkedText(input.text, input.updatedBy)
-      if (text === brief.text) return brief
-      const edited = input.updatedBy === 'user' ? userEditedBrief(brief) : brief
-      return { ...edited, text, hash: digest(text), updatedBy: input.updatedBy, updatedAt: new Date().toISOString() }
+      const standingRules = input.standingRules !== undefined
+        ? checkedStandingRules(input.standingRules)
+        : (brief.standingRules ?? '')
+      const text = checkedText(input.text, input.updatedBy, GROUP_BRIEF_UNIT_LIMIT, Boolean(standingRules))
+      if (text === brief.text && standingRules === (brief.standingRules ?? '')) return brief
+      const base = input.updatedBy === 'user' ? userEditedBrief(brief) : brief
+      const { standingRules: _prevRules, ...rest } = base
+      return {
+        ...rest,
+        text,
+        ...(standingRules && { standingRules }),
+        hash: briefDigest(text, standingRules || undefined),
+        updatedBy: input.updatedBy,
+        updatedAt: new Date().toISOString(),
+      }
     })
   }
 
@@ -259,6 +404,43 @@ export class ScopedBriefStore {
   async readParentBrief(runId: string, parentSeatId: string | null) {
     if (parentSeatId === null) return null
     return (await this.list(runId)).find(row => !row.archived && row.ownerSeatId === parentSeatId) ?? null
+  }
+
+  /**
+   * Clone a run's charter and active scoped briefs into a newly forked run while
+   * preserving exact briefId, bindingRevision, revision, and content hashes so
+   * inherited prompt-sync cursors stay aligned without re-injecting documents.
+   */
+  async cloneRun(sourceRunId: string, targetRunId: string, seatIdMap: ReadonlyMap<string, string>) {
+    const [charter, rows] = await Promise.all([this.readCharter(sourceRunId), this.list(sourceRunId)])
+    const activeRows = rows.filter(row => !row.archived && seatIdMap.has(row.ownerSeatId))
+    if (!charter && !activeRows.length) return
+    const targetDir = await this.dir(targetRunId, true)
+    if (!targetDir) throw new Error('Scoped brief directory unavailable')
+    const release = await lockFederationPath(targetDir)
+    try {
+      if (charter) {
+        const clonedCharter = teamCharter.parse({
+          ...charter,
+          runId: targetRunId,
+          ...(charter.updatedBySeatId !== undefined && {
+            updatedBySeatId: seatIdMap.get(charter.updatedBySeatId) ?? charter.updatedBySeatId,
+          }),
+        })
+        await this.commit(targetRunId, join(targetDir, 'charter.json'), this.charters, clonedCharter)
+      }
+      if (activeRows.length) {
+        const clonedRows = activeRows.map(row => scopedBrief.parse({
+          ...row,
+          runId: targetRunId,
+          ownerSeatId: seatIdMap.get(row.ownerSeatId)!,
+          ...(row.updatedBySeatId !== undefined && {
+            updatedBySeatId: seatIdMap.get(row.updatedBySeatId) ?? row.updatedBySeatId,
+          }),
+        }))
+        await this.commit(targetRunId, join(targetDir, 'index.json'), this.indexes, clonedRows)
+      }
+    } finally { await release() }
   }
 
   // Call on topology/binding changes or before a seat step. Acknowledge a plan's

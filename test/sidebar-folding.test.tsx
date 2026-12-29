@@ -2,10 +2,11 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import type { SessionListState, SessionSearchResultItem, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionListState, SessionSearchItem, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionStatus, SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
+  TEAM_MUTATION_METHODS,
   buildTeamFoldingSnapshot,
   projectSearchResults,
   projectSessionList,
@@ -197,16 +198,24 @@ describe('sidebar team folding projections', () => {
     expect(afterSwap.hiddenToLeader.get(sid('rt-root-ui'))).toBe(sid('rt-root-coder'))
   })
 
-  it('remaps and deduplicates sidebar search hits from non-leader seats onto the leader row', () => {
+  it('remaps and deduplicates sidebar search hits from non-leader seats onto the leader row across streaming batches', () => {
     const index = buildTeamFoldingSnapshot([teamRun()])
-    const hits = [
+    const batch1 = [
       { sessionId: sid('rt-root-coder'), snippet: 'coder hit' },
-      { sessionId: sid('rt-root-ui'), snippet: 'ui hit' },
       { sessionId: sid('ordinary-chat'), snippet: 'ordinary hit' },
-    ] as unknown as SessionSearchResultItem[]
+    ] as unknown as SessionSearchItem[]
+    const batch2 = [
+      { sessionId: sid('rt-root-ui'), snippet: 'ui hit' },
+      { sessionId: sid('rt-root-leader'), snippet: 'leader hit' },
+    ] as unknown as SessionSearchItem[]
 
-    const projected = projectSearchResults(hits, index)
-    expect(projected.map((h) => h.sessionId)).toEqual([sid('rt-root-leader'), sid('ordinary-chat')])
+    const seen = new Set<SessionId>()
+    expect(projectSearchResults(batch1, index, seen).map((h) => h.sessionId)).toEqual([
+      sid('rt-root-leader'),
+      sid('ordinary-chat'),
+    ])
+    // Second batch hits for members of the same team are deduplicated against batch 1.
+    expect(projectSearchResults(batch2, index, seen)).toEqual([])
   })
 })
 
@@ -443,5 +452,183 @@ describe('registerSidebarTeamFolding slot shadowing', () => {
       nowSpy.mockRestore()
       for (const stop of cleanups) stop()
     }
+  })
+
+  it('registers roleTeam.forkTeam on sidebar contextMenus exclusively for federated team leaders', async () => {
+    expect(TEAM_MUTATION_METHODS.has('forkTeam')).toBe(true)
+
+    const federated = teamRun({ runId: 'fed-1', rootSessionId: 'rt-root-fed', engine: 'federated-roots-v1', title: 'Alpha Team' })
+    const legacy = teamRun({ runId: 'leg-1', rootSessionId: 'rt-root-leg', engine: 'native-tree-v1', title: 'Legacy Team' })
+    const snap = buildTeamFoldingSnapshot([federated, legacy])
+    expect(snap.leaderToFederatedRun.get(sid('rt-root-fed'))).toEqual({ runId: 'fed-1', title: 'Alpha Team' })
+    expect(snap.leaderToFederatedRun.has(sid('rt-root-leg'))).toBe(false)
+
+    type Contribution = {
+      id: string
+      target: string
+      order: number
+      resolve: (target: { sessionId: SessionId }) => readonly { id: string; label: string; run: () => void }[]
+    }
+    const contributions: Contribution[] = []
+    const notify = vi.fn()
+    const selectPanel = vi.fn()
+    const cleanups: (() => void)[] = []
+
+    const fakeScope = {
+      get: (key: string) => {
+        if (key === 'contextMenus') {
+          return {
+            register: (c: Contribution) => {
+              contributions.push(c)
+              return () => {}
+            },
+            notify,
+          }
+        }
+        if (key === 'layout') return { selectPanel }
+        return undefined
+      },
+      effect: (fn: () => (() => void) | void) => {
+        const stop = fn()
+        if (stop) cleanups.push(stop)
+      },
+    }
+    const fakeCtx = {
+      slots: {
+        entries: () => [],
+        entriesOfSlot: () => [],
+        subscribe: () => () => {},
+        inject: (_name: string, setup: () => (() => void) | void) => setup() ?? (() => {}),
+        register: () => () => {},
+      },
+      sessions: {
+        list: { getSnapshot: () => ({ phase: 'ready', ids: [], byId: {}, projectionsBySession: {} }), subscribe: () => () => {} },
+      },
+      effect: fakeScope.effect,
+      inject: (_deps: string[], fn: (scope: typeof fakeScope) => void) => fn(fakeScope),
+    }
+
+    const call = vi.fn(async (method: string, req: unknown) => {
+      if (method === 'listTeams') return [federated, legacy]
+      if (method === 'forkTeam') {
+        expect(req).toEqual({ runId: 'fed-1' })
+        return {
+          runId: 'fed-2',
+          rootSessionId: 'rt-root-fed-2',
+          title: 'Alpha Team（分叉）',
+          workspaceCwd: '/work/mistletoe',
+          forkedSeatCount: 2,
+          freshSeatCount: 1,
+        }
+      }
+      return []
+    }) as unknown as Ui['call']
+
+    const t = ((key: string) =>
+      key === 'forkTeam' ? '分叉团队' : key === 'forkTeamSuccess' ? '已分叉团队「{title}」' : key) as Ui['t']
+
+    registerSidebarTeamFolding(fakeCtx as unknown as Context, call, t)
+    await waitFor(() => expect(call).toHaveBeenCalledWith('listTeams', { includeMemberCounts: true }))
+
+    const contrib = contributions.find(c => c.id === 'roleTeam.forkTeam')
+    expect(contrib).toBeDefined()
+    expect(contrib?.target).toBe('session')
+    expect(contrib?.order).toBe(310)
+
+    // Only federated leader rows show the action
+    expect(contrib!.resolve({ sessionId: sid('ordinary-chat') })).toEqual([])
+    expect(contrib!.resolve({ sessionId: sid('rt-root-leg') })).toEqual([])
+    const actions = contrib!.resolve({ sessionId: sid('rt-root-fed') })
+    expect(actions).toHaveLength(1)
+    expect(actions[0].label).toBe('分叉团队')
+
+    actions[0].run()
+    await waitFor(() => expect(notify).toHaveBeenCalledWith('已分叉团队「Alpha Team（分叉）」', true))
+    expect(selectPanel).toHaveBeenCalledWith('role-team')
+
+    for (const stop of cleanups) stop()
+  })
+
+  it('shows error toast without navigating when sidebar forkTeam fails on a busy team, and still exposes fork on archived federated teams', async () => {
+    const archivedFed = teamRun({
+      runId: 'fed-arch',
+      rootSessionId: 'rt-root-arch',
+      engine: 'federated-roots-v1',
+      status: 'archived',
+      title: 'Archived Fed',
+    })
+    type Contribution = {
+      id: string
+      resolve: (target: { sessionId: SessionId }) => readonly { id: string; label: string; run: () => void }[]
+    }
+    const contributions: Contribution[] = []
+    const notify = vi.fn()
+    const selectPanel = vi.fn()
+    const cleanups: (() => void)[] = []
+
+    const fakeScope = {
+      get: (key: string) => {
+        if (key === 'contextMenus') {
+          return {
+            register: (c: Contribution) => {
+              contributions.push(c)
+              return () => {}
+            },
+            notify,
+          }
+        }
+        if (key === 'layout') return { selectPanel }
+        return undefined
+      },
+      effect: (fn: () => (() => void) | void) => {
+        const stop = fn()
+        if (stop) cleanups.push(stop)
+      },
+    }
+    const fakeCtx = {
+      slots: {
+        entries: () => [],
+        entriesOfSlot: () => [],
+        subscribe: () => () => {},
+        inject: (_name: string, setup: () => (() => void) | void) => setup() ?? (() => {}),
+        register: () => () => {},
+      },
+      sessions: {
+        list: { getSnapshot: () => ({ phase: 'ready', ids: [], byId: {}, projectionsBySession: {} }), subscribe: () => () => {} },
+      },
+      effect: fakeScope.effect,
+      inject: (_deps: string[], fn: (scope: typeof fakeScope) => void) => fn(fakeScope),
+    }
+
+    const call = vi.fn(async (method: string) => {
+      if (method === 'listTeams') return [archivedFed]
+      if (method === 'forkTeam') {
+        throw Object.assign(new Error('TEAM_BUSY_REORG_BLOCKED'), {
+          code: 'TEAM_BUSY_REORG_BLOCKED',
+          details: { blockingSeatNames: ['Dev 1'] },
+        })
+      }
+      return []
+    }) as unknown as Ui['call']
+
+    const t = ((key: string) => {
+      if (key === 'forkTeam') return '分叉团队'
+      if (key === 'orgTreeBusyBanner') return '成员 {names} 正在工作'
+      if (key === 'liveTreeNameSeparator') return '、'
+      return key
+    }) as Ui['t']
+
+    registerSidebarTeamFolding(fakeCtx as unknown as Context, call, t)
+    await waitFor(() => expect(call).toHaveBeenCalledWith('listTeams', { includeMemberCounts: true }))
+
+    const contrib = contributions.find(c => c.id === 'roleTeam.forkTeam')!
+    const actions = contrib.resolve({ sessionId: sid('rt-root-arch') })
+    expect(actions).toHaveLength(1)
+    actions[0].run()
+
+    await waitFor(() => expect(notify).toHaveBeenCalledWith('成员 Dev 1 正在工作', false))
+    expect(selectPanel).not.toHaveBeenCalled()
+
+    for (const stop of cleanups) stop()
   })
 })

@@ -277,4 +277,23 @@ export class TeamTaskStore {
       return flagged.map(t => t.taskId)
     })
   }
+
+  async cloneRun(sourceRunId: string, targetRunId: string, seatIdMap: ReadonlyMap<string, string>) {
+    const source = await this.read(sourceRunId)
+    const kept = source.tasks.filter(t => seatIdMap.has(t.ownerSeatId))
+    if (!kept.length) return
+    const keptIds = new Set(kept.map(t => t.taskId))
+    const cloned = kept.map(task => federationTask.parse({
+      ...task,
+      ownerSeatId: seatIdMap.get(task.ownerSeatId)!,
+      assignedBySeatId: seatIdMap.get(task.assignedBySeatId) ?? seatIdMap.get(task.ownerSeatId)!,
+      blockedBy: task.blockedBy.filter(id => keptIds.has(id)),
+    }))
+    taskDependencyOrder(cloned)
+    await this.access(targetRunId, async (board, save) => {
+      board.revision = Math.max(1, source.revision)
+      board.tasks = cloned
+      await save()
+    })
+  }
 }

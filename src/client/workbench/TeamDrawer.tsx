@@ -7,8 +7,9 @@ import { TaskBoard, type useTeamTasks } from './TaskBoard.js'
 import { SchedulePanel, useTeamSchedules } from './SchedulePanel.js'
 
 const nativeTabs = ['brief', 'tasks', 'schedules'] as const
-const federatedTabs = ['charter', ...nativeTabs] as const
-type Tab = typeof federatedTabs[number]
+const federatedAllTabs = ['charter', 'brief', 'tasks', 'schedules'] as const
+const federatedFlatTabs = ['charter', 'tasks', 'schedules'] as const
+type Tab = typeof federatedAllTabs[number]
 const storageKey = 'dsh-role-team:drawer-tab'
 function initialTab(tabs: readonly Tab[]): Tab {
   try {
@@ -26,9 +27,19 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
   const id = useId()
   const engine = team.engine ?? team.run.engine
   const federated = engine === 'federated-roots-v1'
-  const tabs = federated ? federatedTabs : nativeTabs
+  const fedData = tasks.federation?.data
+  const hasGroupBriefScope = (() => {
+    if (!federated) return true
+    if (!fedData) return true
+    const activeSeats = fedData.seats.filter(s => s.status === 'active')
+    const managerIds = new Set(activeSeats.map(s => s.parentSeatId).filter((p): p is string => p !== null))
+    const hasMiddleManagers = activeSeats.some(s => s.seatId !== fedData.run.leaderSeatId && managerIds.has(s.seatId))
+    const hasArchivedBriefs = fedData.briefs.some(b => b.archived && b.text.trim())
+    return hasMiddleManagers || hasArchivedBriefs
+  })()
+  const tabs: readonly Tab[] = !federated ? nativeTabs : hasGroupBriefScope ? federatedAllTabs : federatedFlatTabs
   const [tab, setTab] = useState<Tab>(() => federated && briefTarget
-    ? briefTarget.kind === 'charter' ? 'charter' : 'brief'
+    ? briefTarget.kind === 'charter' || !hasGroupBriefScope ? 'charter' : 'brief'
     : initialTab(tabs))
   const seen = useRef(briefTarget?.seq)
   const [target, setTarget] = useState(briefTarget)
@@ -38,9 +49,13 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
   const available = team.capabilities?.schedules !== false
   const loadSchedules = available && (!federated || tab === 'schedules')
   const schedules = useTeamSchedules(team.run.runId, loadSchedules)
-  const scheduleRows = (loadSchedules ? schedules.data : undefined) ?? tasks.federation?.data?.schedules
+  const scheduleRows = (loadSchedules ? schedules.data : undefined) ?? fedData?.schedules
   const counts = { charter: 0, brief: 0, tasks: tasks.activeCount,
     schedules: available ? scheduleRows?.filter(s => s.status === 'active').length ?? 0 : 0 }
+
+  useEffect(() => {
+    if (federated && !hasGroupBriefScope && tab === 'brief') setTab('charter')
+  }, [federated, hasGroupBriefScope, tab])
 
   const leave = useCallback((action: () => void) => guard.current ? guard.current(action) : action(), [])
   const requestClose = useCallback(() => leave(close), [leave, close])
@@ -75,8 +90,8 @@ export const TeamDrawer = forwardRef<DrawerHandle, {
   useEffect(() => {
     if (!federated || !briefTarget || seen.current === briefTarget.seq) return
     seen.current = briefTarget.seq
-    select(briefTarget.kind === 'charter' ? 'charter' : 'brief', briefTarget)
-  }, [briefTarget, federated, select])
+    select(briefTarget.kind === 'charter' || !hasGroupBriefScope ? 'charter' : 'brief', briefTarget)
+  }, [briefTarget, federated, hasGroupBriefScope, select])
 
   return <><aside ref={panel} role={mobile ? 'dialog' : undefined} aria-modal={mobile || undefined} className="rt-team-drawer" style={paneStyle(width)} aria-label={t('teamPanel')}>
     <header><div className="rt-segment" role="tablist" data-federated={federated || undefined} aria-label={t('teamPanel')} ref={tabList}>

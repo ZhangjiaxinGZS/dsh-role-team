@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
-import type { ScopedBrief } from '../../shared/federation-briefs.js'
+import type { ScopedBrief, TeamCharter } from '../../shared/federation-briefs.js'
 import type { FederatedSeat } from '../../shared/federation.js'
 import {
   collectInboxMessageIds, isDirectNoticeSource, isHumanInputSource, isInboundWorkMessage, isRelayInputSource,
@@ -205,6 +206,10 @@ function isDownwardDelegation(r: DeliveryReceipt) {
 
 function delegationRoute(from: RootBinding, to: RootBinding) {
   return JSON.stringify([from.seatId, from.sessionId, from.generation, to.seatId, to.sessionId, to.generation])
+}
+
+function delegationRouteClass(from: RootBinding, to: RootBinding, independent?: boolean) {
+  return delegationRoute(from, to) + (independent ? ':independent' : ':barrier')
 }
 
 // Sender seq belongs to a different session. Only an admitted message in
@@ -426,6 +431,45 @@ function selectSettlementOutput(events: readonly SessionEvent[], turn: End['data
   return { body: '', selectedLast: undefined }
 }
 
+function formatTurnFailureNote(
+  endReason: End['data']['reason'],
+  events: readonly SessionEvent[],
+  en: boolean,
+): string | undefined {
+  if (endReason.kind === 'completed') return undefined
+  const toolCalls = events.filter(e => e.type === 'tool/call' || e.type === 'tool/ptc-dispatch-start').length
+  const progress = toolCalls > 0
+    ? (en ? `after ${toolCalls} tool call(s)` : `已执行 ${toolCalls} 次工具调用后`)
+    : (en ? 'before executing any tool (no workspace changes made)' : '执行任何工具前即中止（未产生新改动）')
+  if (endReason.kind === 'error') {
+    const err = 'error' in endReason && endReason.error && typeof endReason.error === 'object'
+      ? endReason.error as { code?: unknown; message?: unknown }
+      : undefined
+    const code = typeof err?.code === 'string' && err.code && err.code !== 'UNKNOWN' ? `[${err.code}] ` : ''
+    const rawMsg = typeof err?.message === 'string' ? err.message.replace(/\s+/gu, ' ').trim() : ''
+    const msg = rawMsg.length > 240 ? rawMsg.slice(0, 239) + '…' : rawMsg
+    if (!code && !msg) return undefined
+    return en
+      ? `Turn failed ${progress}: ${code}${msg}`
+      : `本轮因系统或模型报错中断（${progress}）：${code}${msg}`
+  }
+  const cause = endReason.kind === 'aborted' ? endReason.reason?.kind : undefined
+  if (cause === 'user') {
+    return en
+      ? `Interrupted manually by the user; do not automatically re-assign without confirmation. (${progress})`
+      : `由用户手动中断，请勿未经确认自动重派。（${progress}）`
+  }
+  if (cause === 'parent') {
+    return en ? `Interrupted by supervisor (${progress}).` : `由直属上级主动打断（${progress}）。`
+  }
+  if (cause === 'disposed') {
+    return en
+      ? `Interrupted by server restart or session shutdown (${progress}).`
+      : `因服务重启或会话关闭中断（${progress}）。`
+  }
+  return undefined
+}
+
 async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: readonly FederatedSeat[],
   edges: readonly Delegation[], classifiers: ToolClassifiers, listSchedules?: () => Promise<readonly SettlementSchedule[]>,
   locale?: 'zh' | 'en', suppressAborted = false, hasPendingScheduleReport = false): Promise<SettlementReport> {
@@ -447,11 +491,7 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
   const manualUserAbort = reason === 'aborted' && cancelCause === 'user'
   const header = '[' + [settlementLabel(turn.from, parent, seats) + ' (gen ' + turn.from.generation + ')',
     'turn ' + end.data.turn, origin, reason, ...(reason === 'completed' ? [] : [en ? 'partial result' : '部分结果'])].join(' · ') + ']'
-  const manualAbortNote = manualUserAbort
-    ? (en
-      ? 'Interrupted manually by the user; do not automatically re-assign without confirmation.'
-      : '由用户手动中断，请勿未经确认自动重派。')
-    : undefined
+  const failureNote = formatTurnFailureNote(end.data.reason, events, en)
   const deferred = turn.unclaimedDeliveries?.size ? [...turn.unclaimedDeliveries] : undefined
   const parentEdges = edges
     .filter(edge => matchesDelegation(edge, parent, turn.from) && !turn.unclaimedDeliveries?.has(edge.id))
@@ -463,14 +503,16 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
     !('causality' in source && source.causality === 'notice'))
   // Failed attempts can have both step/start and step/end without producing a model response.
   // A manual user stop of a single subordinate is intentional, not an unexpected crash, so keep normal Fan-In buffering.
-  const urgent = reason !== 'completed' && !manualUserAbort && (!!body || events.some(event => {
+  const hasAttemptedOutput = !!body || events.some(event => {
     if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') return true
     return event.type === 'assistant/message' && event.data.message.content.some(block =>
       block.type === 'tool-call' || (block.type === 'text' && block.text.trim().length > 0))
-  }))
+  })
+  const urgent = reason !== 'completed' && !manualUserAbort && hasAttemptedOutput
   const wake = (causality: 'report' | 'notice', closesDelegation: boolean, output = body): SettlementReport => {
-    const content = output || (en ? 'No final text in this turn' : '本轮无文本终稿')
-    const payload = manualAbortNote ? manualAbortNote + '\n' + content : content
+    const payload = failureNote
+      ? (output ? `${failureNote}\n${output}` : failureNote)
+      : (output || (en ? 'No final text in this turn' : '本轮无文本终稿'))
     return {
       key, parent, action: 'wake', status: 'pending', text: header + '\n' + payload,
       causality, closedDelegations: closesDelegation ? parentEdges : [],
@@ -565,6 +607,11 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
     if (!writes.length) return { ...silent, closedDelegations: [] }
     const label = settlementLabel(turn.from, parent, seats)
     const detailSummary = (body ? firstLineSummary(body, 120) : '') || writes.join(', ')
+    const closeHint = parentEdges.length
+      ? (en
+        ? ' (If this completed your open delegation, call close_delegation to close it.)'
+        : '（若本次操作已完成你此前的派单，可用 close_delegation 直接结单。）')
+      : ''
     return {
       key,
       parent,
@@ -574,8 +621,8 @@ async function plan(turn: FinishedTurn, receipts: DeliveryReceipt[], seats: read
       causality: 'notice',
       closedDelegations: [],
       text: en
-        ? `[Silent sync] ${label} performed write actions in direct user chat (${writes.join(', ')}): ${detailSummary}`
-        : `[静默同步] ${label} 在与用户私聊中执行了写入操作（${writes.join('、')}）：${detailSummary}`,
+        ? `[Silent sync] ${label} performed write actions in direct user chat (${writes.join(', ')}): ${detailSummary}${closeHint}`
+        : `[静默同步] ${label} 在与用户私聊中执行了写入操作（${writes.join('、')}）：${detailSummary}${closeHint}`,
     }
   }
   if (fromSiblingOnly && !hasInboundHandoff) return silent
@@ -659,6 +706,8 @@ export class FederationSettlement {
   private readonly delegationListeners = new Set<(event: DelegationsChanged) => void>()
   private readonly stragglerListeners = new Set<(event: StragglerCheckpoint) => void>()
   private readonly pendingDelegationChanges = new Map<string, Map<string, PendingDelegationChange>>()
+  private readonly liveOpenByParent = new Map<string, Set<string>>()
+  private readonly liveBarrierByParent = new Map<string, Set<string>>()
   private readonly bufferedWaves = new Map<string, BufferedWave>()
   private readonly stragglerWaveWakes = new Map<string, number>()
   private readonly suppressedAborts = new Set<string>()
@@ -668,10 +717,12 @@ export class FederationSettlement {
     private readonly options: ToolClassifiers & {
       listSchedules?: (runId: string) => Promise<readonly SettlementSchedule[]>
       listBriefs?: (runId: string) => Promise<readonly ScopedBrief[]>
+      readCharter?: (runId: string) => Promise<TeamCharter | null>
       isRunArchived?: (runId: string) => boolean
       isArchived?: (sessionId: string) => boolean
       hasActiveNativeSubagents?: (sessionId: string) => Promise<boolean>
       hasActiveBackgroundJobs?: (sessionId: string) => Promise<boolean> | boolean
+      describeActiveBackgroundJobs?: (sessionId: string) => readonly string[]
       localeOf?: (runId: string) => 'zh' | 'en' | undefined
       stragglerGuard?: StragglerGuardConfig | false
       onReconcileError?: (error: unknown) => void
@@ -685,12 +736,17 @@ export class FederationSettlement {
     }))
     transport.setReportGuard(async from => {
       const { open, staged } = await this.delegations(from.runId)
-      if (open.some(edge => sameRoot(edge.from, from))) return false
-      if (staged.some(row => sameRoot(row.parent, from))) return false
-      if (this.pendingDelegationChanges.get(from.runId)?.get(from.sessionId)?.unread.size) return false
-      if (await this.options.hasActiveNativeSubagents?.(from.sessionId)) return false
-      if (await this.options.hasActiveBackgroundJobs?.(from.sessionId)) return false
-      return true
+      if (open.some(edge => sameRoot(edge.from, from))) return { ok: false, reason: 'delegations_pending' }
+      if (staged.some(row => sameRoot(row.parent, from))) return { ok: false, reason: 'delegations_pending' }
+      if (this.pendingDelegationChanges.get(from.runId)?.get(from.sessionId)?.unread.size)
+        return { ok: false, reason: 'delegations_pending' }
+      if (await this.options.hasActiveNativeSubagents?.(from.sessionId))
+        return { ok: false, reason: 'native_subagents_running' }
+      if (await this.options.hasActiveBackgroundJobs?.(from.sessionId)) {
+        const details = this.options.describeActiveBackgroundJobs?.(from.sessionId)
+        return { ok: false, reason: 'background_jobs_running', ...(details?.length && { details: [...details] }) }
+      }
+      return { ok: true }
     })
     transport.setStageDirectReport(async (receipt, formattedText, rawText) => {
       const runId = receipt.from.runId
@@ -780,9 +836,32 @@ export class FederationSettlement {
         const now = Date.now()
         for (const r of direct) {
           if (isDownwardDelegation(r) && !closed.has(r.deliveryId)) {
+            let inheritedScopes: string[] | undefined
+            if (r.replace && (r.confirmationOrder ?? 0) > replayedThrough) {
+              const targetIndependent = r.independent === true
+              const supersededScopes: string[] = []
+              for (const edge of [...edges.values()]) {
+                if (edge.id === r.deliveryId) continue
+                if (!matchesDelegation(edge, r.from, r.to)) continue
+                if ((edge.independent === true) !== targetIndependent) continue
+                if (edge.scopes?.length) supersededScopes.push(...edge.scopes)
+                closed.add(edge.id)
+                edges.delete(edge.id)
+              }
+              if (!r.scopes?.length && supersededScopes.length) {
+                inheritedScopes = [...new Set(supersededScopes)]
+              }
+            }
             const existing = edges.get(r.deliveryId)
-            if (!existing && (r.confirmationOrder ?? 0) > replayedThrough) rememberDelegation(edges, r, now)
-            else if (existing && existing.dispatchedAt === undefined) edges.set(r.deliveryId, { ...existing, dispatchedAt: now })
+            if (!existing && (r.confirmationOrder ?? 0) > replayedThrough) {
+              rememberDelegation(edges, inheritedScopes ? { ...r, scopes: inheritedScopes } : r, now)
+            } else if (existing && existing.dispatchedAt === undefined) {
+              edges.set(r.deliveryId, {
+                ...existing,
+                dispatchedAt: now,
+                ...(inheritedScopes && !existing.scopes?.length && { scopes: inheritedScopes }),
+              })
+            }
           }
           if ((r.confirmationOrder ?? 0) <= replayedThrough) continue
           if (isFinalDirectReport(r)) {
@@ -895,6 +974,26 @@ export class FederationSettlement {
     return open
   }
 
+  /** Fast synchronous check used at agent/status('idle') before async drivers (e.g. /goal) fire. */
+  hasOpenChildrenSync(runId: string, parentSessionId: string): boolean {
+    return this.transport.hasPendingChildren(parentSessionId) ||
+      Boolean(this.liveOpenByParent.get(runId)?.has(parentSessionId))
+  }
+
+  /** Fast synchronous check for open barrier (non-independent) delegations from this parent. */
+  hasOpenBarrierDelegationsSync(runId: string, parentSessionId: string): boolean {
+    return this.transport.hasPendingChildren(parentSessionId) ||
+      Boolean(this.liveBarrierByParent.get(runId)?.has(parentSessionId))
+  }
+
+  /** Authoritative check against the durable delegation ledger for a parent seat. */
+  async hasOpenChildren(runId: string, parentSessionId: string): Promise<boolean> {
+    if (this.transport.hasPendingChildren(parentSessionId)) return true
+    const { open, staged } = await this.delegations(runId)
+    return open.some(edge => edge.from.sessionId === parentSessionId) ||
+      staged.some(row => row.parent.sessionId === parentSessionId)
+  }
+
   /** Host-only view of currently open paths from this parent. */
   async openSubtreeOf(parent: RootBinding) {
     const { open } = await this.delegations(parent.runId)
@@ -999,6 +1098,108 @@ export class FederationSettlement {
     })
     this.cancelRunTimers(runId)
     return result ?? []
+  }
+
+  /**
+   * Explicitly close or cancel open delegation(s) for a direct report from the supervisor's
+   * ledger without waking an idle child. Persists a confirmed settlement record so cold replay
+   * never resurrects manually closed delegations, and flushes any newly-unblocked staged reports.
+   */
+  async closeDelegationsBySupervisor(
+    parent: RootBinding,
+    targetSeatId: string,
+    options: { reason: 'completed' | 'cancelled'; delegationId?: string; note?: string },
+  ): Promise<{ closedIds: string[]; flushedStagedReports: boolean }> {
+    const runId = parent.runId
+    const { result } = await this.delegations(runId, async ({ edges, closed, wakeups, staged }) => {
+      const matched = [...edges.values()].filter(edge => {
+        if (!sameRoot(edge.from, parent) || edge.to.seatId !== targetSeatId) return false
+        return options.delegationId ? edge.id === options.delegationId : true
+      })
+      if (!matched.length) {
+        return {
+          closedIds: [] as string[],
+          closedForTasks: [] as { id: string; taskId?: string }[],
+          needsReconcile: false,
+        }
+      }
+      const closedIds: string[] = []
+      const closedForTasks: { id: string; taskId?: string }[] = []
+      for (const edge of matched) {
+        closed.add(edge.id)
+        edges.delete(edge.id)
+        closedIds.push(edge.id)
+        if (options.reason === 'completed' && edge.taskId) {
+          closedForTasks.push({ id: edge.id, taskId: edge.taskId })
+        }
+      }
+      await this.settlementJournal(runId, async (reports, save) => {
+        reports.push({
+          key: `supervisor-close:${randomUUID()}`,
+          parent,
+          action: 'silent',
+          status: 'confirmed',
+          text: options.note ?? '',
+          closedDelegations: closedIds,
+        })
+        await save()
+      })
+      const remainingBarrier = [...edges.values()].some(edge =>
+        sameRoot(edge.from, parent) && isBarrierEdge(edge))
+      const hasStaged = [...staged.values()].some(row => sameRoot(row.parent, parent))
+      let needsReconcile = false
+      if (!remainingBarrier && hasStaged) {
+        wakeups.set(parent.sessionId, parent)
+        this.clearBufferedWave(parent.sessionId)
+        needsReconcile = true
+      }
+      return { closedIds, closedForTasks, needsReconcile }
+    })
+    const closedIds = result?.closedIds ?? []
+    if (result?.closedForTasks.length) {
+      void Promise.resolve(this.options.onDelegationsClosed?.(runId, result.closedForTasks))
+        .catch(error => this.options.onReconcileError?.(error))
+    }
+    let flushedStagedReports = false
+    if (result?.needsReconcile) {
+      const outcome = await this.flushStagedForParent(runId, parent, 'reconcile')
+      flushedStagedReports = outcome === true
+    }
+    return { closedIds, flushedStagedReports }
+  }
+
+  /** Close a logical workstream (all open edges on the same from->to route & independent class) by representative ID (used by Task Board UI). */
+  async closeDelegationById(
+    runId: string,
+    delegationId: string,
+    reason: 'completed' | 'cancelled',
+  ): Promise<{ closed: boolean; flushedStagedReports: boolean }> {
+    const { open } = await this.delegations(runId)
+    const target = open.find(item => item.id === delegationId)
+    if (!target) return { closed: false, flushedStagedReports: false }
+    const sameClass = open.filter(item =>
+      sameRoot(item.from, target.from) &&
+      sameRoot(item.to, target.to) &&
+      Boolean(item.independent) === Boolean(target.independent))
+    if (sameClass.length <= 1) {
+      const res = await this.closeDelegationsBySupervisor(target.from, target.to.seatId, {
+        reason,
+        delegationId,
+      })
+      return { closed: res.closedIds.length > 0, flushedStagedReports: res.flushedStagedReports }
+    }
+    const ids = new Set(sameClass.map(item => item.id))
+    let flushedStagedReports = false
+    let closedAny = false
+    for (const id of ids) {
+      const res = await this.closeDelegationsBySupervisor(target.from, target.to.seatId, {
+        reason,
+        delegationId: id,
+      })
+      if (res.closedIds.length > 0) closedAny = true
+      if (res.flushedStagedReports) flushedStagedReports = true
+    }
+    return { closed: closedAny, flushedStagedReports }
   }
 
   /** Deliver and drain host-staged reports for one parent seat via a single idempotent followup (or inject for wait_agent partial). */
@@ -1152,13 +1353,28 @@ export class FederationSettlement {
         edges.set(report.transfer.id, report.transfer)
     }
     const resolvedRoutes = new Set<string>()
+    const supersededRouteClasses = new Set<string>()
+    const inheritedScopesByRouteClass = new Map<string, string[]>()
     // Walk newest first. Session-local seqs cannot order messages flowing in opposite directions.
     for (const r of receipts.toReversed()) {
       if (r.relation !== 'parent') {
         const edge = isDownwardDelegation(r) ? r : transfers.get(r.deliveryId)
         if (!edge) continue
-        if (resolvedRoutes.has(delegationRoute(edge.from, edge.to))) closed.add(r.deliveryId)
+        const routeClass = delegationRouteClass(edge.from, edge.to, edge.independent)
+        if (resolvedRoutes.has(delegationRoute(edge.from, edge.to)) || supersededRouteClasses.has(routeClass)) {
+          closed.add(r.deliveryId)
+          if (supersededRouteClasses.has(routeClass) && edge.scopes?.length) {
+            const existing = inheritedScopesByRouteClass.get(routeClass)
+            if (existing) existing.push(...edge.scopes)
+          }
+        }
         if (!closed.has(r.deliveryId) && isDownwardDelegation(r)) rememberDelegation(edges, r)
+        if (isDownwardDelegation(r) && r.replace) {
+          supersededRouteClasses.add(routeClass)
+          if (!r.scopes?.length && !inheritedScopesByRouteClass.has(routeClass)) {
+            inheritedScopesByRouteClass.set(routeClass, [])
+          }
+        }
         continue
       }
       const report = reports.get(r.deliveryId)
@@ -1169,6 +1385,11 @@ export class FederationSettlement {
       } else if (r.requestedMode !== 'inject' && report?.causality !== 'notice') {
         resolvedRoutes.add(delegationRoute(r.to, r.from))
       }
+    }
+    for (const edge of edges.values()) {
+      if (edge.scopes?.length) continue
+      const inherited = inheritedScopesByRouteClass.get(delegationRouteClass(edge.from, edge.to, edge.independent))
+      if (inherited?.length) edge.scopes = [...new Set(inherited)]
     }
     return receipts.at(-1)?.confirmationOrder ?? 0
   }
@@ -1238,10 +1459,26 @@ export class FederationSettlement {
           }
           prune()
           const result = await update?.({ edges, closed, replayedThrough, wakeups, recovered, claims, staged, pendingSchedules })
-          if (claims.size && this.options.listBriefs) {
-            // A cleared, moved or archived brief cannot carry an old claim into its next binding.
-            const briefs = new Map((await this.options.listBriefs(runId)).map(b => [b.briefId, b]))
+          if (claims.size && (this.options.listBriefs || this.options.readCharter)) {
+            // A cleared, moved or archived brief/charter cannot carry an old claim into its next binding.
+            const briefs = this.options.listBriefs
+              ? new Map((await this.options.listBriefs(runId)).map(b => [b.briefId, b]))
+              : null
+            let charterLoaded = false
+            let charter: TeamCharter | null = null
+            const leaderSeatId = this.transport.store.read(runId).run?.leaderSeatId
             for (const [id, row] of claims) {
+              if (row.briefId === `charter:${runId}`) {
+                if (!this.options.readCharter) continue
+                if (!charterLoaded) {
+                  charter = await this.options.readCharter(runId)
+                  charterLoaded = true
+                }
+                if (!charter?.text || leaderSeatId !== row.owner.seatId)
+                  claims.delete(id)
+                continue
+              }
+              if (!briefs) continue
               const b = briefs.get(row.briefId)
               if (!b?.text || b.archived || b.bindingRevision !== row.bindingRevision ||
                 b.ownerSeatId !== row.owner.seatId) claims.delete(id)
@@ -1252,6 +1489,17 @@ export class FederationSettlement {
           const pending = [...wakeups.values()]
           const stagedList = [...staged.values()]
           const pendingScheduleList = [...pendingSchedules.values()]
+          const activeParents = new Set<string>()
+          const barrierParents = new Set<string>()
+          for (const edge of open) {
+            activeParents.add(edge.from.sessionId)
+            if (isBarrierEdge(edge)) barrierParents.add(edge.from.sessionId)
+          }
+          for (const row of stagedList) activeParents.add(row.parent.sessionId)
+          if (activeParents.size) this.liveOpenByParent.set(runId, activeParents)
+          else this.liveOpenByParent.delete(runId)
+          if (barrierParents.size) this.liveBarrierByParent.set(runId, barrierParents)
+          else this.liveBarrierByParent.delete(runId)
           if (claims.size !== previousClaims.length || previousClaims.some(row => claims.get(row.owner.sessionId) !== row) ||
             open.length !== ledger.edges.length || open.some((edge, i) => edge !== ledger.edges[i]) ||
             closed.size !== ledger.closedIds.length || ledger.closedIds.some(id => !closed.has(id)) ||

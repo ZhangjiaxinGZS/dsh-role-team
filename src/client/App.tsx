@@ -52,7 +52,14 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
   const [teamRestore, setTeamRestore] = useState<TeamRestore>()
   const restoreSeq = useRef(0)
   const [buffers] = useState(() => new Map())
-  type SnapshotMeta = { name: string; summary?: string; revision: number; empty: boolean; missing: MigrationRole['missing'] }
+  type SnapshotMeta = {
+    name: string
+    summary?: string
+    defaultModel?: import('../shared/index.js').ModelChoice
+    revision: number
+    empty: boolean
+    missing: MigrationRole['missing']
+  }
   const [names] = useState(() => {
     const key = '__role_snapshot_meta__'
     const existing = cache?.get(key) as Map<string, SnapshotMeta> | undefined
@@ -75,8 +82,12 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
           if (f.publishedRevision && meta?.revision !== f.publishedRevision) {
             const snap = await call('readSnapshot', f.roleId, f.publishedRevision)
             meta = {
-              name: snap.role.meta.name, summary: snap.role.meta.summary, revision: f.publishedRevision,
-              empty: !snap.role.body.trim(), missing: missingCards(snap),
+              name: snap.role.meta.name,
+              summary: snap.role.meta.summary,
+              defaultModel: snap.role.meta.defaultModel,
+              revision: f.publishedRevision,
+              empty: !snap.role.body.trim(),
+              missing: missingCards(snap),
             }
             names.set(f.roleId, meta)
           }
@@ -84,10 +95,11 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
             id: f.roleId,
             name: f.publishedRevision && meta ? meta.name : f.roleId,
             summary: f.publishedRevision ? meta?.summary : undefined,
+            defaultModel: f.publishedRevision ? meta?.defaultModel : undefined,
             revision: f.publishedRevision,
             error: f.error,
             missing: f.publishedRevision && meta ? meta.missing : [],
-            empty: meta?.empty,
+            empty: f.publishedRevision ? meta?.empty : undefined,
           }
         }),
       )
@@ -238,6 +250,7 @@ function RoleWorkspace({ recheck }: { recheck: () => void }) {
           <Workbench
             mobile={mobile} onLibrary={() => { setScreen('list'); setCoachReturn(undefined); open('library') }}
             roles={roles}
+            onRolesChanged={catalog.refresh}
             onCoachSeat={coachFromTeam}
             restore={teamRestore}
             onRestoreHandled={(token) => setTeamRestore((prev) => (prev?.token === token ? undefined : prev))}

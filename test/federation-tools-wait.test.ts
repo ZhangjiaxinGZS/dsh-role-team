@@ -145,8 +145,8 @@ it('resolves the native visibility matrix after promotion, reparenting, demotion
       for (const ordinary of ['send_message', 'list_agents', 'team_task_list', 'team_schedule_list'])
         expect(offered.has(ordinary)).toBe(active)
     }
-    await check(lead, all)
-    await check(manager, all.slice(1))
+    await check(lead, ['update_team_charter', 'interrupt_agent'])
+    await check(manager, ['update_scoped_brief', 'interrupt_agent'])
     await check(leaf, [])
     const signal = new AbortController().signal
     const oldLeadStep = ToolStep.capture(ctx.tools, lead)
@@ -156,8 +156,8 @@ it('resolves the native visibility matrix after promotion, reparenting, demotion
     seat('manager').parentSeatId = 'a'
     seat('lead').parentSeatId = 'manager'
     run.topologyRevision++
-    await check(leaf, all)
-    await check(manager, all.slice(1))
+    await check(leaf, ['update_team_charter', 'interrupt_agent'])
+    await check(manager, ['update_scoped_brief', 'interrupt_agent'])
     await check(lead, [])
 
     const stale = await ctx.tools.execute({ agent: lead, signal, toolStep: oldLeadStep, calls: [{
@@ -374,15 +374,17 @@ it.each(['update_team_charter', 'update_scoped_brief'] as const)('persists %s be
   })
   vi.spyOn(services.briefs, 'writeSupervisorBrief').mockImplementation(async () => {
     await persist()
-    return { briefId: 'brief', hash: 'brief', bindingRevision: 1 } as Awaited<ReturnType<ScopedBriefStore['writeSupervisorBrief']>>
+    return { briefId: 'brief', hash: 'brief', bindingRevision: 1, text: 'Brief' } as Awaited<ReturnType<ScopedBriefStore['writeSupervisorBrief']>>
   })
   send.mockImplementation(async () => {
     expect(saved).toBe(true)
     return { status: 'confirmed' }
   })
-  const { call } = testScope(services, 'lead')
+  const caller = tool === 'update_team_charter' ? 'lead' : 'manager'
+  const target = tool === 'update_team_charter' ? 'Manager' : 'WorkerA'
+  const { call } = testScope(services, caller)
   const writing = call(tool, tool === 'update_team_charter' ? { text: 'Brief', expectedHash: null } : { text: 'Brief' })
-  const sending = call('send_message', { agent: 'Manager', message: 'Start', intent: 'assign' })
+  const sending = call('send_message', { agent: target, message: 'Start', intent: 'assign' })
   await started.promise
   expect(send).not.toHaveBeenCalled()
   await Promise.all([writing, sending])

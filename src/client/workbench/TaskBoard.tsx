@@ -106,7 +106,9 @@ export function useTeamTasks(run: Run) {
   }
   const activeDelegations: ActiveDelegation[] = federated ? (detail.data?.activeDelegations ?? EMPTY_DELEGATIONS) : EMPTY_DELEGATIONS
   const busySeatIds: string[] = federated ? (detail.data?.busySeatIds ?? EMPTY_SEAT_IDS) : EMPTY_SEAT_IDS
+  const backgroundJobSeatIds: string[] = federated ? (detail.data?.backgroundJobSeatIds ?? EMPTY_SEAT_IDS) : EMPTY_SEAT_IDS
   const pendingApprovalSeatIds: string[] = federated ? (detail.data?.pendingApprovalSeatIds ?? EMPTY_SEAT_IDS) : EMPTY_SEAT_IDS
+  const interruptedSnapshot = federated ? (detail.data?.interruptedSnapshot ?? null) : null
   const manualActiveIds = new Set([...grouped[0], ...grouped[1]].map(item => item.id))
   const unlinkedDelegations = activeDelegations.filter(d => !d.taskId || !manualActiveIds.has(d.taskId)).length
   const activeCount = grouped[0].length + grouped[1].length + unlinkedDelegations
@@ -115,7 +117,9 @@ export function useTeamTasks(run: Run) {
     grouped,
     activeDelegations,
     busySeatIds,
+    backgroundJobSeatIds,
     pendingApprovalSeatIds,
+    interruptedSnapshot,
     activeCount,
     ...(federated && { federation: detail }),
     error: federated ? detail.error : native?.error || projection?.failure,
@@ -248,6 +252,7 @@ export function TaskBoard({ state, seats, allSeats = seats, onOwner, close, embe
   const { grouped, tasks, activeDelegations, pendingApprovalSeatIds, error, loading } = state
   const dispatchAction = useAction()
   const [dispatchingId, setDispatchingId] = useState<string>()
+  const [closingDelegationId, setClosingDelegationId] = useState<string>()
   const [filter, setFilter] = useState<Filter>('allTasks')
   const [search, setSearch] = useState('')
   const [opened, setOpened] = useState({ in_progress: true, pending: true, completed: false })
@@ -274,6 +279,18 @@ export function TaskBoard({ state, seats, allSeats = seats, onOwner, close, embe
         state.federation?.refresh()
       } finally {
         setDispatchingId(undefined)
+      }
+    })
+  }
+  const handleCloseDelegation = (delegationId: string, reason: 'completed' | 'cancelled') => {
+    if (!runId) return
+    setClosingDelegationId(delegationId)
+    void dispatchAction.run(async () => {
+      try {
+        await call('closeFederatedDelegation', { runId, delegationId, reason })
+        state.federation?.refresh()
+      } finally {
+        setClosingDelegationId(undefined)
       }
     })
   }
@@ -315,26 +332,50 @@ export function TaskBoard({ state, seats, allSeats = seats, onOwner, close, embe
               const elapsed = formatElapsed(d.startedAt)
               const linkedTask = d.taskId ? tasks.find(item => item.id === d.taskId) : undefined
               return (
-                <button
+                <div
                   key={d.delegationId}
-                  type="button"
                   className="rt-delegation-card"
                   data-status={statusKey}
-                  onClick={() => onOwner(d.toSeatId)}
                 >
-                  <div className="rt-delegation-head">
-                    <span className="rt-delegation-status" data-status={statusKey}>{statusText}</span>
-                    {d.independent && <small className="rt-delegation-tag">{t('liveDelegationIndependent')}</small>}
-                    {elapsed && <small className="rt-delegation-elapsed">{elapsed}</small>}
-                  </div>
-                  <strong className="rt-delegation-summary">
-                    {d.summary || linkedTask?.subject || t('liveDelegationFallback')}
-                  </strong>
-                  <div className="rt-delegation-meta">
-                    <span>{seatName(d.fromSeatId)} → {seatName(d.toSeatId)}</span>
-                    {d.scopes.length > 0 && <small>{d.scopes.join(', ')}</small>}
-                  </div>
-                </button>
+                  <button
+                    type="button"
+                    className="rt-delegation-card-body"
+                    onClick={() => onOwner(d.toSeatId)}
+                  >
+                    <div className="rt-delegation-head">
+                      <span className="rt-delegation-status" data-status={statusKey}>{statusText}</span>
+                      {d.independent && <small className="rt-delegation-tag">{t('liveDelegationIndependent')}</small>}
+                      {elapsed && <small className="rt-delegation-elapsed">{elapsed}</small>}
+                    </div>
+                    <strong className="rt-delegation-summary">
+                      {d.summary || linkedTask?.subject || t('liveDelegationFallback')}
+                    </strong>
+                    <div className="rt-delegation-meta">
+                      <span>{seatName(d.fromSeatId)} → {seatName(d.toSeatId)}</span>
+                      {d.scopes.length > 0 && <small>{d.scopes.join(', ')}</small>}
+                    </div>
+                  </button>
+                  {canDispatch && (
+                    <div className="rt-delegation-actions">
+                      <button
+                        type="button"
+                        className="rt-delegation-close"
+                        disabled={closingDelegationId === d.delegationId}
+                        onClick={() => handleCloseDelegation(d.delegationId, 'completed')}
+                      >
+                        {t('liveDelegationCloseDone')}
+                      </button>
+                      <button
+                        type="button"
+                        className="rt-delegation-close"
+                        disabled={closingDelegationId === d.delegationId}
+                        onClick={() => handleCloseDelegation(d.delegationId, 'cancelled')}
+                      >
+                        {t('liveDelegationCloseCancel')}
+                      </button>
+                    </div>
+                  )}
+                </div>
               )
             })}
           </section>

@@ -254,7 +254,7 @@ it('reads the federated board and a historical transcript via the host Node PTC 
   await ctx.plugin(SubprocessLocal)
   await ctx.plugin(SandboxLocal)
   await ctx.plugin(SandboxPolicy, { mode: 'workspace-write' })
-  await ctx.plugin(NodePtcRuntime, { executionMode: 'per-call' })
+  await ctx.plugin(NodePtcRuntime, {})
   const host = await mountAgentLoopTestHarness(ctx)
   const agent = await host.create(SessionId(coach), {}, { cwd: root })
   await installTeamReview(team, agent, row)

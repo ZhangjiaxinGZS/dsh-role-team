@@ -16,6 +16,36 @@ export const duplicateRoleName = '已存在同名角色，请重新输入'
 const key = z.string().min(1)
 export const modelChoice = z.strictObject({ provider: key, model: key, reasoningEffort: key.optional() })
 export type ModelChoice = z.infer<typeof modelChoice>
+export const modelSource = z.enum(['role-default', 'override'])
+export type ModelSource = z.infer<typeof modelSource>
+export function sameModelChoice(a?: ModelChoice, b?: ModelChoice): boolean {
+  return (
+    a?.provider === b?.provider &&
+    a?.model === b?.model &&
+    (a?.reasoningEffort ?? undefined) === (b?.reasoningEffort ?? undefined)
+  )
+}
+export function resolveSeatModelSource(
+  stored: ModelSource | undefined,
+  seatSelection: ModelChoice | undefined,
+  roleId: string | null,
+  roleDefaultModel: ModelChoice | undefined,
+): ModelSource {
+  if (stored) return stored
+  if (!seatSelection) return 'role-default'
+  if (roleId && roleDefaultModel && sameModelChoice(seatSelection, roleDefaultModel)) {
+    return 'role-default'
+  }
+  return 'override'
+}
+export const modelPreset = z.strictObject({
+  id: key,
+  name: z.string().trim().min(1).max(80),
+  defaultModel: modelChoice.optional(),
+  roleModels: z.record(fileId, modelChoice),
+  updatedAt: timestamp,
+})
+export type ModelPreset = z.infer<typeof modelPreset>
 export const permissionPresetId = z.enum(['read-only', 'workspace-write', 'auto', 'danger-full-access'])
 export type PermissionPresetId = z.infer<typeof permissionPresetId>
 export const roleMeta = z.strictObject({
@@ -145,6 +175,7 @@ export const indexRecords = {
     currentGeneration: revision,
     currentSessionId: key,
     selection: modelChoice.optional(),
+    modelSource: modelSource.optional(),
     nativeAgentName: key,
     adoptedRoleRev: z.int().nonnegative(),
     adoptedMemoryRev: z.int().nonnegative(),

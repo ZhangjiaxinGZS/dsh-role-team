@@ -1137,7 +1137,7 @@ describe('Track B: cross-layer human chat, wait_agent state unity, host quiescen
       const blocked = parseToolResult(await callTool(manager, 'send_message', {
         agent: 'Chief', intent: 'report', message: 'Trying to report before native subagent ends',
       }))
-      expect(blocked).toMatchObject({ accepted: false, status: 'not_sent', reason: 'delegations_pending' })
+      expect(blocked).toMatchObject({ accepted: false, status: 'not_sent', reason: 'native_subagents_running' })
 
       // Once native subagent finishes, Manager can report and close Chief -> Manager cleanly!
       nativeSubagentRunning = false

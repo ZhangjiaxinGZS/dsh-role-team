@@ -98,7 +98,7 @@ function validateBriefOwners(rows: ScopedBrief[], nodes: Node[]) {
     owners.add(b.ownerSeatId)
   }
 }
-function planBriefChanges(rows: ScopedBrief[], changes: BriefChange[], nodes: Node[]): BriefPatch[] {
+function planBriefChanges(rows: ScopedBrief[], changes: BriefChange[], nodes: Node[], leaderSeatId?: string): BriefPatch[] {
   const projected = new Map(rows.map(b => [b.briefId, b]))
   let revision = rows.reduce((max, b) => Math.max(max, b.bindingRevision), 0)
   for (const change of changes) {
@@ -125,6 +125,15 @@ function planBriefChanges(rows: ScopedBrief[], changes: BriefChange[], nodes: No
       throw new ScopedBriefError('BRIEF_CONFLICT', briefSummary(b))
     }
     projected.set(b.briefId, { ...userEditedBrief(b), ...stamp, text, hash: digest(text), archived: target === null, ownerSeatId: target ?? b.ownerSeatId })
+  }
+  // One-manager-one-board: when a middle manager is promoted to team lead, preserve
+  // their previous group brief as archived rather than keeping two boards for L1+L2.
+  if (leaderSeatId) {
+    for (const b of projected.values()) {
+      if (!b.archived && b.ownerSeatId === leaderSeatId) {
+        projected.set(b.briefId, { ...b, archived: true, bindingRevision: ++revision, updatedAt: new Date().toISOString() })
+      }
+    }
   }
   validateBriefOwners([...projected.values()], nodes)
   return rows.flatMap(before => {
@@ -471,7 +480,7 @@ export class FederationCoordinator {
           })
         }
       }
-      const changes = planBriefChanges(await this.briefs.list(runId), request.briefs ?? [], p.draft.seats)
+      const changes = planBriefChanges(await this.briefs.list(runId), request.briefs ?? [], p.draft.seats, p.draft.leaderSeatId)
       const scheduleSteps = await this.checkSchedules(runId, p.draft.seats, moves, allSchedules, pausedIds)
       let lockedSeatIds: 'all' | Set<string>
       if (p.leaderChanged) {

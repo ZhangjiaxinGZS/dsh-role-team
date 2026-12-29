@@ -44,6 +44,7 @@ export interface FederatedRuntimeView {
   saveTeamCharter(input: {
     runId: string
     text: string
+    standingRules?: string
     expectedHash: string | null
   }): Promise<{ ok: boolean; charter?: TeamCharter | null; error?: string }>
   listBriefs(runId: string): Promise<ScopedBrief[]>
@@ -52,6 +53,7 @@ export interface FederatedRuntimeView {
     ownerSeatId: string
     briefId?: string | null
     text: string
+    standingRules?: string
     expectedHash: string | null
     expectedBindingRevision?: number | null
   }, expectedTopologyRevision?: number): Promise<{ ok: boolean; brief?: ScopedBrief; error?: string }>

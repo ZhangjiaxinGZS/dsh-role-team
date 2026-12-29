@@ -295,6 +295,28 @@ function RestoreIcon({ size = 16 }: { size?: number }) {
     </svg>
   )
 }
+function ForkIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <circle cx="4.5" cy="3.5" r="1.5" fill="none" stroke="currentColor" strokeWidth="1.35" />
+      <circle cx="11.5" cy="3.5" r="1.5" fill="none" stroke="currentColor" strokeWidth="1.35" />
+      <circle cx="8" cy="12.5" r="1.5" fill="none" stroke="currentColor" strokeWidth="1.35" />
+      <path d="M4.5 5v1.4c0 1.2 1.2 2 3.5 2.4M11.5 5v1.4c0 1.2-1.2 2-3.5 2.4V11" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+function ModelRoutingIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <line x1="2.5" y1="4.25" x2="13.5" y2="4.25" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+      <line x1="2.5" y1="8" x2="13.5" y2="8" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+      <line x1="2.5" y1="11.75" x2="13.5" y2="11.75" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+      <circle cx="5.5" cy="4.25" r="1.5" fill="var(--dsw-alias-bg-layer-1, #fff)" stroke="currentColor" strokeWidth="1.35" />
+      <circle cx="10.5" cy="8" r="1.5" fill="var(--dsw-alias-bg-layer-1, #fff)" stroke="currentColor" strokeWidth="1.35" />
+      <circle cx="6.5" cy="11.75" r="1.5" fill="var(--dsw-alias-bg-layer-1, #fff)" stroke="currentColor" strokeWidth="1.35" />
+    </svg>
+  )
+}
 export function StopTeamModal({
   runId,
   teamName,
@@ -337,10 +359,12 @@ export function StopTeamModal({
     </Modal>
   )
 }
-type MenuAction = 'deleteRole' | 'renameTeam' | 'copyTeamLineup' | 'stopTeam' | 'unarchiveTeam' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
+type MenuAction = 'deleteRole' | 'renameTeam' | 'assignModels' | 'copyTeamLineup' | 'forkTeam' | 'stopTeam' | 'unarchiveTeam' | 'deleteTeam' | 'archiveTeam' | 'edit' | 'deleteMemory'
 const actionIcons = {
   renameTeam: IconEditOutlineRegular,
+  assignModels: ModelRoutingIcon,
   copyTeamLineup: IconCopyOutlineRegular,
+  forkTeam: ForkIcon,
   stopTeam: StopIcon,
   unarchiveTeam: RestoreIcon,
   deleteRole: IconTrashOutlineRegular,

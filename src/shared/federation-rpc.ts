@@ -1,6 +1,13 @@
 import { z } from 'zod'
 import { fileId, leaderPolicy, modelChoice } from './index.js'
-import { BRIEF_RAW_LIMIT, CHARTER_UNIT_LIMIT, GROUP_BRIEF_UNIT_LIMIT, countBriefUnits } from './brief-length.js'
+import {
+  BRIEF_RAW_LIMIT,
+  CHARTER_UNIT_LIMIT,
+  GROUP_BRIEF_UNIT_LIMIT,
+  STANDING_RULES_RAW_LIMIT,
+  STANDING_RULES_UNIT_LIMIT,
+  countBriefUnits,
+} from './brief-length.js'
 import { federatedRunSchema, federatedSeatSchema, topologyDraftSchema } from './federation.js'
 import { scheduleScope } from './schedules.js'
 import { scopedBrief, teamCharter } from './federation-briefs.js'
@@ -18,6 +25,10 @@ const briefText = (limit: number) => z
   .string()
   .max(BRIEF_RAW_LIMIT)
   .refine((s) => countBriefUnits(s) <= limit, 'Brief exceeds unit limit')
+const standingRulesText = z
+  .string()
+  .max(STANDING_RULES_RAW_LIMIT)
+  .refine((s) => countBriefUnits(s) <= STANDING_RULES_UNIT_LIMIT, 'Standing rules exceed unit limit')
 export const federationMetaSchema = run.extend({
   title: label,
   workspaceCwd: id.max(4096),
@@ -63,6 +74,23 @@ export const activeDelegationItem = z.strictObject({
   taskId: id.optional(),
 })
 export type ActiveDelegationItem = z.infer<typeof activeDelegationItem>
+export const interruptedEntryItem = z.strictObject({
+  fromSeatId: id,
+  fromName: z.string(),
+  toSeatId: id,
+  toName: z.string(),
+  summary: z.string(),
+  wasRunning: z.boolean(),
+  taskId: id.optional(),
+})
+export const interruptedSnapshotView = z.strictObject({
+  id,
+  at: z.iso.datetime(),
+  reason: z.enum(['user_pause', 'restart']),
+  entries: z.array(interruptedEntryItem),
+})
+export type InterruptedSnapshotView = z.infer<typeof interruptedSnapshotView>
+
 const detail = z.strictObject({
   run: federatedRunSchema,
   meta: federationMetaSchema,
@@ -74,7 +102,9 @@ const detail = z.strictObject({
   tasks: federationTaskBoard,
   activeDelegations: z.array(activeDelegationItem),
   busySeatIds: z.array(id),
+  backgroundJobSeatIds: z.array(id).optional(),
   pendingApprovalSeatIds: z.array(id),
+  interruptedSnapshot: interruptedSnapshotView.nullable().optional(),
   undoableOperationIds: z.array(id),
   capabilities: z.strictObject({ schedules: z.boolean() }),
 })
@@ -166,7 +196,11 @@ export const federationMethods = {
   ],
   undoTeamReorg: [run.extend({ operationId: id }), detail],
   saveTeamCharter: [
-    run.extend({ text: briefText(CHARTER_UNIT_LIMIT), expectedHash: id.nullable() }),
+    run.extend({
+      text: briefText(CHARTER_UNIT_LIMIT),
+      standingRules: standingRulesText.optional(),
+      expectedHash: id.nullable(),
+    }),
     z.strictObject({ ok: z.boolean(), charter: teamCharter.nullable().optional(), error: z.string().optional() }),
   ],
   updateTeamScheduleScope: [run.extend({ scheduleId: id, scope: scheduleScope, ownerSeatId: id.optional(), reportToParent: z.boolean().optional() }), detail],
@@ -175,6 +209,7 @@ export const federationMethods = {
       ownerSeatId: id,
       briefId: id.nullish(),
       text: briefText(GROUP_BRIEF_UNIT_LIMIT),
+      standingRules: standingRulesText.optional(),
       expectedHash: id.nullable(),
       expectedBindingRevision: revision.nullish(),
     }),
@@ -183,6 +218,13 @@ export const federationMethods = {
   interruptFederatedSeat: [
     run.extend({ seatId: id, expectedGeneration: revision, expectedTurn: revision }),
     z.strictObject({ accepted: z.literal(true) }),
+  ],
+  closeFederatedDelegation: [
+    run.extend({
+      delegationId: id,
+      reason: z.enum(['completed', 'cancelled']),
+    }),
+    z.strictObject({ ok: z.literal(true), closed: z.boolean(), flushedStagedReports: z.boolean() }),
   ],
   dispatchTask: [
     run.extend({
@@ -197,5 +239,13 @@ export const federationMethods = {
       fromSeatId: id,
       toSeatId: id,
     }),
+  ],
+  resumeInterruptedTeam: [
+    run,
+    z.strictObject({ ok: z.literal(true), resumed: z.boolean() }),
+  ],
+  dismissInterruptedSnapshot: [
+    run,
+    z.strictObject({ ok: z.literal(true) }),
   ],
 } as const

@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { modelChoice, permissionPresetId } from '../../shared/index.js'
+import { modelChoice, modelSource, permissionPresetId } from '../../shared/index.js'
 import { federationMetaSchema, federationGenerationSchema } from '../../shared/federation-rpc.js'
 import { directory, readFileText } from '../role-store/files.js'
 import { withFederationFile } from './tasks.js'
@@ -11,9 +11,27 @@ const config = z.object({
   adoptedRoleRev: z.int(),
   pendingRoleRev: z.int().nullable(),
   model: modelChoice.optional(),
+  modelSource: modelSource.optional(),
   permissionSyncRev: z.int().nonnegative().optional(),
   pendingHandoff: z.object({ generation: z.int().positive(), text: z.string().optional() }).optional(),
 })
+const interruptedEntry = z.strictObject({
+  fromSeatId: z.string(),
+  fromName: z.string(),
+  toSeatId: z.string(),
+  toName: z.string(),
+  summary: z.string(),
+  wasRunning: z.boolean(),
+  taskId: z.string().optional(),
+})
+export const interruptedSnapshotSchema = z.strictObject({
+  id: z.string(),
+  at: z.iso.datetime(),
+  reason: z.enum(['user_pause', 'restart']),
+  entries: z.array(interruptedEntry),
+})
+export type InterruptedSnapshot = z.infer<typeof interruptedSnapshotSchema>
+
 const document = z.object({
   meta: z.object({
     ...federationMetaSchema.shape,
@@ -37,6 +55,8 @@ const document = z.object({
   ),
   undoable: z.array(z.string()),
   initialBriefs: z.array(z.object({ seatId: z.string(), text: z.string() })),
+  forkSeatMaps: z.array(z.record(z.string(), z.string())).optional(),
+  interruptedSnapshot: interruptedSnapshotSchema.optional(),
 })
 export type FederationMetadata = z.infer<typeof document>
 export class FederationMetadataStore {

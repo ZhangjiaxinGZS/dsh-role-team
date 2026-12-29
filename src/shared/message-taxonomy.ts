@@ -17,6 +17,10 @@ export const TEAM_CONTEXT_NOTICES = {
   'team-retry-reminder': { visibleInChat: false },
   'team-task-reminder': { visibleInChat: true },
   'team-scoped-brief-reminder': { visibleInChat: true },
+  'team-background-jobs': { visibleInChat: false },
+  'team-background-job-stagnant': { visibleInChat: true },
+  'team-background-job-blocked': { visibleInChat: true },
+  'team-interrupted-snapshot': { visibleInChat: true },
 } as const
 
 const ambientKinds = new Set([

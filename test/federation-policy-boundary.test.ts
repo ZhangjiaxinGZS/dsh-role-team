@@ -167,7 +167,7 @@ it.each(['zh', 'en'] as const)('captures %s federation policy boundaries at the 
       const policyHistory = texts.flatMap(t => [...t.matchAll(/<(?:team-leader|group-supervisor|team-member)-policy mode="(\w+)">/g)].map(m => m[1]))
       const tools = (request.tools ?? []).map(t => t.name).sort()
       expect(tools.includes('update_team_charter')).toBe(seat === 'chief')
-      expect(tools.includes('update_scoped_brief')).toBe(seat !== 'worker')
+      expect(tools.includes('update_scoped_brief')).toBe(seat === 'manager')
       expect(tools.includes('wait_agent')).toBe(false)
       expect(latest).toContain(quality)
       expect(latest).toContain(noRoutineSpam)

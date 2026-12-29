@@ -2099,7 +2099,7 @@ it('limits native PTC schedule access to the calling team and its confirmed lead
   await ctx.plugin(SubprocessLocal)
   await ctx.plugin(SandboxLocal)
   await ctx.plugin(SandboxPolicy, { mode: 'workspace-write' })
-  await ctx.plugin(NodePtcRuntime, { executionMode: 'per-call' })
+  await ctx.plugin(NodePtcRuntime, {})
   await ctx.plugin(AgentPreset, {
     id: 'ptc',
     plugins: [{ id: 'ptc-executor', name: '@deepseek-ai/dsh-tool-registry-ptc' }],
@@ -2759,7 +2759,7 @@ async function installReviewTestPtc() {
   await ctx.plugin(SubprocessLocal)
   await ctx.plugin(SandboxLocal)
   await ctx.plugin(SandboxPolicy, { mode: 'workspace-write' })
-  await ctx.plugin(NodePtcRuntime, { executionMode: 'per-call' })
+  await ctx.plugin(NodePtcRuntime, {})
   await ctx.plugin(AgentPreset, {
     id: 'ptc',
     plugins: [{ id: 'ptc-executor', name: '@deepseek-ai/dsh-tool-registry-ptc' }],
@@ -4581,8 +4581,8 @@ it.each([
   const prior = request(root.id)
   expect(JSON.stringify(prior.messages)).toContain('<team-leader-policy mode=')
   // A second, transient failure retries the same step again without a new summary.
-  ctx.on('agent/request-error', async ({ failure }, next) =>
-    failure.code === 'FIXTURE_TRANSIENT' ? { kind: 'retry' } : next())
+  ctx.on('agent/request-finish', async ({ reason }, next) =>
+    reason.kind === 'error' && reason.failure.code === 'FIXTURE_TRANSIENT' ? { kind: 'retry' } : next())
   const original = model.stream.bind(model)
   const stream = vi.spyOn(model, 'stream')
   stream.mockImplementationOnce(async function* (req): AsyncIterable<StreamChunk> {

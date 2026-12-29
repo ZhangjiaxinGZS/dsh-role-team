@@ -277,7 +277,7 @@ update_scoped_brief({ text, ownScopes: ["src/payments/index.ts"], expectedHash }
 
 ## 快速开始与升级迁移
 
-- **环境要求**：**DeepSeek Harness `0.3.x`**（`^0.3.0-0`，已在 `0.3.0-rc.2`–`0.3.0-rc.4` 全量验通）与 Node.js `^24.22.3 || >=26.13.1`。若仍停留在 DSH `0.2.2-rc.5`，请安装 [`v0.5.4`](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4)。
+- **环境要求**：**DeepSeek Harness `0.3.x` / `0.4.x`**（`^0.3.0-0 || ^0.4.0-0`，已在 `0.3.0-rc.2`–`0.4.0-rc.1` 全量验通）与 Node.js `^24.22.3 || >=26.13.1`。若仍停留在 DSH `0.2.2-rc.5`，请安装 [`v0.5.4`](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4)。
 
 ```sh
 # 安装到当前默认配置

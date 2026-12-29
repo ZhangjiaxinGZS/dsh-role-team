@@ -233,6 +233,7 @@
 .rt-live-list { margin: 0; list-style: none; padding: 2px; }
 .rt-live-list li { margin-inline-start: min(calc(var(--rt-depth) * 16px), 45%); border-inline-start: 1px solid var(--rt-line); }
 .rt-live-row { min-height: 32px; box-sizing: border-box; padding: 2px 5px; border-radius: 5px; }
+.rt-live-row[data-selectable=true] { cursor: pointer; }
 .rt-live-row:hover, .rt-live-row:focus-within { background: var(--rt-soft); }
 .rt-live-row[data-selected=true] {
   box-shadow: inset 2px 0 0 color-mix(in srgb, var(--rt-accent) 52%, transparent);

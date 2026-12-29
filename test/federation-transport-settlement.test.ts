@@ -229,6 +229,30 @@ it.each(['completed', 'error', 'blocked', 'max-tokens', 'interrupted', 'aborted'
   expect(r?.text.includes('部分结果')).toBe(kind !== 'completed')
   expect(r?.text).not.toMatch(/STALE|SECRET|RAW|PRIVATE|preamble/)
 })
+it('surfaces structured model/system error and restart abort causes instead of blank fallback text', async () => {
+  await dispatch('a', 'x', 'assigned work')
+  const errEnd = ev('turn/end', 9, {
+    turn: 1,
+    reason: {
+      kind: 'error',
+      error: { code: 'UNSUPPORTED_REASONING_EFFORT', message: 'model does not support reasoning effort "high"' },
+    },
+  }) as SessionEvent<'turn/end'>
+  const r1 = await settle('x', [start(1), relay(2)], errEnd)
+  expect(r1?.text).toContain('UNSUPPORTED_REASONING_EFFORT')
+  expect(r1?.text).toContain('model does not support reasoning effort "high"')
+  expect(r1?.text).toContain('执行任何工具前即中止')
+  expect(r1?.text).not.toContain('本轮无文本终稿')
+
+  await dispatch('a', 'x', 'assigned work 2')
+  const restartEnd = ev('turn/end', 19, {
+    turn: 2,
+    reason: { kind: 'aborted', reason: { kind: 'disposed' } },
+  }) as SessionEvent<'turn/end'>
+  const r2 = await settle('x', [start(10, 2), relay(11), ev('tool/call', 12, { name: 'read' }), ev('tool/call', 13, { name: 'bash' })], restartEnd)
+  expect(r2?.text).toContain('服务重启或会话关闭中断')
+  expect(r2?.text).toContain('已执行 2 次工具调用后')
+})
 it('includes only public final text and attachment handles, including mixed human intervention', async () => {
   const r = await settle('x', [start(), relay(2), human(3), assistant(8, [
     text('finished report.md'), { type: 'reasoning', text: 'PRIVATE' },

@@ -176,8 +176,8 @@ it.each(['workbench', 'overview'])('reads and writes Team Charter for 2-level fe
   const submit = (shownVersion: string, text = 'Updated charter') => panel.actions!.save(target, { locale: 'en', value: { ...args, shownVersion,
     values: { [surface === 'workbench' ? 'data.form.text' : 'data.' + key + '.text']: text } } })
 
-  // Exceeding 500-unit charter limit is rejected before calling saveTeamCharter
-  await expect(submit(original, '汉'.repeat(501))).resolves.toEqual({ toast: 'Exceeds 500-unit charter limit.' })
+  // Exceeding 900-unit charter limit is rejected before calling saveTeamCharter
+  await expect(submit(original, '汉'.repeat(901))).resolves.toEqual({ toast: 'Exceeds 900-unit charter limit.' })
   expect(f.fed.saveTeamCharter).not.toHaveBeenCalled()
 
   // Valid save writes to Team Charter, NOT Leader Group Brief

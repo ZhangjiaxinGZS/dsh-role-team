@@ -2335,3 +2335,79 @@ it('shows a non-blocking duty hint for middle managers with empty duty and hides
   expect(screen.queryByText(l.orgTreeManagerDutyHint)).toBeNull()
   editFilled.unmount()
 })
+
+it('selects a member when clicking blank area or status badge on the right side of a live tree row, without interfering with buttons or inline rename', async () => {
+  const select = vi.fn()
+  const onOpenBrief = vi.fn()
+  const d = team()
+  setup({}, d, {
+    mobile: false,
+    select,
+    onOpenBrief,
+    activeDelegations: [
+      {
+        delegationId: 'del-1',
+        fromSeatId: 'manager',
+        toSeatId: 'worker',
+        summary: 'working',
+        startedAt: new Date(Date.now() - 120_000).toISOString(),
+        independent: false,
+        scopes: [],
+        settledBuffered: false,
+        waitingUser: false,
+      },
+    ],
+  })
+  fireEvent.click(button(l.orgTreeExpandMemberTree))
+  await waitFor(() => expect(row('worker')).toBeTruthy())
+
+  const workerRowDiv = row('worker').querySelector('.rt-live-row') as HTMLElement
+  expect(workerRowDiv.dataset.selectable).toBe('true')
+
+  // 1. Clicking blank right area on the row selects the member
+  fireEvent.click(workerRowDiv)
+  expect(select).toHaveBeenCalledTimes(1)
+  expect(select).toHaveBeenLastCalledWith('worker')
+
+  // Reopen panel (selectMember closes it)
+  fireEvent.click(button(l.orgTreeExpandMemberTree))
+  await waitFor(() => expect(row('worker')).toBeTruthy())
+
+  // 2. Clicking the non-button status badge also selects the member
+  const statusBadge = row('worker').querySelector('.rt-live-row-status') as HTMLElement
+  expect(statusBadge).toBeTruthy()
+  fireEvent.click(statusBadge)
+  expect(select).toHaveBeenCalledTimes(2)
+  expect(select).toHaveBeenLastCalledWith('worker')
+
+  // Reopen panel and verify interactive controls on the row do NOT select the member
+  fireEvent.click(button(l.orgTreeExpandMemberTree))
+  await waitFor(() => expect(row('manager')).toBeTruthy())
+
+  // 3. Clicking fold button does NOT select manager
+  const foldBtn = row('manager').querySelector('.rt-tree-fold') as HTMLElement
+  fireEvent.click(foldBtn)
+  expect(select).toHaveBeenCalledTimes(2)
+
+  // 4. Clicking brief chip opens brief (closing panel) and does NOT select manager
+  const briefChip = within(row('manager')).getByRole('button', { name: new RegExp(l.groupBriefTab) })
+  fireEvent.click(briefChip)
+  expect(onOpenBrief).toHaveBeenCalledWith({ kind: 'group', seatId: 'manager' })
+  expect(select).toHaveBeenCalledTimes(2)
+
+  // Reopen panel and check action container gap & inline rename
+  fireEvent.click(button(l.orgTreeExpandMemberTree))
+  await waitFor(() => expect(row('manager')).toBeTruthy())
+
+  // 5. Clicking action container gap does NOT select manager
+  const actionsWrap = row('manager').querySelector('.rt-live-actions') as HTMLElement
+  fireEvent.click(actionsWrap)
+  expect(select).toHaveBeenCalledTimes(2)
+
+  // 6. While inline-renaming, clicking blank row area does NOT select manager
+  fireEvent.click(button(l.orgTreeRename + ' · manager'))
+  const managerRowDiv = row('manager').querySelector('.rt-live-row') as HTMLElement
+  expect(managerRowDiv.dataset.selectable).toBeUndefined()
+  fireEvent.click(managerRowDiv)
+  expect(select).toHaveBeenCalledTimes(2)
+})

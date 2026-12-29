@@ -22,7 +22,7 @@ import {
   teamMessagePreviewMarkdown,
 } from '../src/client/workbench/team-report-folding.js'
 import { TeamMessageCard } from '../src/client/workbench/TeamTrigger.js'
-import { TeamPreview, useTeamTasks } from '../src/client/workbench/TaskBoard.js'
+import { TaskBoard, TeamPreview, useTeamTasks } from '../src/client/workbench/TaskBoard.js'
 
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   IconEditOutlineRegular: () => null, IconCopyOutlineRegular: () => null, IconTrashOutlineRegular: () => null, IconArchiveOutlineRegular: () => null,
@@ -39,7 +39,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
 afterEach(() => {
   cleanup()
   vi.useRealTimers()
-  localStorage.removeItem('dsh-role-team:drawer-tab')
+  window.localStorage?.removeItem('dsh-role-team:drawer-tab')
 })
 
 const t: Ui['t'] = key => zh.ui[key]
@@ -87,21 +87,14 @@ it.each([
   expect(screen.getByText('· ' + leader)).toBeTruthy()
 
   view.rerender(panel('group'))
-  await screen.findByText('Brief A')
-  expect(screen.getByText('· ' + leader)).toBeTruthy()
-
-  fireEvent.click(screen.getByRole('button', { name: /Name a/ }))
-  const owners = screen.getByRole('list', { name: ui.t('scopedBriefsTitle') })
-  fireEvent.click(within(owners).getByRole('button', { name: /Name b/ }))
   await screen.findByText('Brief B')
   expect(screen.getByText('· ' + manager)).toBeTruthy()
   expect(screen.queryByText('· ' + leader)).toBeNull()
 })
 
-it('shows the role at writing time after the team leader and supervisor swap places', () => {
+it('excludes the team leader from group briefs and shows archived briefs after leader handover', () => {
   const team = detail()
   team.briefs = [
-    { ...brief('a', 'Original leader brief'), updatedBy: 'leader', updatedBySeatId: 'a', updatedByRole: 'leader' },
     { ...brief('b', 'Original supervisor brief'), updatedBy: 'leader', updatedBySeatId: 'b', updatedByRole: 'supervisor' },
   ]
   const ui = uiFor(vi.fn())
@@ -110,64 +103,77 @@ it('shows the role at writing time after the team leader and supervisor swap pla
     <BriefPanel run={run} section="group" guard={guard} federation={{ data, refresh: () => {} }}/>
   </Client.Provider>
   const view = render(panel(team))
-  expect(screen.getByText('Original leader brief')).toBeTruthy()
-  expect(screen.getByText('· 队长更新')).toBeTruthy()
-
-  view.rerender(panel({ ...team, run: { ...team.run, leaderSeatId: 'b' },
-    seats: team.seats.map(seat => ({ ...seat, parentSeatId: seat.seatId === 'b' ? null : seat.seatId === 'a' ? 'b' : 'a' })),
-  }))
   expect(screen.getByText('Original supervisor brief')).toBeTruthy()
   expect(screen.getByText('· 主管更新')).toBeTruthy()
-  fireEvent.click(screen.getByRole('button', { name: /Name b/ }))
-  const owners = screen.getByRole('list', { name: t('scopedBriefsTitle') })
-  fireEvent.click(within(owners).getByRole('button', { name: /Name a/ }))
-  expect(screen.getByText('Original leader brief')).toBeTruthy()
-  expect(screen.getByText('· 队长更新')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /Name a/ })).toBeNull()
+
+  // After b is promoted to leader and a becomes middle manager under b, b's old brief is archived (preserved) and a is now the group brief owner.
+  view.rerender(panel({
+    ...team,
+    run: { ...team.run, leaderSeatId: 'b' },
+    seats: team.seats.map(seat => ({ ...seat, parentSeatId: seat.seatId === 'b' ? null : seat.seatId === 'a' ? 'b' : 'a' })),
+    briefs: [
+      { ...brief('b', 'Original supervisor brief', 3), archived: true, updatedBy: 'leader', updatedBySeatId: 'b', updatedByRole: 'supervisor' },
+      { ...brief('a', 'Demoted lead group brief', 4), updatedBy: 'leader', updatedBySeatId: 'a', updatedByRole: 'supervisor' },
+    ],
+  }))
+  expect(screen.getByText('Demoted lead group brief')).toBeTruthy()
+  expect(screen.getByText('Original supervisor brief')).toBeTruthy()
 })
 
 it('switches managers behind the unsaved guard and resolves conflicts against the latest binding', async () => {
-  const team = detail()
+  const base = detail()
+  const team: FederatedTeamDetail = {
+    ...base,
+    seats: [
+      ...base.seats,
+      { seatId: 'd', parentSeatId: 'a', displayName: 'Name d', roleId: 'role-d', runId: 'demo', currentGeneration: 1, currentSessionId: 'rt-root-d', status: 'active', tenure: 1, updatedAt: new Date(0).toISOString() },
+      { seatId: 'e', parentSeatId: 'd', displayName: 'Name e', roleId: 'role-e', runId: 'demo', currentGeneration: 1, currentSessionId: 'rt-root-e', status: 'active', tenure: 1, updatedAt: new Date(0).toISOString() },
+    ],
+    briefs: [brief('b', 'Brief B', 1), brief('d', 'Brief D', 2)],
+  }
   const call = vi.fn(async (name: string, args: { text: string }) => {
     if (name === 'getFederatedTeam') return team
     if (name !== 'saveScopedBrief') throw new Error(name)
     if (team.briefs[1].bindingRevision === 2) {
-      team.briefs[1] = brief('b', 'Concurrent edit', 4)
+      team.briefs[1] = brief('d', 'Concurrent edit', 4)
       return { ok: false, error: 'BRIEF_CONFLICT' }
     }
-    team.briefs[1] = brief('b', args.text, 5)
+    team.briefs[1] = brief('d', args.text, 5)
     return { ok: true, brief: team.briefs[1] }
   })
   render(<Client.Provider value={uiFor(call)}><BriefPanel run={run} section="group" guard={createRef<BriefGuard>()}/></Client.Provider>)
-  await screen.findByText('Brief A')
+  await screen.findByText('Brief B')
   expect(screen.queryByText(t('groupBriefRoleHint'))).toBeNull()
-  const trigger = screen.getByRole('button', { name: /Name a/ })
-  expect(within(trigger).getByText(t('orgTreeLeaderBadge'))).toBeTruthy()
+  expect(screen.queryByText(t('groupBriefVisibilityScope'))).toBeNull()
+  expect(screen.queryByText(t('briefSwitchTreeHint'))).toBeNull()
+  const trigger = screen.getByRole('button', { name: /Name b/ })
+  expect(within(trigger).getByText(t('orgTreeManagerBadge'))).toBeTruthy()
   const list = () => screen.getByRole('list', { name: t('scopedBriefsTitle') })
   fireEvent.click(trigger)
-  const root = within(list()).getByRole('button', { name: /Name a/ })
-  const branch = within(root.closest('li')!).getByRole('list')
-  const manager = within(branch).getByRole('button', { name: /Name b/ })
-  expect(within(manager).getByText(t('orgTreeManagerBadge'))).toBeTruthy()
-  expect(within(manager).getByText(t('briefHasContent'))).toBeTruthy()
+  const managerD = within(list()).getByRole('button', { name: /Name d/ })
+  expect(within(managerD).getByText(t('orgTreeManagerBadge'))).toBeTruthy()
+  expect(within(managerD).getByText(t('briefHasContent'))).toBeTruthy()
+  expect(within(list()).queryByText('Name a')).toBeNull()
   expect(within(list()).queryByText('Name c')).toBeNull()
   fireEvent.keyDown(trigger, { key: 'Escape' })
   expect(screen.queryByRole('list')).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: t('edit') }))
-  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Pending A' } })
-  function switchToB() {
+  fireEvent.change(screen.getByRole('textbox', { name: t('groupBriefTab') }), { target: { value: 'Pending B' } })
+  function switchToD() {
     fireEvent.click(trigger)
-    fireEvent.click(within(list()).getByRole('button', { name: /Name b/ }))
+    fireEvent.click(within(list()).getByRole('button', { name: /Name d/ }))
   }
-  switchToB()
+  switchToD()
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: t('keepEditing') }))
-  expect(screen.getByRole<HTMLTextAreaElement>('textbox').value).toBe('Pending A')
-  expect(trigger.textContent).toContain('Name a')
-  switchToB()
+  expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: t('groupBriefTab') }).value).toBe('Pending B')
+  expect(trigger.textContent).toContain('Name b')
+  switchToD()
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: t('briefDiscard') }))
   expect(within(trigger).getByText(t('orgTreeManagerBadge'))).toBeTruthy()
-  await screen.findByText('Brief B')
+  await screen.findByText('Brief D')
   fireEvent.click(screen.getByRole('button', { name: t('edit') }))
-  const editor = screen.getByRole('textbox'), save = screen.getByRole('button', { name: t('save') }) as HTMLButtonElement
+  const editor = screen.getByRole('textbox', { name: t('groupBriefTab') }), save = screen.getByRole('button', { name: t('save') }) as HTMLButtonElement
   fireEvent.change(editor, { target: { value: '字'.repeat(800) } })
   expect(save.disabled).toBe(false)
   expect(screen.getByText('800 / 800')).toBeTruthy()
@@ -175,14 +181,14 @@ it('switches managers behind the unsaved guard and resolves conflicts against th
     fireEvent.change(editor, { target: { value: input } })
     expect(save.disabled).toBe(true)
   }
-  fireEvent.change(editor, { target: { value: 'My B' } })
+  fireEvent.change(editor, { target: { value: 'My D' } })
   fireEvent.click(save)
   await screen.findByText(t('briefConflict'))
-  expect(call).toHaveBeenCalledWith('saveScopedBrief', { runId: 'demo', ownerSeatId: 'b', briefId: 'brief-b',
-    text: 'My B', expectedHash: 'hash-2', expectedBindingRevision: 2 })
+  expect(call).toHaveBeenCalledWith('saveScopedBrief', { runId: 'demo', ownerSeatId: 'd', briefId: 'brief-d',
+    text: 'My D', expectedHash: 'hash-2', expectedBindingRevision: 2 })
   fireEvent.click(screen.getByRole('button', { name: t('briefOverwrite') }))
-  await screen.findByText('My B')
-  expect(call).toHaveBeenCalledWith('saveScopedBrief', expect.objectContaining({ ownerSeatId: 'b',
+  await screen.findByText('My D')
+  expect(call).toHaveBeenCalledWith('saveScopedBrief', expect.objectContaining({ ownerSeatId: 'd',
     expectedHash: 'hash-4', expectedBindingRevision: 4 }))
 })
 
@@ -201,16 +207,16 @@ it('protects charter drafts across tab changes and saves against the latest char
   render(<Client.Provider value={uiFor(call)}><BriefDrawer/></Client.Provider>)
   const create = await screen.findByRole('button', { name: t('charterCreate') })
   expect(screen.queryByText(t('charterRoleHint'))).toBeNull()
+  expect(screen.queryByText(t('charterVisibilityScope'))).toBeNull()
   fireEvent.click(create)
-  const text = screen.getByRole('textbox', { name: t('charterTab') })
-  fireEvent.change(text, { target: { value: '字'.repeat(501) } })
+  const editor = screen.getByRole('textbox', { name: t('charterTab') })
+  fireEvent.change(editor, { target: { value: '字'.repeat(901) } })
   expect(screen.getByText(t('charterLengthHint'))).toBeTruthy()
   expect(screen.getByRole<HTMLButtonElement>('button', { name: t('save') }).disabled).toBe(true)
-  const valid = '字'.repeat(500)
-  fireEvent.change(text, { target: { value: valid } })
+  const valid = '字'.repeat(890)
+  fireEvent.change(editor, { target: { value: valid } })
   fireEvent.click(screen.getByRole('tab', { name: t('groupBriefTab') }))
   fireEvent.click(within(screen.getByRole('dialog')).getByText(t('keepEditing')))
-  expect(screen.getByText('500 / 500')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: t('save') }))
   await screen.findByText(t('briefConflict'))
   expect(call).toHaveBeenCalledWith('saveTeamCharter', { runId: 'demo', text: valid, expectedHash: null })
@@ -223,7 +229,7 @@ it('debounces hover in both directions and removes keyboard access as soon as th
   vi.useFakeTimers()
   const view = render(<Client.Provider value={uiFor(async () => detail())}><BriefPanel run={run} section="group" guard={createRef<BriefGuard>()}/></Client.Provider>)
   await act(async () => {})
-  const trigger = screen.getByRole('button', { name: /Name a/ })
+  const trigger = screen.getByRole('button', { name: /Name b/ })
   const picker = trigger.parentElement!
   const popover = document.getElementById(trigger.getAttribute('aria-controls')!)!
   const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms) })
@@ -256,16 +262,24 @@ it('debounces hover in both directions and removes keyboard access as soon as th
 })
 
 it('opens the manager picker by keyboard and labels managers with an empty or archived brief', async () => {
-  const team = detail()
-  team.briefs = [brief('a', '   '), { ...brief('b', 'Old'), archived: true }]
+  const base = detail()
+  const team: FederatedTeamDetail = {
+    ...base,
+    seats: [
+      ...base.seats,
+      { seatId: 'd', parentSeatId: 'a', displayName: 'Name d', roleId: 'role-d', runId: 'demo', currentGeneration: 1, currentSessionId: 'rt-root-d', status: 'active', tenure: 1, updatedAt: new Date(0).toISOString() },
+      { seatId: 'e', parentSeatId: 'd', displayName: 'Name e', roleId: 'role-e', runId: 'demo', currentGeneration: 1, currentSessionId: 'rt-root-e', status: 'active', tenure: 1, updatedAt: new Date(0).toISOString() },
+    ],
+    briefs: [brief('b', '   '), { ...brief('d', 'Old'), archived: true }],
+  }
   render(<Client.Provider value={uiFor(async () => team)}><BriefPanel run={run} section="group" guard={createRef<BriefGuard>()}/></Client.Provider>)
-  const trigger = await screen.findByRole('button', { name: /Name a/ })
+  const trigger = await screen.findByRole('button', { name: /Name b/ })
   vi.useFakeTimers()
   fireEvent.focus(trigger)
   const list = screen.getByRole('list', { name: t('scopedBriefsTitle') })
   expect(within(list).getAllByText(t('briefIsEmpty'))).toHaveLength(2)
   fireEvent.mouseLeave(trigger.parentElement!)
-  const manager = within(list).getByRole('button', { name: /Name b/ })
+  const manager = within(list).getByRole('button', { name: /Name d/ })
   act(() => manager.focus())
   act(() => { vi.advanceTimersByTime(180) })
   expect(trigger.getAttribute('aria-expanded')).toBe('true')
@@ -279,8 +293,7 @@ it('leaves a single leaf read-only without creating a native or scoped brief', a
   const call = vi.fn(async () => ({ ...team, seats: seats.slice(0, 1), briefs: [] }))
   render(<Client.Provider value={uiFor(call)}><BriefDrawer/></Client.Provider>)
   await screen.findByText(t('briefSoloTeamHint'))
-  fireEvent.click(screen.getByRole('tab', { name: t('groupBriefTab') }))
-  expect(screen.getByText(t('briefSoloTeamHint'))).toBeTruthy()
+  expect(screen.queryByRole('tab', { name: t('groupBriefTab') })).toBeNull()
   expect(within(screen.getByRole('tabpanel')).queryByRole('button')).toBeNull()
   expect(call).toHaveBeenCalledTimes(1)
   expect(call).toHaveBeenCalledWith('getFederatedTeam', { runId: 'demo' })
@@ -292,7 +305,7 @@ it('restores the old brief tab and cycles across all four header tabs with the k
   vi.stubGlobal('localStorage', { getItem: (k: string) => storage.get(k), setItem: (k: string, v: string) => storage.set(k, v) })
   try {
     render(<Client.Provider value={uiFor(async () => detail())}><BriefDrawer/></Client.Provider>)
-    await screen.findByText('Brief A')
+    await screen.findByText('Brief B')
     const bar = within(screen.getByRole('tablist'))
     const tabs = bar.getAllByRole('tab')
     expect(tabs.map(tab => tab.dataset.tab)).toEqual(['charter', 'brief', 'tasks', 'schedules'])
@@ -367,7 +380,7 @@ it('opens the drawer after the column divider and restores focus without rerende
     focus.mockClear()
     fireEvent.click(toggle, { detail: 1 })
     fireEvent.click(screen.getByRole('button', { name: t('charterCreate') }))
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'draft' } })
+    fireEvent.change(screen.getByRole('textbox', { name: t('charterTab') }), { target: { value: 'draft' } })
     fireEvent.click(toggle, { detail: 1 })
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: t('briefDiscard') }))
     expect(focus).toHaveBeenCalledWith({ preventScroll: true })
@@ -1083,4 +1096,93 @@ it('shows the follows-leader permission hint on non-leader federated seats witho
   renderPane('b', true)
   await waitFor(() => expect(document.querySelector('.rt-chat')).toBeTruthy())
   expect(screen.queryByText(t('followLeader'))).toBeNull()
+})
+
+it('edits and saves standing rules independently in BriefPanel and closes live delegations from TaskBoard', async () => {
+  const team = detail()
+  team.charter = {
+    runId: run.runId,
+    text: 'Current focus v9',
+    standingRules: '- Always check contrast',
+    hash: 'h1',
+    revision: 1,
+    updatedAt: new Date(0).toISOString(),
+    updatedBy: 'leader',
+  }
+  team.activeDelegations = [
+    {
+      delegationId: 'del-live-1',
+      fromSeatId: 'a',
+      toSeatId: 'b',
+      summary: 'Ship v22',
+      scopes: ['site/v22'],
+      independent: false,
+      startedAt: new Date(Date.now() - 60_000).toISOString(),
+      settledBuffered: false,
+      waitingUser: false,
+    },
+  ]
+  const call = vi.fn(async (name: string, input: any) => {
+    if (name === 'getFederatedTeam') return team
+    if (name === 'saveTeamCharter') {
+      team.charter = {
+        ...team.charter!,
+        text: input.text,
+        standingRules: input.standingRules ?? team.charter!.standingRules,
+        hash: 'h2',
+        revision: 2,
+      }
+      return { ok: true, charter: team.charter }
+    }
+    if (name === 'closeFederatedDelegation') {
+      team.activeDelegations = team.activeDelegations.filter(d => d.delegationId !== input.delegationId)
+      return { ok: true, closed: true, flushedStagedReports: false }
+    }
+    throw new Error(name)
+  })
+  render(<Client.Provider value={uiFor(call)}><BriefDrawer/></Client.Provider>)
+  expect(await screen.findByText(/Always check contrast/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: t('edit') }))
+  const rulesBox = screen.getByRole('textbox', { name: t('standingRulesLabel') })
+  fireEvent.change(rulesBox, { target: { value: '- Always check contrast\n- Link new pages from home' } })
+  fireEvent.click(screen.getByRole('button', { name: t('save') }))
+  await screen.findByText(/Link new pages from home/)
+  expect(call).toHaveBeenCalledWith('saveTeamCharter', {
+    runId: 'demo',
+    text: 'Current focus v9',
+    standingRules: '- Always check contrast\n- Link new pages from home',
+    expectedHash: 'h1',
+  })
+  cleanup()
+
+  render(
+    <Client.Provider value={uiFor(call)}>
+      <TaskBoard
+        state={{
+          tasks: [],
+          grouped: [[], [], []],
+          activeDelegations: team.activeDelegations,
+          busySeatIds: [],
+          backgroundJobSeatIds: [],
+          pendingApprovalSeatIds: [],
+          interruptedSnapshot: null,
+          activeCount: 1,
+          federation: { data: team, refresh: vi.fn() },
+          error: undefined,
+          loading: false,
+        }}
+        seats={team.seats as unknown as Seat[]}
+        onOwner={vi.fn()}
+        close={vi.fn()}
+        runId="demo"
+        active
+      />
+    </Client.Provider>,
+  )
+  fireEvent.click(screen.getByRole('button', { name: t('liveDelegationCloseDone') }))
+  await waitFor(() => expect(call).toHaveBeenCalledWith('closeFederatedDelegation', {
+    runId: 'demo',
+    delegationId: 'del-live-1',
+    reason: 'completed',
+  }))
 })

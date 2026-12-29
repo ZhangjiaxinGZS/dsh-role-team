@@ -1,7 +1,9 @@
-export const CHARTER_UNIT_LIMIT = 500
+export const CHARTER_UNIT_LIMIT = 900
 export const GROUP_BRIEF_UNIT_LIMIT = 800
+export const STANDING_RULES_UNIT_LIMIT = 400
 export const BRIEF_UNIT_LIMIT = 1000
 export const BRIEF_RAW_LIMIT = 12000
+export const STANDING_RULES_RAW_LIMIT = 6000
 
 // Stop at Markdown delimiters and CJK punctuation so adjacent prose still counts.
 const url = /(?<![a-z\d+.-])(?:[a-z][a-z\d+.-]*:\/\/|mailto:)(?:[^\s<>"'`\[\]()，。；：！？、（）「」【】]|\([^\s()]*\)|\[[^\s\[\]]*\])+/giu

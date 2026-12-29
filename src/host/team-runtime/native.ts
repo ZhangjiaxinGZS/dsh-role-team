@@ -39,6 +39,10 @@ export class NativeTeam {
   constructor(readonly ctx: Context) {}
   private readonly deferredPresets = new Set<string>()
   private readonly silentBoot = new Map<string, string>()
+  private readonly syncingTitles = new Set<string>()
+  isSyncingTitle(sessionId: string) {
+    return this.syncingTitles.has(sessionId)
+  }
   consumeSilentBoot(sessionId: string, messages: readonly UserMessage[]) {
     const token = this.silentBoot.get(sessionId)
     if (!token || messages.length !== 1) return false
@@ -85,8 +89,14 @@ export class NativeTeam {
       const teamPrefix = /^(?:团队|Team) · /
       if (backfill && !live && teamPrefix.test((await this.ctx.sessionQuery.readTitle(id))?.title ?? '')) return
       const { session } = live ?? await this.root(id)
-      if (!backfill || !teamPrefix.test(titles.get(session)?.title ?? ''))
-        titles.rename(session, (run.locale === 'en' ? 'Team · ' : '团队 · ') + run.title)
+      if (!backfill || !teamPrefix.test(titles.get(session)?.title ?? '')) {
+        this.syncingTitles.add(id)
+        try {
+          titles.rename(session, (run.locale === 'en' ? 'Team · ' : '团队 · ') + run.title)
+        } finally {
+          this.syncingTitles.delete(id)
+        }
+      }
     } catch (error) {
       this.ctx.logger.warn(`Could not sync the workspace title for ${id}: ${String(error)}`)
     }
@@ -272,14 +282,25 @@ export class NativeTeam {
         }
       }
     }
+    const resolveWorkspaceDir = (ws: { defaultEnvironmentId?: unknown; path?: string }) => {
+      if (ws.defaultEnvironmentId !== undefined && this.ctx.workspaceRegistry.environments?.mainDirectory) {
+        try {
+          return this.ctx.workspaceRegistry.environments.mainDirectory(ws.defaultEnvironmentId as never)
+        } catch {
+          return undefined
+        }
+      }
+      return ws.path
+    }
     for (const id of all) {
       const sid = id as SessionId
       for (const workspace of this.ctx.workspaceRegistry.list()) {
-        if ((workspaceCwd && workspace.path === workspaceCwd) || workspace.sessionIds.includes(sid)) {
+        const wsDir = resolveWorkspaceDir(workspace as { defaultEnvironmentId?: unknown; path?: string })
+        if ((workspaceCwd && wsDir === workspaceCwd) || workspace.sessionIds.includes(sid)) {
           try {
             await workspace.detachSession(sid)
           } catch (error) {
-            this.ctx.logger.warn(`Could not detach session ${id} from workspace ${workspace.path}: ${String(error)}`)
+            this.ctx.logger.warn(`Could not detach session ${id} from workspace ${wsDir ?? workspace.id}: ${String(error)}`)
           }
         }
       }

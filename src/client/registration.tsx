@@ -49,11 +49,14 @@ import { ChildControls, ChildPermission, SessionChat, SessionPreset, type Member
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
     'sidebar.session.row.trailing': { kind: 'list'; scope: 'root'; inline: true; owner: { readonly sessionId: SessionId } }
+    'conversation.session.panel.activity.icon': { kind: 'keyed'; scope: 'session'; inline: true }
     'roleTeam.leadPermission': SlotMap['conversation.input.permission']
     'roleTeam.modelLabel': SlotMap['conversation.input.model.label']
     'roleTeam.modelOptions': SlotMap['conversation.input.model.options']
     'roleTeam.modelPane': SlotMap['conversation.input.model.pane']
     'roleTeam.headerActions': SlotMap['conversation.session.header.actions']
+    'roleTeam.headerUtilities': SlotMap['conversation.session.header.utilities']
+    'roleTeam.sessionPanelActivityIcon': { kind: 'keyed'; scope: 'session'; inline: true }
     'roleTeam.chat': { kind: 'single'; scope: 'session' }
   }
   interface LocaleNamespaceMap {
@@ -237,7 +240,7 @@ function mount(ctx: Context) {
     return runs.find(run => (run.status === 'active' || run.status === 'archived') &&
       (run.rootSessionId === id || run.memberSessionIds?.includes(id)))?.runId
   })
-  refreshSidebarFolding = registerSidebarTeamFolding(ctx, shared.call)
+  refreshSidebarFolding = registerSidebarTeamFolding(ctx, shared.call, t)
   // Share the host's per-session view store and selection action. The host owns its header outlet.
   ctx.slots.inject('roleTeam.chat', () => {
     const slot = 'conversation.session.header'
@@ -253,7 +256,10 @@ function mount(ctx: Context) {
       remove = ctx.slots.register(
         {
           name: 'roleTeam.chat',
-          children: { 'roleTeam.headerActions': { kind: 'list', scope: 'session' } },
+          children: {
+            'roleTeam.headerActions': { kind: 'list', scope: 'session' },
+            'roleTeam.headerUtilities': { kind: 'list', scope: 'session' },
+          },
           store: entry.store as ConversationStore,
           inject: entry.inject as unknown as (
             id: SessionId,
@@ -271,6 +277,17 @@ function mount(ctx: Context) {
     }
   })
   mirrorSessionSlot(ctx, 'conversation.session.header.actions', 'roleTeam.headerActions')
+  mirrorSessionSlot(
+    ctx,
+    'conversation.session.header.utilities',
+    'roleTeam.headerUtilities',
+    (entry) => entry.options.id === 'session-panel',
+  )
+  mirrorSessionSlot(
+    ctx,
+    'conversation.session.panel.activity.icon',
+    'roleTeam.sessionPanelActivityIcon',
+  )
   mirrorSessionSlot(ctx, 'conversation.input.model.label', 'roleTeam.modelLabel')
   mirrorSessionSlot(ctx, 'conversation.input.model.options', 'roleTeam.modelOptions')
   mirrorSessionSlot(ctx, 'conversation.input.model.pane', 'roleTeam.modelPane')
@@ -392,13 +409,14 @@ function mount(ctx: Context) {
 // Native owners exclusively declare their outlets. Mirror the live registrations
 // into the embedded pane so each contribution receives its actual session and locale.
 function mirrorSessionSlot(ctx: Context,
-  source: 'conversation.input.model.pane' | 'conversation.session.header.actions' | 'conversation.input.model.label' | 'conversation.input.model.options',
-  outlet: 'roleTeam.modelPane' | 'roleTeam.headerActions' | 'roleTeam.modelLabel' | 'roleTeam.modelOptions',
+  source: 'conversation.input.model.pane' | 'conversation.session.header.actions' | 'conversation.session.header.utilities' | 'conversation.session.panel.activity.icon' | 'conversation.input.model.label' | 'conversation.input.model.options',
+  outlet: 'roleTeam.modelPane' | 'roleTeam.headerActions' | 'roleTeam.headerUtilities' | 'roleTeam.sessionPanelActivityIcon' | 'roleTeam.modelLabel' | 'roleTeam.modelOptions',
+  predicate?: (entry: StoredEntry) => boolean,
 ) {
   ctx.slots.inject(outlet, () => {
     const mounted = new Map<StoredEntry, () => void>()
     const sync = () => {
-      const entries = ctx.slots.entriesOfSlot(source)
+      const entries = ctx.slots.entriesOfSlot(source).filter(entry => !predicate || predicate(entry))
       for (const [entry, dispose] of mounted) {
         if (entries.includes(entry)) continue
         dispose()
@@ -417,9 +435,33 @@ function mirrorSessionSlot(ctx: Context,
           const NativeChip = entry.component as SlotComponent<PropsRuntime<'roleTeam.headerActions'>>
           mounted.set(entry, ctx.slots.register({ ...metadata, name: outlet, id: entry.options.id },
             props => <SessionPreset {...props}><NativeChip {...props} /></SessionPreset>))
+        } else if (outlet === 'roleTeam.headerUtilities' && entry.options.id === 'session-panel') {
+          const NativeToggle = entry.component as SlotComponent<Record<string, unknown>>
+          mounted.set(entry, ctx.slots.register({
+            ...metadata,
+            name: outlet,
+            id: entry.options.id,
+            children: {
+              'roleTeam.sessionPanelActivityIcon': { kind: 'keyed', scope: 'session', inline: true },
+            },
+          }, (props: Record<string, unknown> & PropsRenderSlots<'roleTeam.sessionPanelActivityIcon'>) => {
+            const ownRenderSlot = props.renderSlot
+            const renderSlot = (
+              slotName: string,
+              ownerProps: Record<string, never>,
+              opts?: { entryKey?: string },
+            ) => ownRenderSlot(
+              slotName === 'conversation.session.panel.activity.icon'
+                ? 'roleTeam.sessionPanelActivityIcon'
+                : slotName as 'roleTeam.sessionPanelActivityIcon',
+              ownerProps,
+              opts as { entryKey: string },
+            )
+            return <NativeToggle {...props} renderSlot={renderSlot} />
+          }))
         } else if (outlet === 'roleTeam.modelLabel') {
           mounted.set(entry, ctx.slots.register({ ...metadata, name: outlet }, component))
-        } else if (outlet === 'roleTeam.modelPane') {
+        } else if (outlet === 'roleTeam.modelPane' || outlet === 'roleTeam.sessionPanelActivityIcon') {
           if (entry.options.key !== undefined)
             mounted.set(entry, ctx.slots.register({ ...metadata, name: outlet, key: entry.options.key }, component))
         } else if (entry.options.id) {

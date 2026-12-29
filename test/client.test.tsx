@@ -1193,6 +1193,54 @@ it('chains split-view scrolling and gives the full profile a single scroll surfa
   } finally { style.remove() }
 })
 
+it('preserves active-phase sticky composer layout for main-variant single-column transcripts without overriding composer overlays', () => {
+  const cssText = readFileSync('src/client/ui.css', 'utf8')
+  const style = document.createElement('style')
+  style.textContent = cssText
+  document.head.append(style)
+  try {
+    const { container } = render(
+      <div className="rt-chat">
+        <div className="rt-transcript">
+          <div data-conversation-content="" data-conversation-variant="main" data-content-phase="active">
+            <div data-conversation-scroll="">
+              <div data-slot="conversation.session">
+                <div className="view-area-chat" />
+              </div>
+              <div data-composer-seat="" className="seat-chat" />
+            </div>
+          </div>
+          <div data-conversation-content="" data-conversation-variant="main" data-content-phase="active">
+            <div data-conversation-scroll="">
+              <div data-slot="conversation.session">
+                <div className="view-area-overlay">
+                  <div data-conversation-composer-overlay="" />
+                </div>
+              </div>
+              <div data-composer-seat="" className="seat-overlay" />
+            </div>
+          </div>
+        </div>
+      </div>,
+    )
+    const content = container.querySelector<HTMLElement>('[data-conversation-content]')!
+    expect(getComputedStyle(content).overflow).toBe('hidden')
+    const chatSeat = container.querySelector<HTMLElement>('.seat-chat')!
+    const chatViewArea = container.querySelector<HTMLElement>('.view-area-chat')!
+    const overlaySeat = container.querySelector<HTMLElement>('.seat-overlay')!
+    const overlayViewArea = container.querySelector<HTMLElement>('.view-area-overlay')!
+    expect(getComputedStyle(chatViewArea).flex).toBe('1 0 auto')
+    expect(getComputedStyle(chatViewArea).minHeight).toBe('auto')
+    expect(getComputedStyle(chatSeat).position).toBe('sticky')
+    expect(getComputedStyle(chatSeat).bottom).toBe('0px')
+    expect(getComputedStyle(chatSeat).marginTop).toBe('auto')
+    expect(getComputedStyle(chatSeat).zIndex).toBe('9')
+    expect(getComputedStyle(overlayViewArea).flex).not.toBe('1 0 auto')
+    expect(getComputedStyle(overlaySeat).position).not.toBe('sticky')
+    expect(getComputedStyle(overlaySeat).zIndex).toBe('9')
+  } finally { style.remove() }
+})
+
 it('reports the file and line when a saved document has invalid frontmatter', async () => {
   const call = vi.fn(async (method: string) => method === 'readDocument'
     ? { text: '---\nid: [\n---\n', hash: 'a'.repeat(64) } : [])
@@ -1349,17 +1397,61 @@ it('routes preview gestures to the originating session before native actions run
       <button type="button" className="_xyz_fileMention _xyz_fileLink" title="docs/spec.md"
         onClick={() => observed.push('md:' + targetId(activate.mock.lastCall![0]))}>MarkdownFile</button>
       <a href="file:///Users/zjx/project/seo-digicam-spec.md#L12-L20">LocalFileUrl</a>
+      <div data-changed-files="" data-single="true">
+        <button type="button" aria-label="View diff for keyword-radar-editable.html"
+          onClick={() => observed.push('changed:' + targetId(activate.mock.lastCall![0]))}>
+          <span>已编辑 keyword-radar-editable.html</span>
+        </button>
+        <button type="button" aria-expanded={false}>Show all files</button>
+      </div>
+      <div data-presented-file="">
+        <button type="button" aria-label="Preview html"
+          onClick={() => observed.push('presented:' + targetId(activate.mock.lastCall![0]))}>PresentedPreview</button>
+        <div><button type="button">RevealInFinder</button></div>
+      </div>
+      <button type="button" data-plan-card="call-1"
+        onClick={() => observed.push('plan:' + targetId(activate.mock.lastCall![0]))}>PlanCard</button>
+      <div data-plan-review-key="rev-1">
+        <button type="button" className="_abc_reviewLink"
+          onClick={() => observed.push('plan-review:' + targetId(activate.mock.lastCall![0]))}>FullPlan</button>
+        <button type="button">ApprovePlan</button>
+      </div>
+      <button type="button" data-compaction-seq="42"
+        onClick={() => observed.push('compaction:' + targetId(activate.mock.lastCall![0]))}>CompactionSummary</button>
+      <button type="button" data-ref-chip="skill"
+        onClick={() => observed.push('skill:' + targetId(activate.mock.lastCall![0]))}>SkillChip</button>
+      <span data-ref-chip="folder">FolderChip</span>
     </div>
   )
   const view = render(<Client.Provider value={ui}><SessionPane target={child} /></Client.Provider>)
   fireEvent.click(await screen.findByText('Ordinary control'))
+  fireEvent.click(screen.getByText('Show all files'))
+  fireEvent.click(screen.getByText('RevealInFinder'))
+  fireEvent.click(screen.getByText('ApprovePlan'))
+  fireEvent.click(screen.getByText('FolderChip'))
   expect(activate).not.toHaveBeenCalled()
   fireEvent.contextMenu(screen.getByText('URL'))
   fireEvent.click(screen.getByText('File'))
   fireEvent.click(screen.getByText('MarkdownFile'))
   fireEvent.keyDown(screen.getByText('URL'), { key: 'F10', shiftKey: true })
-  expect(activate.mock.calls).toEqual([[child], [child], [child], [child]])
-  expect(observed).toEqual(['member-session', 'member-session', 'md:member-session'])
+  fireEvent.click(screen.getByText('已编辑 keyword-radar-editable.html'))
+  fireEvent.click(screen.getByText('PresentedPreview'))
+  fireEvent.click(screen.getByText('PlanCard'))
+  fireEvent.click(screen.getByText('FullPlan'))
+  fireEvent.click(screen.getByText('CompactionSummary'))
+  fireEvent.click(screen.getByText('SkillChip'))
+  expect(activate.mock.calls).toEqual(Array(10).fill([child]))
+  expect(observed).toEqual([
+    'member-session',
+    'member-session',
+    'md:member-session',
+    'changed:member-session',
+    'presented:member-session',
+    'plan:member-session',
+    'plan-review:member-session',
+    'compaction:member-session',
+    'skill:member-session',
+  ])
   fireEvent.click(screen.getByText('LocalFileUrl'))
   expect(openFile).toHaveBeenCalledWith(child, '/Users/zjx/project/seo-digicam-spec.md', 12)
   view.unmount()
@@ -2335,7 +2427,7 @@ it.each(['active', 'archived'] as const)('renames an unselected %s row from eith
     else fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · ' + name }))
     expect(screen.getAllByRole('menuitem').map(el => el.textContent)).toEqual(
       status === 'active'
-        ? [en.ui.renameTeam, en.ui.copyTeamLineup, en.ui.archiveTeam]
+        ? [en.ui.renameTeam, en.ui.assignModels, en.ui.copyTeamLineup, en.ui.archiveTeam]
         : [en.ui.renameTeam, en.ui.copyTeamLineup, en.ui.unarchiveTeam, en.ui.deleteTeam],
     )
     fireEvent.click(screen.getByRole('menuitem', { name: en.ui.renameTeam }))
@@ -4520,15 +4612,16 @@ it('shows copy lineup in active and archived team menus in order without switchi
   await screen.findByText('stream:s-a')
   expect(screen.getByRole('button', { name: 'Alpha' }).getAttribute('aria-current')).toBe('page')
 
-  // Active row menu order: Rename -> Copy lineup -> Archive team
+  // Active row menu order: Rename -> Assign models -> Copy lineup -> Archive team
   fireEvent.click(screen.getByRole('button', { name: en.ui.moreActions + ' · Beta' }))
   const activeItems = within(screen.getByRole('menu')).getAllByRole('menuitem')
   expect(activeItems.map((el) => el.textContent)).toEqual([
     en.ui.renameTeam,
+    en.ui.assignModels,
     en.ui.copyTeamLineup,
     en.ui.archiveTeam,
   ])
-  fireEvent.click(activeItems[1])
+  fireEvent.click(activeItems[2])
   await waitFor(() =>
     expect((within(screen.getByRole('dialog', { name: en.ui.copyTeamTitle })).getByLabelText(en.ui.name) as HTMLInputElement).value).toBe('Beta copy'),
   )

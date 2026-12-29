@@ -262,7 +262,7 @@ There is no universal topology (forcing 3 layers onto 12 independent tasks slowe
 
 ## Quick Start & Upgrade
 
-- **Requirements**: **DeepSeek Harness `0.3.x`** (`^0.3.0-0`, verified across `0.3.0-rc.2`–`0.3.0-rc.4`) and Node.js `^24.22.3 || >=26.13.1`. On DSH `0.2.2-rc.5`, stay on [`v0.5.4`](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4).
+- **Requirements**: **DeepSeek Harness `0.3.x` / `0.4.x`** (`^0.3.0-0 || ^0.4.0-0`, verified across `0.3.0-rc.2`–`0.4.0-rc.1`) and Node.js `^24.22.3 || >=26.13.1`. On DSH `0.2.2-rc.5`, stay on [`v0.5.4`](https://github.com/ZhangjiaxinGZS/dsh-role-team/releases/tag/v0.5.4).
 
 ```sh
 # Install into your active DSH profile

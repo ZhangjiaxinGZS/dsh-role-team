@@ -29,8 +29,19 @@ export type DeliveryCausality = 'delegation' | 'report' | 'notice' | 'peer'
 export const messageIntent = z.enum(['assign', 'question', 'handoff', 'report', 'notice'])
 export type MessageIntent = z.infer<typeof messageIntent>
 
-/** No splice has occurred. The sender must review its children's results first. */
-export class ReportNotReady extends Error {}
+export type ReportNotReadyReason = 'delegations_pending' | 'native_subagents_running' | 'background_jobs_running'
+export type ReportGuardResult = boolean | { ok: true } | { ok: false; reason: ReportNotReadyReason; details?: string[] }
+
+/** No splice has occurred. The sender must resolve pending child work or background jobs first. */
+export class ReportNotReady extends Error {
+  readonly reason: ReportNotReadyReason
+  readonly details?: readonly string[]
+  constructor(message = 'Review outstanding child results before reporting.', reason: ReportNotReadyReason = 'delegations_pending', details?: readonly string[]) {
+    super(message)
+    this.reason = reason
+    this.details = details
+  }
+}
 
 export function rejectUpwardNotice(locale?: 'zh' | 'en'): never {
   throw new Error(locale === 'zh'
@@ -87,6 +98,7 @@ export interface FederationMessage {
   intent?: MessageIntent
   scopes?: string[]
   independent?: boolean
+  replace?: boolean
   urgent?: boolean
 }
 export interface SettlementMessage extends FederationMessage { parent: RootBinding }
@@ -95,6 +107,7 @@ const receipt = z.object({
   relation: z.enum(['parent', 'sibling', 'child']), kind: z.enum(['direct', 'settlement']),
   topologyRevision: z.int(), textHash: z.string(), requestedMode: z.enum(['steer', 'followup', 'inject', 'wake']),
   scopes: z.array(z.string()).optional(), intent: messageIntent.optional(), independent: z.boolean().optional(),
+  replace: z.boolean().optional(),
   urgent: z.boolean().optional(),
   final: z.boolean().optional(),
   summary: z.string().optional(),
@@ -136,6 +149,8 @@ function legacyIntent(receipt: DeliveryReceipt): MessageIntent {
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'team-fan-in-ready': { kind: 'team-fan-in-ready'; form: 'notice'; reason?: 'reconcile' | 'straggler' | 'quiescence' }
+    'team-background-job-stagnant': { kind: 'team-background-job-stagnant'; form: 'notice'; jobIds: string[]; nudgeCount: number }
+    'team-background-job-blocked': { kind: 'team-background-job-blocked'; form: 'notice'; seatId: string; jobIds: string[] }
   }
 }
 
@@ -332,7 +347,7 @@ export class FederationTransport {
   private readonly questionCoalescer: QuestionCoalescer
   private scopeCheck?: (receipt: DeliveryReceipt) => Promise<ScopeWarnings>
   setScopeCheck(check: (receipt: DeliveryReceipt) => Promise<ScopeWarnings>) { this.scopeCheck = check }
-  private canReport?: (from: RootBinding) => Promise<boolean>
+  private canReport?: (from: RootBinding) => Promise<ReportGuardResult>
   private readonly confirmedListeners = new Set<(
     records: readonly DeliveryReceipt[],
     quiet: ReadonlySet<string>,
@@ -443,7 +458,7 @@ export class FederationTransport {
     this.independentReportCheck = check
   }
 
-  setReportGuard(guard: (from: RootBinding) => Promise<boolean>) { this.canReport = guard }
+  setReportGuard(guard: (from: RootBinding) => Promise<ReportGuardResult>) { this.canReport = guard }
 
   hasPendingChildren(sessionId: string) {
     return this.assigning.has(sessionId) || !!this.host.hasUnreadReport?.(sessionId) || this.hasCoalescedQuestions(sessionId)
@@ -607,10 +622,93 @@ export class FederationTransport {
       if (recipient.isRunning?.() || !(await isStillQuiescent(true))) return false
       const names = idleSeats.join(locale === 'en' ? ', ' : '、')
       const text = locale === 'en'
-        ? `Open delegations remain, but all listed direct reports are idle with no in-flight activity: ${names}. Check for blockers, pending decisions, or unclosed work.`
-        : `检测到仍有未结委派，但以下直属下属均已空闲且无进行中的活动：${names}。请核实是否存在阻塞、待确认事项或遗漏收尾。`
+        ? `Open delegations remain, but all listed direct reports are idle with no in-flight activity: ${names}. Check for blockers, pending decisions, or unclosed work. If you verify the work is already done (e.g., completed during direct user chat) or cancelled, call close_delegation to reconcile without waking an idle report.`
+        : `检测到仍有未结委派，但以下直属下属均已空闲且无进行中的活动：${names}。请核实是否存在阻塞、待确认事项或遗漏收尾；若核实工作已落地（例如已在与用户私聊中完成）或已作废，可直接调用 close_delegation 结单或取消，无需为消账再打扰空闲下属。`
       recipient.enqueue('followup', createUserMessage({
         source: { kind: 'team-fan-in-ready', form: 'notice', reason: 'quiescence' },
+        content: [{ type: 'text', text }],
+      }))
+      return recipient.flush()
+    })
+  }
+
+  async wakeStagnantBackgroundJob(
+    target: RootBinding,
+    input: {
+      parentName: string
+      jobIds: readonly string[]
+      jobLines: readonly string[]
+      nudgeCount: number
+      stagnantMinutes: number
+      locale?: 'zh' | 'en'
+    },
+  ): Promise<boolean> {
+    const dispatchEpoch = this.interruptEpochOf(target.runId)
+    const recipient = await this.host.resolveAgent(target.sessionId)
+    return queueByKey(this.targetQueues, target.sessionId, async () => {
+      if (dispatchEpoch < this.interruptEpochOf(target.runId)) return false
+      if (recipient.isRunning?.()) return false
+      const en = input.locale === 'en'
+      const mins = Math.max(1, Math.round(input.stagnantMinutes))
+      const text = en
+        ? [
+            `Your final report to ${input.parentName} is currently held because you still have background job(s) running with no new output for ${mins} minute(s):`,
+            ...input.jobLines,
+            'If these are leftover local test servers or hung commands, stop them with job_kill and conclude your report to your supervisor. If you are still intentionally waiting on a long-running job, check its progress with job_output.',
+          ].join('\n')
+        : [
+            `你向「${input.parentName}」的汇报目前被你名下仍在运行的后台程序卡住了（已连续 ${mins} 分钟无新输出，上级尚未收到你的终稿）：`,
+            ...input.jobLines,
+            '如果这是测试完忘关的本地服务或已卡死的命令，请立即调用 job_kill 停止它并给出完整终稿向直属上级结单；如果你确实还在等待它执行完毕，请调用 job_output 核实当前进度。',
+          ].join('\n')
+      recipient.enqueue('followup', createUserMessage({
+        source: {
+          kind: 'team-background-job-stagnant',
+          form: 'notice',
+          jobIds: [...input.jobIds],
+          nudgeCount: input.nudgeCount,
+        },
+        content: [{ type: 'text', text }],
+      }))
+      return recipient.flush()
+    })
+  }
+
+  async escalateBlockedBackgroundJob(
+    parent: RootBinding,
+    input: {
+      seatId: string
+      seatName: string
+      jobIds: readonly string[]
+      jobLines: readonly string[]
+      stagnantMinutes: number
+      locale?: 'zh' | 'en'
+    },
+  ): Promise<boolean> {
+    const dispatchEpoch = this.interruptEpochOf(parent.runId)
+    const recipient = await this.host.resolveAgent(parent.sessionId)
+    return queueByKey(this.targetQueues, parent.sessionId, async () => {
+      if (dispatchEpoch < this.interruptEpochOf(parent.runId)) return false
+      const en = input.locale === 'en'
+      const mins = Math.max(1, Math.round(input.stagnantMinutes))
+      const text = en
+        ? [
+            `${input.seatName} is idle, but its final report is still blocked by stagnant background job(s) (no output for ${mins}+ minutes) after automatic reminders:`,
+            ...input.jobLines,
+            'Follow up with this direct report or reassign/interrupt if needed.',
+          ].join('\n')
+        : [
+            `下属「${input.seatName}」本人已空闲，但在多次自动提醒后，其汇报仍被长时间无输出的后台程序（已静滞 ${mins} 分钟以上）卡住：`,
+            ...input.jobLines,
+            '请跟进核实该下属状态，必要时提醒其清理或改派。',
+          ].join('\n')
+      recipient.enqueue('followup', createUserMessage({
+        source: {
+          kind: 'team-background-job-blocked',
+          form: 'notice',
+          seatId: input.seatId,
+          jobIds: [...input.jobIds],
+        },
         content: [{ type: 'text', text }],
       }))
       return recipient.flush()
@@ -697,6 +795,7 @@ export class FederationTransport {
           const intent = m.intent ?? defaultIntent(route.relation, kind)
           const scopes = intent === 'assign' || intent === 'handoff' ? messageScopes(m.scopes) : undefined
           const independent = (kind === 'settlement' || intent === 'assign' || intent === 'handoff') && m.independent === true ? true : undefined
+          const replace = kind === 'direct' && route.relation === 'child' && (intent === 'assign' || intent === 'handoff') && m.replace === true ? true : undefined
           const finalFlag = intent === 'report' && route.relation === 'parent' && m.final === false ? false : undefined
           const summary = kind === 'direct' && (intent === 'assign' || intent === 'handoff')
             ? (m.summary ?? firstLineSummary(m.text)) || undefined
@@ -704,7 +803,7 @@ export class FederationTransport {
           const taskId = kind === 'direct' && (intent === 'assign' || intent === 'handoff') && m.taskId ? m.taskId : undefined
           const expected = receipt.parse({ ...route, from: m.from, turn: m.turn, senderSeq: m.senderSeq,
             requestedMode: m.mode, textHash: federationDigest(m.text), deliveryId: m.deliveryId, kind, status: 'unconfirmed',
-            intent, ...(scopes && { scopes }), ...(independent && { independent }),
+            intent, ...(scopes && { scopes }), ...(independent && { independent }), ...(replace && { replace }),
             ...(finalFlag === false && { final: false }), ...(summary && { summary }), ...(taskId && { taskId }),
             urgent: m.urgent })
           const prior = rows.find(r => r.deliveryId === m.deliveryId && r.kind === kind)
@@ -719,12 +818,13 @@ export class FederationTransport {
             : prior.intent === expected.intent
           const compatibleUrgency = prior.intent === undefined || (prior.urgent === true) === (m.urgent === true)
           const compatibleIndependent = (prior.independent === true) === (expected.independent === true)
+          const compatibleReplace = (prior.replace === true) === (expected.replace === true)
           const compatibleFinal = (prior.final === false) === (expected.final === false)
           const compatibleTaskId = prior.taskId === expected.taskId
           if (!sameRoot(expected.to, prior.to) || !sameRoot(expected.from, prior.from) || prior.turn !== m.turn ||
             JSON.stringify(prior.scopes) !== JSON.stringify(scopes) ||
             prior.textHash !== expected.textHash || !compatibleMode || !compatibleIntent || !compatibleUrgency ||
-            !compatibleIndependent || !compatibleFinal || !compatibleTaskId)
+            !compatibleIndependent || !compatibleReplace || !compatibleFinal || !compatibleTaskId)
             throw new FederationError('OPERATION_ID_CONFLICT')
           if (prior.status === 'unconfirmed') retry.add(key(prior))
           return prior
@@ -746,15 +846,31 @@ export class FederationTransport {
       const report = fresh.find(r => r.kind === 'direct' && r.relation === 'parent' && r.intent === 'report' && r.final !== false)
       // Reconcile accepted retries above. Never leave a reservation for a rejected fresh notice.
       const idle = fresh.find(r => r.kind === 'direct' && r.intent === 'notice' && !agent.isRunning?.())
-      const rejected = idle ?? (report && this.canReport &&
-        (!await this.canReport(report.from) || this.hasPendingChildren(sender)) ? report : undefined)
+      let guardBlock: { reason: ReportNotReadyReason; details?: string[] } | undefined
+      if (report) {
+        if (this.hasPendingChildren(sender)) {
+          guardBlock = { reason: 'delegations_pending' }
+        } else if (this.canReport) {
+          const check = await this.canReport(report.from)
+          if (check === false) guardBlock = { reason: 'delegations_pending' }
+          else if (typeof check === 'object' && !check.ok) guardBlock = { reason: check.reason, details: check.details }
+        }
+      }
+      const rejected = idle ?? (guardBlock ? report : undefined)
       if (rejected) {
         await this.journal(target.runId, async (rows, save) => {
           const i = rows.findIndex(r => key(r) === key(rejected) && r.status === 'unconfirmed')
           if (i >= 0) { rows.splice(i, 1); await save() }
         })
         if (idle) return []
-        throw new ReportNotReady('Review outstanding child results before reporting.')
+        const reason = guardBlock?.reason ?? 'delegations_pending'
+        const details = guardBlock?.details
+        const msg = reason === 'background_jobs_running'
+          ? 'Stop or finish active background jobs before sending your final report.'
+          : reason === 'native_subagents_running'
+            ? 'Wait for active private subagents to finish before sending your final report.'
+            : 'Review outstanding child results before reporting.'
+        throw new ReportNotReady(msg, reason, details)
       }
 
       const confirmPending = async (quiet: ReadonlySet<string>, markKnown: boolean, rowsToConfirm: readonly DeliveryReceipt[] = pending) => {

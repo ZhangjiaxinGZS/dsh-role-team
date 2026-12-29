@@ -16,7 +16,10 @@ import type {
   PropsRenderFactories,
   PropsRenderSlots,
 } from '@deepseek-ai/dsh-client-ui-slots'
-import type { ConversationSessionHeaderSlotProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type {
+  ConversationSessionHeaderSlotProps,
+  ConversationWidthControlsProps,
+} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import type {} from '@deepseek-ai/dsh-agent/types'
@@ -30,6 +33,9 @@ import { useActivity } from './activity.js'
 import { useIsMobile } from '../mobile.js'
 import { SessionCache } from './session-cache.js'
 import { extractDroppedFiles, handleChildFileDrop, isImageOnlyDrop } from './child-file-drop.js'
+import { useReadingScrollLock } from './reading-scroll-lock.js'
+
+export const SingleColumnContext = createContext(false)
 
 export type Pane = {
   draftOwner?: string
@@ -135,6 +141,22 @@ function parseFileUrlHref(href: string): { path: string; line?: number } | undef
   return { path, line }
 }
 
+const PREVIEW_TRIGGER_SELECTOR = [
+  'a[href]',
+  'button[data-ref-chip]',
+  '[data-ref-chip="file"]',
+  '[data-chat-flow] button[tabindex="0"]',
+  '[data-chat-flow] button[class*="fileLink"]',
+  '[data-chat-flow] button[class*="fileMention"]',
+  '[data-presented-file] > button',
+  '[data-changed-files] button:not([aria-expanded])',
+  '[data-plan-card]',
+  '[data-plan-review-key] button[class*="reviewLink"]',
+  '[data-compaction-seq]',
+  '[data-subagent-open-aside]',
+  '[data-schedule-reminder-entry]',
+].join(', ')
+
 const BoundPane = memo(function BoundPane({
   target,
   draftOwner,
@@ -179,16 +201,16 @@ const BoundPane = memo(function BoundPane({
         }
       }
     }
-    // Host Markdown and tool rows expose contextual URL/file targets as links or
-    // file buttons (MarkdownFileLink renders button.fileMention.fileLink without tabindex).
-    if (element.closest(
-      'a[href], [data-ref-chip="file"], [data-chat-flow] button[tabindex="0"], [data-chat-flow] button[class*="fileLink"], [data-chat-flow] button[class*="fileMention"], [data-presented-file] button[title]',
-    )) {
+    // Native DSH chat cards and inline file/link triggers call ctx.sidebarRight.*
+    // synchronously (or async on click), so mount this pane's session as the
+    // foreground native Conversation before the click reaches their handlers.
+    if (element.closest(PREVIEW_TRIGGER_SELECTOR)) {
       preview?.activate(target)
     }
   }
   const mobile = useIsMobile()
   const container = useRef<HTMLElement>(null)
+  const { pillState, jumpToBottom } = useReadingScrollLock(container, reference, id)
   useEffect(() => {
     const pane = container.current
     if (mobile || !focusOnOpen || !reference || !pane) return
@@ -292,6 +314,29 @@ const BoundPane = memo(function BoundPane({
         >
           {chat()}
         </PaneContext.Provider>
+        {pillState !== 'hidden' && (
+          <div className="rt-scroll-pill-slot">
+            <button
+              type="button"
+              className="rt-scroll-pill"
+              data-state={pillState}
+              aria-label={
+                pillState === 'streaming'
+                  ? t('scrollGenerating')
+                  : pillState === 'new'
+                    ? t('scrollNewContent')
+                    : t('scrollToBottom')
+              }
+              onClick={jumpToBottom}
+            >
+              {pillState === 'streaming' && <span className="rt-scroll-pill-dot" aria-hidden="true" />}
+              {pillState !== 'bottom' && (
+                <span>{t(pillState === 'streaming' ? 'scrollGenerating' : 'scrollNewContent')}</span>
+              )}
+              <IconChevronDownOutlineRegular size={15} />
+            </button>
+          </div>
+        )}
       </section>
     </SessionProvider>
   )
@@ -307,10 +352,76 @@ const PaneContext = createContext<{
   leaderSessionId?: string
   followsLeaderPermission?: boolean
 } | null>(null)
+const MAIN_WIDTH_PREF_KEY = 'dsh.conversation.contentWidth'
+const MAIN_CONTENT_MIN = 640
+const MAIN_EDGE_BUDGET = 176
+
+function readMainWidthPreference(): number | null {
+  try {
+    const raw = localStorage.getItem(MAIN_WIDTH_PREF_KEY)
+    if (raw === null) return null
+    const value = Number(raw)
+    return Number.isFinite(value) && value > 0 ? value : null
+  } catch {
+    return null
+  }
+}
+
+function resolveMainColumnWidth(columnWidth: number, preference: number | null): number {
+  if (columnWidth < 712) return Math.max(280, columnWidth - 32)
+  const max = Math.max(MAIN_CONTENT_MIN, columnWidth - MAIN_EDGE_BUDGET)
+  if (preference !== null) return Math.min(Math.max(preference, MAIN_CONTENT_MIN), max)
+  return Math.max(680, Math.min(columnWidth * 0.64, 880))
+}
+
+/**
+ * Keep single-column member panes aligned with DSH's native main conversation width
+ * axis (`clamp(680px, 64%, 880px)` + user preference) so the native right-hand
+ * Environment & Background Tasks session panel has the same docking room on laptops.
+ */
+function MainColumnWidthSync({ container }: ConversationWidthControlsProps) {
+  useLayoutEffect(() => {
+    if (container === null) return
+    const applyWidth = (column: number) => {
+      if (column <= 0) return
+      container.style.setProperty('--dsh-conversation-column-width', `${column}px`)
+      const preference = readMainWidthPreference()
+      if (column < 712 || preference !== null) {
+        container.style.setProperty('--dsh-chat-user-width', `${Math.round(resolveMainColumnWidth(column, preference))}px`)
+      } else {
+        container.style.removeProperty('--dsh-chat-user-width')
+      }
+    }
+    const observer = typeof ResizeObserver === 'undefined'
+      ? undefined
+      : new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const width = entry.borderBoxSize?.[0]?.inlineSize ?? container.offsetWidth
+            applyWidth(Math.round(width))
+          }
+        })
+    observer?.observe(container, { box: 'border-box' })
+    applyWidth(Math.round(container.offsetWidth))
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === MAIN_WIDTH_PREF_KEY) {
+        applyWidth(Math.round(container.offsetWidth))
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [container])
+  return null
+}
+
+const MAIN_CONTENT_SLOTS = { widthControls: MainColumnWidthSync } as const
+
 // Instantiated by the DSH renderer underneath the retained reference, including its scoped interaction hook.
 export function SessionChat(
   props: PropsRuntime<'roleTeam.chat'> &
-    PropsRenderSlots<'roleTeam.headerActions'> &
+    PropsRenderSlots<'roleTeam.headerActions' | 'roleTeam.headerUtilities'> &
     PropsRenderFactories &
     Pick<
       ConversationSessionHeaderSlotProps,
@@ -318,17 +429,19 @@ export function SessionChat(
     >,
 ) {
   const { t } = useUi()
-  const factoryInput = {
-    variant: 'embedded',
-    hero: false,
-    phase: 'active',
-    onWorkspaceSelected: async () => {},
-  } as const
   const { reference, seat, leaderSessionId, readOnly, toolbarActions, chatHint, formalSessionIds } = useContext(PaneContext)!
+  const singleColumn = useContext(SingleColumnContext)
   const tabs = props
     .useConversationViews((views) => views)
     .filter((view) => view.id === 'chat' || view.id === 'trajectory')
   const mobile = useIsMobile()
+  const useMainAxis = singleColumn && !mobile
+  const factoryInput = {
+    variant: useMainAxis ? 'main' : 'embedded',
+    hero: false,
+    phase: 'active',
+    onWorkspaceSelected: async () => {},
+  } as const
   const catalog = props.useProjection('subagentCatalog')
   const children = formalSessionIds && Array.isArray(catalog) ? catalog.filter(child => !formalSessionIds.includes(child.id)) : []
   const hasViews = tabs.length > 1 || children.length > 0
@@ -378,11 +491,22 @@ export function SessionChat(
               </button>}
             </div>
           )}
-          {!mobile && <div className="rt-header-actions">{props.renderSlot('roleTeam.headerActions', {})}</div>}
+          {!mobile && (
+            <div className="rt-header-actions">
+              {props.renderSlot('roleTeam.headerActions', {})}
+              {props.renderSlot('roleTeam.headerUtilities', {})}
+            </div>
+          )}
           {toolbarActions}
         </div>}
         {chatHint && selected === 'chat' && <p className="rt-intro">{chatHint}</p>}
-        {viewingChildren ? <SubagentPanel parent={reference.sessionId}>{children}</SubagentPanel> : props.renderFactorySlot('conversation.content', factoryInput)}
+        {viewingChildren
+          ? <SubagentPanel parent={reference.sessionId}>{children}</SubagentPanel>
+          : props.renderFactorySlot(
+              'conversation.content',
+              factoryInput,
+              useMainAxis ? { slots: MAIN_CONTENT_SLOTS } : undefined,
+            )}
       </div>
     </div>
   )

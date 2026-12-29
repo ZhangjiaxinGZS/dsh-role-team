@@ -432,7 +432,7 @@ it('notifies the task subscriber after nested PTC writes but not reads or failed
     await ctx.plugin(SubprocessLocal)
     await ctx.plugin(SandboxLocal)
     await ctx.plugin(SandboxPolicy, { mode: 'workspace-write' })
-    await ctx.plugin(NodePtcRuntime, { executionMode: 'per-call' })
+    await ctx.plugin(NodePtcRuntime, {})
     const harness = await mountAgentLoopTestHarness(ctx)
     const agent = await harness.create(SessionId('session-lead'), {}, { cwd: root })
     const runRow: FederatedRun = { runId: run, engine: 'federated-roots-v1', leaderSeatId: 'lead',

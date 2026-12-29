@@ -616,8 +616,10 @@ describe('Federated zero-click hot role & memory evolution (full host integratio
 
     // Trigger real BasicCompactionEngine overflow compaction followed by a transient retry
     // (proving roleUpgradeLost triggers once and never duplicates on subsequent retries).
-    ctx.on('agent/request-error', ({ failure }, next) =>
-      failure.code === 'FIXTURE_RETRY' ? Promise.resolve({ kind: 'retry' as const }) : next())
+    ctx.on('agent/request-finish', ({ reason }, next) =>
+      reason.kind === 'error' && reason.failure.code === 'FIXTURE_RETRY'
+        ? Promise.resolve({ kind: 'retry' as const })
+        : next())
 
     const original = model.stream.bind(model)
     let overflow = true

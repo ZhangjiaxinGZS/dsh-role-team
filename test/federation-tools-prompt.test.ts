@@ -29,7 +29,7 @@ import type { FederatedSeat, TopologyRequest } from '../src/shared/federation.js
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 
 const role = { role: { meta: { id: 'review', name: 'Reviewer', summary: 'Review results.' }, body: 'Frozen role body.' } }
-const names = ['send_message', 'list_agents', 'interrupt_agent', 'team_task_create', 'team_task_list',
+const names = ['send_message', 'list_agents', 'interrupt_agent', 'close_delegation', 'team_task_create', 'team_task_list',
   'team_task_get', 'team_task_update', 'update_scoped_brief', 'update_team_charter',
   'team_schedule_list', 'team_schedule_create', 'team_schedule_change']
 class LocalQuery extends Query {
@@ -87,7 +87,7 @@ async function host(mode: 'native' | 'ptc' = 'native') {
   if (mode === 'ptc') {
     await ctx.plugin(SubprocessLocal); await ctx.plugin(SandboxLocal)
     await ctx.plugin(SandboxPolicy, { mode: 'workspace-write' })
-    await ctx.plugin(NodePtcRuntime, { executionMode: 'per-call' })
+    await ctx.plugin(NodePtcRuntime, {})
   }
   await ctx.plugin(LocalQuery)
   const harness = await mountAgentLoopTestHarness(ctx)
@@ -129,7 +129,7 @@ const textOf = (result: Awaited<ReturnType<typeof call>>) => JSON.stringify(resu
 const noticesOf = (agent: Agent, kind: string) => agent.session.ownEvents().filter(event => event.type === 'user/message')
   .filter(event => event.data.source.kind === kind)
 
-it.each([['A', 'zh'], ['B', 'en']] as const)('syncs panel edits and clears to their own supervisor %s', async (seatId, locale) => {
+it.each([['B', 'zh'], ['D', 'en']] as const)('syncs panel edits and clears to their own supervisor %s', async (seatId, locale) => {
   const create = await host(), agent = await create(seatId)
   await installFederatedPrompt(agent, runId, seatId, role, locale, topology, briefs)
   await human(agent)
@@ -238,14 +238,13 @@ it('treats a retry at the first step as human input', async () => {
   expect(noticesOf(agent, 'team-scoped-brief-reminder')).toHaveLength(1)
 })
 
-it('restores all six evicted projections in one step and leaves retained context alone', async () => {
+it('restores all five evicted projections for an L2 supervisor and leaves retained context alone', async () => {
   const create = await host(), agent = await create('B')
   await briefs.saveCharter({ runId, text: 'Charter rules', expectedHash: null, updatedBy: 'user' })
-  await attachBrief('A', 'Parent brief')
   await attachBrief('B', 'My group brief')
   const taskSummaryOf = vi.fn(async () => ({ open: 3, handoff: 1 }))
   await installFederatedPrompt(agent, runId, 'B', role, 'en', topology, briefs, agent.ctx, { taskSummaryOf })
-  const kinds = ['team-topology', 'team-policy', 'team-charter', 'team-scoped-brief', 'team-own-scoped-brief', 'team-task-reminder']
+  const kinds = ['team-topology', 'team-policy', 'team-charter', 'team-own-scoped-brief', 'team-task-reminder']
   await human(agent)
   const original = kinds.map(kind => {
     const entries = noticesOf(agent, kind)
@@ -263,7 +262,7 @@ it('restores all six evicted projections in one step and leaves retained context
   expect(restored.map(event => event.data.content)).toEqual(original.map(event => event.data.content))
   expect(JSON.stringify(restored.at(-1)?.data.content)).toContain('3 open tasks on the board (1 needing handoff)')
   await human(agent)
-  expect(kinds.map(kind => noticesOf(agent, kind).length)).toEqual([2, 2, 2, 2, 2, 2])
+  expect(kinds.map(kind => noticesOf(agent, kind).length)).toEqual([2, 2, 2, 2, 2])
   expect(taskSummaryOf.mock.calls).toEqual([['B'], ['B'], ['B']])
 })
 
@@ -323,25 +322,30 @@ it('keeps the static prefix and registered tool bytes across reorg while freshly
   const admittedNames = (agent: Agent) => admit(agent).declarations.map(t => t.name)
   const signatures = (agent: Agent) => admit(agent).declarations.map(({ name, description, parameters }) =>
     ({ name, description, parameters }))
-  const initialCatalog = signatures(a)
+  const initialCatalog = new Map([
+    ...signatures(a).map(s => [s.name, s] as const),
+    ...signatures(b).map(s => [s.name, s] as const),
+  ])
   const bytes = async () => {
     const assembly = await ctx.systemPrompt.assemble(assembleContextFor(a))
     // Authority changes the visible subset, not the remaining declarations or static role prefix.
     for (const agent of [a, b, e]) {
       const visible = admittedNames(agent)
-      expect(signatures(agent)).toEqual(initialCatalog.filter(t => visible.includes(t.name)))
+      expect(signatures(agent)).toEqual(visible.map(name => initialCatalog.get(name)!))
     }
     return Buffer.from(JSON.stringify([assembly.sections, assembly.contexts]))
   }
-  const leafNames = names.filter(name => !['interrupt_agent', 'wait_agent', 'update_scoped_brief', 'update_team_charter'].includes(name))
-  expect(admittedNames(a)).toEqual(names)
-  expect(admittedNames(b)).toEqual(names.filter(name => name !== 'update_team_charter'))
+  const leafNames = names.filter(name => !['interrupt_agent', 'close_delegation', 'wait_agent', 'update_scoped_brief', 'update_team_charter'].includes(name))
+  const leaderNames = names.filter(name => name !== 'update_scoped_brief')
+  const supervisorNames = names.filter(name => name !== 'update_team_charter')
+  expect(admittedNames(a)).toEqual(leaderNames)
+  expect(admittedNames(b)).toEqual(supervisorNames)
   expect(admittedNames(e)).toEqual(leafNames)
   const prefix = Buffer.from(buildStaticSeatPrefix(role, 'A', 'en')), initial = await bytes()
   expect(initial.toString()).toContain('Frozen role body.')
   expect(initial.toString()).not.toContain('Name-B')
-  await attachBrief('A', 'old')
-  expect((await call(a, 'update_scoped_brief', { text: 'new' })).isError).toBeFalsy()
+  expect((await call(a, 'update_team_charter', { text: 'Initial charter' })).isError).toBeFalsy()
+  expect((await call(a, 'update_scoped_brief', { text: 'Leader denied' })).isError).toBe(true)
   await tasks.createTask(runId, { taskId: 't', ownerSeatId: 'D', assignedBySeatId: 'A', title: 'Deliver' }, 0)
   expect((await call(a, 'team_task_update', { taskId: 't', action: 'reassign', owner: 'E', expectedRevision: 1 })).isError).toBeFalsy()
   expect((await call(b, 'update_team_charter', { text: 'Manager denied' })).isError).toBe(true)
@@ -351,15 +355,15 @@ it('keeps the static prefix and registered tool bytes across reorg while freshly
   await change({ kind: 'transfer', leaderSeatId: 'B' })
   expect(await bytes()).toEqual(initial)
   expect(admittedNames(a)).toEqual(leafNames)
-  expect(admittedNames(b)).toEqual(names)
+  expect(admittedNames(b)).toEqual(leaderNames)
   const notice = planTopologySuffix(old.cursor, snapshot(), 'A', 'en').notice
   expect(JSON.stringify(notice?.content)).toContain('revoked')
-  expect((await call(a, 'update_scoped_brief', { text: 'unauthorized' }, admission)).isError).toBe(true)
+  expect((await call(a, 'update_team_charter', { text: 'unauthorized' }, admission)).isError).toBe(true)
   expect((await call(a, 'team_task_update', { taskId: 't', action: 'reassign', owner: 'D', expectedRevision: 2 }, admission)).isError).toBe(true)
   await change({ kind: 'move', seatId: 'A', parentSeatId: 'D' })
   expect(await bytes()).toEqual(initial)
   expect(Buffer.from(buildStaticSeatPrefix(role, 'A', 'en'))).toEqual(prefix)
-  expect((await briefs.readParentBrief(runId, 'A'))?.text).toBe('new')
+  expect((await briefs.readCharter(runId))?.text).toBe('Initial charter')
   expect((await tasks.read(runId)).revision).toBe(2)
   expect(globalCall).not.toHaveBeenCalled()
 })
@@ -474,36 +478,36 @@ it('cancels only a direct report still on the observed turn and generation, pres
 })
 
 it('appends only local changes, withdraws before loading a new parent brief and restores only evicted notices once', async () => {
-  const create = await host(), d = await create('D')
-  await attachBrief('A', 'TOP SECRET')
-  await attachBrief('B', 'Direct instructions')
-  install(d, 'D')
-  await installFederatedPrompt(d, runId, 'D', role, 'en', topology, briefs)
-  const events = () => d.session.ownEvents().filter(e => e.type === 'user/message')
-  const notices = () => events().filter(e => e.data.source.kind === 'team-scoped-brief')
-  const org = () => events().filter(e => e.data.source.kind === 'team-topology')
-  await human(d)
+  const create = await host(), e = await create('E')
+  await attachBrief('B', 'GROUP B BRIEF')
+  await attachBrief('D', 'Direct instructions')
+  install(e, 'E')
+  await installFederatedPrompt(e, runId, 'E', role, 'en', topology, briefs)
+  const events = () => e.session.ownEvents().filter(ev => ev.type === 'user/message')
+  const notices = () => events().filter(ev => ev.data.source.kind === 'team-scoped-brief')
+  const org = () => events().filter(ev => ev.data.source.kind === 'team-topology')
+  await human(e)
   expect(JSON.stringify(notices().at(-1)?.data.content)).toContain('Direct instructions')
-  expect(JSON.stringify(events())).not.toContain('TOP SECRET')
-  compactNotice(d, events()[0].seq)
-  await human(d)
+  expect(JSON.stringify(events())).not.toContain('GROUP B BRIEF')
+  compactNotice(e, events()[0].seq)
+  await human(e)
   expect([org().length, notices().length]).toEqual([1, 1])
-  compactNotice(d, notices()[0].seq)
-  await human(d); await human(d)
+  compactNotice(e, notices()[0].seq)
+  await human(e); await human(e)
   expect([org().length, notices().length]).toEqual([1, 2])
-  compactNotice(d, org()[0].seq)
-  await human(d); await human(d)
+  compactNotice(e, org()[0].seq)
+  await human(e); await human(e)
   expect([org().length, notices().length]).toEqual([2, 2])
-  await change({ kind: 'move', seatId: 'D', parentSeatId: 'A' })
-  await human(d)
+  await change({ kind: 'move', seatId: 'E', parentSeatId: 'B' })
+  await human(e)
   const updated = JSON.stringify(notices().at(-1)?.data.content)
-  expect(updated).toMatch(/Withdraw.*TOP SECRET/)
+  expect(updated).toMatch(/Withdraw.*GROUP B BRIEF/)
   expect(updated).not.toContain('Direct instructions')
   expect(org()).toHaveLength(3)
-  compactNotice(d, notices().at(-1)!.seq)
-  await human(d); await human(d)
+  compactNotice(e, notices().at(-1)!.seq)
+  await human(e); await human(e)
   expect(notices()).toHaveLength(4)
-  expect(JSON.stringify(notices().at(-1)?.data.content)).toContain('TOP SECRET')
+  expect(JSON.stringify(notices().at(-1)?.data.content)).toContain('GROUP B BRIEF')
   expect(JSON.stringify(notices().at(-1)?.data.content)).not.toContain('Direct instructions')
 })
 
@@ -511,7 +515,6 @@ it('delivers the inherited charter and leader policy to a promoted leaf on its f
   const create = await host(), previousLead = await create('A'), promotedLeaf = await create('E')
   const charterText = 'Team-wide approval remains mandatory.'
   await briefs.saveCharter({ runId, text: charterText, updatedBy: 'leader', updatedBySeatId: 'A', expectedHash: null })
-  await attachBrief('A', 'Former lead’s local merge path')
   for (const [id, agent] of [['A', previousLead], ['E', promotedLeaf]] as const) {
     await installFederatedPrompt(agent, runId, id, role, 'en', topology, briefs)
     await human(agent)
@@ -536,7 +539,6 @@ it('delivers the inherited charter and leader policy to a promoted leaf on its f
   expect(latest(previousLead, 'team-policy')).toContain('The previous team lead policy is revoked.')
   expect(latest(previousLead, 'team-policy')).toContain('<team-member-policy')
   expect(latest(previousLead, 'team-charter')).toContain('Withdraw the previous team charter.')
-  expect(latest(previousLead, 'team-own-scoped-brief')).toContain('Your current group brief has been cleared.')
   await human(promotedLeaf); await human(previousLead)
   expect(noticesOf(promotedLeaf, 'team-charter')).toHaveLength(1)
   expect(noticesOf(previousLead, 'team-charter')).toHaveLength(2)
@@ -544,20 +546,20 @@ it('delivers the inherited charter and leader policy to a promoted leaf on its f
 
 it('anchors Chinese load notices without pushing the charter below the first level', async () => {
   await briefs.saveCharter({ runId, text: '总纲旧口径', updatedBy: 'user', expectedHash: null })
-  await attachBrief('A', '原派单')
   await attachBrief('D', '旧说明')
   const load = (id: string) => new SeatPromptJournal().plan(snapshot(), id, 'zh', briefs, 'user')
   const first = await load('B')
   const leaf = await load('E')
-  for (const [rows, kind] of [[first, 'team-charter'], [first, 'team-scoped-brief'], [leaf, 'team-scoped-brief']] as const) {
+  for (const [rows, kind] of [[first, 'team-charter'], [leaf, 'team-scoped-brief']] as const) {
     const msg = rows.find(m => m.source.kind === kind)
     expect(JSON.stringify(msg?.content)).toContain(kind === 'team-charter'
       ? '以本轮用户最新直接指令或直属上级最新派单为准' : '用户最新直接指令优先于旧简报和旧派单')
   }
+  expect(first.some(m => m.source.kind === 'team-scoped-brief')).toBe(false)
   expect(leaf.some(m => m.source.kind === 'team-charter')).toBe(false)
 })
 
-it('delivers charter and parent brief independently, restores once, and withdraws lost charter access', async () => {
+it('delivers charter to L1+L2 and parent brief to L3 independently, restores once, and withdraws lost charter access', async () => {
   const create = await host()
   const [a, b, d] = await Promise.all(['A', 'B', 'D'].map(async id => {
     const agent = await create(id)
@@ -565,18 +567,17 @@ it('delivers charter and parent brief independently, restores once, and withdraw
     return agent
   }))
   const charter = await briefs.saveCharter({ runId, text: 'Top-level agreement', updatedBy: 'user', expectedHash: null })
-  await attachBrief('A', 'Group instructions')
+  await attachBrief('B', 'Group instructions')
   const messages = (agent: Agent) => agent.session.ownEvents().filter(e => e.type === 'user/message')
   const notices = (agent: Agent) => messages(agent).filter(e => e.data.source.kind === 'team-charter')
   for (const agent of [a, b, d]) await human(agent)
   expect(notices(a)).toHaveLength(1)
   expect(notices(b)).toHaveLength(1)
-  expect(JSON.stringify(messages(b))).toContain('Group instructions')
-  for (const kind of ['team-scoped-brief', 'team-charter']) {
-    const loaded = messages(b).find(e => e.data.source.kind === kind)!
-    expect(JSON.stringify(loaded.data.content)).toContain(kind === 'team-charter'
-      ? 'latest direct user instruction or assignment from your direct supervisor' : 'latest direct user instruction overrides older briefs and assignments')
-  }
+  expect(JSON.stringify(messages(d))).toContain('Group instructions')
+  expect(JSON.stringify(messages(b).find(e => e.data.source.kind === 'team-charter')!.data.content))
+    .toContain('latest direct user instruction or assignment from your direct supervisor')
+  expect(JSON.stringify(messages(d).find(e => e.data.source.kind === 'team-scoped-brief')!.data.content))
+    .toContain('latest direct user instruction overrides older briefs and assignments')
   expect(JSON.stringify(planTopologySuffix(null, snapshot(), 'E', 'en').notice)).toContain('No team delegation, brief-writing or interrupt authority.')
   expect(JSON.stringify(planTopologySuffix(null, snapshot(), 'E', 'zh').notice)).toContain('无团队派单、写简报或打断团队成员的权限。')
   expect(notices(d)).toHaveLength(0)
@@ -810,8 +811,8 @@ it.each(['zh', 'en'] as const)('describes automatic final delivery, pure async a
   }
   for (const seatId of ['A', 'B', 'E']) {
     const prefix = buildStaticSeatPrefix(role, seatId, locale)
-    expect(prefix).toContain(locale === 'zh' ? '用户最新直接指令优先于旧简报和旧派单' : 'latest direct user instruction overrides older briefs and assignments')
-    expect(prefix).toMatch(/update_scoped_brief.*send_message/)
+    expect(prefix).toContain(locale === 'zh' ? '用户最新直接指令优先于旧总纲、旧简报和旧派单' : 'latest direct user instruction overrides older charters, briefs, and assignments')
+    expect(prefix).toContain('send_message')
     for (const part of [expected.final, expected.action, expected.asyncWait, 'intent: "question"', 'intent: "handoff"'])
       expect(prefix).toContain(part)
     expect(prefix).not.toContain('wait_agent')
@@ -830,24 +831,27 @@ it.each(['zh', 'en'] as const)('describes automatic final delivery, pure async a
 })
 
 it.each(['zh', 'en'] as const)('limits charter and group brief tool descriptions to substantive changes in %s', async locale => {
-  const create = await host(), a = await create('A')
+  const create = await host(), a = await create('A'), b = await create('B')
   installFederatedTools(a, runId, 'A', { topology, briefs, tasks, send, schedules: scheduleServices(), locale })
-  const descriptions = new Map(ctx.tools.getAll(a).map(tool => [tool.name, tool.description]))
+  installFederatedTools(b, runId, 'B', { topology, briefs, tasks, send, schedules: scheduleServices(), locale })
+  const leadDescriptions = new Map(ctx.tools.getAll(a).map(tool => [tool.name, tool.description]))
+  const mgrDescriptions = new Map(ctx.tools.getAll(b).map(tool => [tool.name, tool.description]))
+  expect(leadDescriptions.has('update_scoped_brief')).toBe(false)
+  expect(mgrDescriptions.has('update_team_charter')).toBe(false)
   const charter = locale === 'zh'
-    ? ['整体目标、全队红线或验收口径、主要阶段或方向、跨组关键决定实际变化时', '常规检查点或无实质变化时不要重写', '每轮进度流水账']
-    : ['only for material changes to user-facing goals, team-wide constraints or acceptance criteria, phase or direction, or key cross-group decisions',
-      'Keep routine progress out']
+    ? ['阶段焦点或不做项', 'setSections / removeSections', '进度流水账']
+    : ['phase focus/non-goals', 'setSections/removeSections', 'Never write past-tense progress logs']
   const group = locale === 'zh'
-    ? ['任务分工、归属边界、交付形式、交接规则或执行要求实际变化时', '不要在每轮确认时重写简报']
-    : ['group assignments, ownership, deliverable formats, handoffs, or requirements change', 'Skip routine confirmations']
+    ? ['本组焦点与不做项', 'setSections / removeSections', '进度流水账']
+    : ['group focus/non-goals', 'setSections/removeSections', 'Never write past-tense progress logs']
   const translation = locale === 'zh'
-    ? ['直属下属看不到全队总纲', '只把本组直接相关的红线', '勿只写“见总纲”']
-    : ['Your direct reports cannot see the charter', 'Translate only your group’s relevant constraints', 'Do not just write “see the charter”']
+    ? ['直属下属看不到全队总纲', '勿只写“见总纲”']
+    : ['Your direct reports cannot see the team charter', 'Do not just write “see the charter”']
   const staleRefresh = locale === 'zh' ? '派发新一波并行任务前，若简报滞后先刷新' : 'Refresh a stale brief before the next parallel batch'
   expect(delegationTemplate[locale]).toContain(staleRefresh)
-  for (const part of charter) expect(descriptions.get('update_team_charter')).toContain(part)
-  for (const part of group) expect(descriptions.get('update_scoped_brief')).toContain(part)
-  for (const part of translation) expect(descriptions.get('update_scoped_brief')).toContain(part)
+  for (const part of charter) expect(leadDescriptions.get('update_team_charter')).toContain(part)
+  for (const part of group) expect(mgrDescriptions.get('update_scoped_brief')).toContain(part)
+  for (const part of translation) expect(mgrDescriptions.get('update_scoped_brief')).toContain(part)
 })
 
 function setReportingLines(lines: Record<string, string[]>) {

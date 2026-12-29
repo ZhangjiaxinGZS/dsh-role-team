@@ -1,7 +1,13 @@
 import type { LeaderPolicy, ModelChoice } from '../../shared/index.js'
 import type { Seat, Team } from '../ui.js'
 
-export type RoleChoice = { id: string; name: string; summary?: string; revision: number | null }
+export type RoleChoice = {
+  id: string
+  name: string
+  summary?: string
+  revision: number | null
+  defaultModel?: ModelChoice
+}
 
 export type MemberDraftRow = {
   key: string

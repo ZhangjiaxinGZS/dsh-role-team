@@ -6,7 +6,13 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
-import { charterWritingGuide, groupBriefWritingGuide } from '../../shared/federation-briefs.js'
+import {
+  charterWritingGuide,
+  groupBriefWritingGuide,
+  hasBriefContent,
+  type BriefSectionPatch,
+  type StandingRulesPatch,
+} from '../../shared/federation-briefs.js'
 import { FederationError, type FederatedSeat } from '../../shared/federation.js'
 import { federationTask, projectWriteConflicts, taskVisibleToSeat, type FederationTask } from '../../shared/federation-tasks.js'
 import { isDirectNoticeSource, type ToolWorkEffect } from '../../shared/message-taxonomy.js'
@@ -42,6 +48,11 @@ export interface FederatedToolServices {
     activeOf(parent: RootBinding): Promise<ActiveDelegation[]>
     stagedOf?(parent: RootBinding): Promise<readonly StagedReport[]>
     flushStaged?(parent: RootBinding, reason: StagedFlushReason): Promise<boolean | 'running'>
+    closeBySupervisor?(
+      parent: RootBinding,
+      targetSeatId: string,
+      options: { reason: 'completed' | 'cancelled'; delegationId?: string; note?: string },
+    ): Promise<{ closedIds: string[]; flushedStagedReports: boolean }>
     onChanged(listener: (event: { runId: string; parentSessionId: string; remaining: number }) => void): () => void
     onStragglerCheckpoint?(listener: (event: StragglerCheckpoint) => void): () => void
   }
@@ -73,14 +84,53 @@ function toolSpec<S extends z.ZodObject>(effect: ToolWorkEffect, schema: S, read
   return { effect, schema, isConcurrencySafe: readOnly ? () => true : undefined }
 }
 
+const sectionDraft = z.strictObject({
+  heading: z.string().trim().min(1).max(120).describe('Markdown section heading without leading # (e.g. "阶段焦点与不做项", "已拍板决定", "共享资料").'),
+  content: z.string().max(4000).describe('Section body text; pass empty string to remove that section.'),
+})
+const sectionPatchFields = {
+  setSections: z.array(sectionDraft).max(20).optional().describe('Add or update specific Markdown sections in place without erasing other active sections.'),
+  removeSections: z.array(id.max(120)).max(20).optional().describe('Remove obsolete Markdown sections by heading title.'),
+}
+
+const standingRulesFields = {
+  standingRules: z.string().max(6000).optional().describe('Full standing rules text (cross-iteration invariants/red lines only—never put current version numbers or single-turn filenames here; preserved automatically when only updating text/sections). Pass "" to clear standing rules.'),
+  addRules: z.array(z.string().trim().min(1).max(300)).max(20).optional().describe('Append durable cross-iteration standing rules (no version numbers or one-off filenames) without erasing existing rules or current focus.'),
+  removeRules: z.array(z.string().trim().min(1).max(300)).max(20).optional().describe('Remove obsolete standing rules by exact text or unique substring.'),
+}
+
+function extractSectionPatch(args: Record<string, unknown>): BriefSectionPatch | undefined {
+  if (args.setSections === undefined && args.removeSections === undefined) return undefined
+  const patch: BriefSectionPatch = {}
+  if (args.setSections !== undefined) patch.setSections = args.setSections as BriefSectionPatch['setSections']
+  if (args.removeSections !== undefined) patch.removeSections = args.removeSections as string[]
+  return patch
+}
+
+function extractStandingRulesPatch(args: Record<string, unknown>): StandingRulesPatch | undefined {
+  if (args.standingRules === undefined && args.addRules === undefined && args.removeRules === undefined) return undefined
+  const patch: StandingRulesPatch = {}
+  if (args.standingRules !== undefined) patch.standingRules = args.standingRules as string
+  if (args.addRules !== undefined) patch.addRules = args.addRules as string[]
+  if (args.removeRules !== undefined) patch.removeRules = args.removeRules as string[]
+  return patch
+}
+
 const toolSpecs = {
   send_message: toolSpec('work', z.strictObject({
     agent: id, message: id, intent: messageIntent.optional(), scopes: z.array(z.string()).optional(),
     independent: z.boolean().optional(),
+    replace: z.boolean().optional().describe('For downward assign/handoff to a direct report only: set true when redirecting, amending, or resuming after restart/error so this order supersedes prior open order(s) on the same route instead of stacking duplicates.'),
     final: z.boolean().optional().describe('For intent "report" to parent only (default true). Reserve final: false strictly for an explicitly requested interim milestone while sub-tasks stay open; never use for routine progress updates.'),
   })),
   list_agents: toolSpec('non-work', z.strictObject({}), true),
   interrupt_agent: toolSpec('work', z.strictObject({ agent: id, expectedTurn: z.int().positive(), expectedGeneration: revision })),
+  close_delegation: toolSpec('non-work', z.strictObject({
+    agent: id,
+    reason: z.enum(['completed', 'cancelled']),
+    delegationId: id.optional().describe('Optional specific delegation ID to close; omit to close all open delegations to this direct report.'),
+    note: z.string().trim().max(300).optional().describe('Optional brief audit note (e.g. verified live or superseded by user).'),
+  })),
   wait_agent: toolSpec('non-work', z.strictObject({
     mode: z.enum(['barrier', 'any', 'all']).optional(),
   })),
@@ -98,9 +148,18 @@ const toolSpecs = {
     writeScopes: z.array(id).optional(), expectedRevision: revision.optional(),
   })),
   update_scoped_brief: toolSpec('non-work', z.strictObject({
-    text: z.string(), ownScopes: z.array(z.string()).optional(), expectedHash: id.optional(), expectedBindingRevision: revision.optional(),
+    text: z.string().optional(),
+    ...sectionPatchFields,
+    ...standingRulesFields,
+    ownScopes: z.array(z.string()).optional(), expectedHash: id.optional(), expectedBindingRevision: revision.optional(),
   })),
-  update_team_charter: toolSpec('non-work', z.strictObject({ text: id, expectedHash: id.nullish() })),
+  update_team_charter: toolSpec('non-work', z.strictObject({
+    text: z.string().optional(),
+    ...sectionPatchFields,
+    ...standingRulesFields,
+    ownScopes: z.array(z.string()).optional(),
+    expectedHash: id.nullish(),
+  })),
   team_schedule_list: toolSpec('non-work', z.strictObject({}), true),
   team_schedule_create: toolSpec('non-work', scheduleDraft.omit({ timing: true }).extend({ ...timingFields, scope: scheduleScope.optional() })),
   team_schedule_change: toolSpec('non-work', scheduleChange.omit({ timing: true }).extend({
@@ -443,8 +502,9 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     if (!current) return false
     switch (name) {
       case 'update_team_charter': return current.leaderSeatId === seatId && hasReports(current.seats)
-      case 'update_scoped_brief':
+      case 'update_scoped_brief': return current.leaderSeatId !== seatId && hasReports(current.seats)
       case 'interrupt_agent': return hasReports(current.seats)
+      case 'close_delegation': return hasReports(current.seats)
       case 'wait_agent': return canSpawnPrivate || nativeRunning()
       default: return true
     }
@@ -602,10 +662,47 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     return turn.openTurnStartSeq === null ? null : { live, turn: turn.lastTurn }
   }
 
-  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to ask or unblock, handoff to transfer work, and report to relay results. Use notice only for passive updates to running peers or direct reports; never send notice to your parent. Optional scopes on assign/handoff may list workspace paths when multiple seats edit the same files concurrently. Set independent: true only on assign/handoff for a standalone/long-running task decoupled from the current batch barrier. After delegating, end your turn; completion reports arrive automatically. Omitted intent defaults to assign for direct reports and question for other neighbors.',
-    async (args, { seats, self }, exec) => {
+  let nudgedEmptyGroupBrief = false
+  let lastStaleBriefCharterRev = -1
+
+  async function resolveNeighborOrExplainSubagent(
+    rawTarget: string,
+    candidates: readonly Pick<FederatedSeat, 'seatId' | 'displayName'>[],
+  ): Promise<string> {
+    try {
+      return resolveAddress(rawTarget, candidates)
+    } catch (error) {
+      if (!(error instanceof FederationError) || error.code !== 'ADDRESS_UNAVAILABLE') throw error
+      const subagents = typeof scope.get === 'function' ? scope.get('subagents') : undefined
+      if (subagents) {
+        try {
+          const descendants = await subagents.listDescendants(agent.id)
+          const match = descendants.find(d => d.kind === 'child' && (
+            d.id === rawTarget ||
+            ('name' in d && d.name === rawTarget) ||
+            ('label' in d && d.label === rawTarget)
+          ))
+          if (match) {
+            const liveStatus = 'status' in match
+              ? String(match.status)
+              : ('activity' in match ? String(match.activity) : 'unknown')
+            const msg = language === 'zh'
+              ? `ADDRESS_UNAVAILABLE: "${rawTarget}" 是你自己的私有子智能体（当前状态：${liveStatus}），不是团队正式席位。请勿用团队 send_message，改用原生子智能体工具（如向该子智能体继续发消息或中断）操作它。`
+              : `ADDRESS_UNAVAILABLE: "${rawTarget}" is your own private subagent (status: ${liveStatus}), not a federated team seat. Do not use team send_message—use the native subagent control/messaging tool instead.`
+            throw new FederationError('ADDRESS_UNAVAILABLE', msg)
+          }
+        } catch (inner) {
+          if (inner instanceof FederationError) throw inner
+        }
+      }
+      throw error
+    }
+  }
+
+  tool('send_message', 'Deliver a message to a neighbor by seat ID or unique name. Use assign to delegate work, question to ask or unblock, handoff to transfer work, and report to relay results. Use notice only for passive updates to running peers or direct reports; never send notice to your parent. Optional scopes on assign/handoff may list workspace paths when multiple seats edit the same files concurrently. Set independent: true only on assign/handoff for a standalone/long-running task decoupled from the current batch barrier. Set replace: true on downward assign/handoff when redirecting, amending, or resuming an existing order to the same direct report so it supersedes prior open order(s) cleanly instead of stacking duplicates. After delegating, end your turn; completion reports arrive automatically. Omitted intent defaults to assign for direct reports and question for other neighbors.',
+    async (args, { seats, leaderSeatId, self }, exec) => {
       const { parent, siblings, children } = projectNeighborhood(seats, seatId)
-      const toSeatId = resolveAddress(args.agent, parent ? [parent, ...siblings, ...children] : children)
+      const toSeatId = await resolveNeighborOrExplainSubagent(args.agent, parent ? [parent, ...siblings, ...children] : children)
       if (args.intent === 'notice' && parent?.seatId === toSeatId) rejectUpwardNotice(language)
       const mode = args.intent === 'notice' ? 'inject'
         : children.some(seat => seat.seatId === toSeatId) ? 'steer' : 'followup'
@@ -623,18 +720,58 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
           turn: scope.agents.turnBoundaryOf(agent.session).lastTurn, senderSeq: agent.session.seq - 1,
           deliveryId: exec.callId, ...(args.scopes && { scopes: args.scopes }),
           ...(args.independent !== undefined && { independent: args.independent }),
+          ...(args.replace !== undefined && { replace: args.replace }),
           ...(args.final !== undefined && { final: args.final }),
           ...(args.intent ? { intent: args.intent } : {}) }, exec.signal)
       } catch (error) {
         if (!(error instanceof ReportNotReady)) throw error
-        return { accepted: false, status: 'not_sent', reason: 'delegations_pending',
-          guidance: 'Do not retry a final report while child delegations remain open. Wait for child results to arrive automatically; only use final: false if your supervisor explicitly requested an interim milestone, or question for blockers.' }
+        const guidance = error.reason === 'background_jobs_running'
+          ? (language === 'zh'
+            ? '当前仍有正在运行的后台程序阻止最终汇报。若为已用完的本地测试服务或残留进程，请先调用 job_kill 停止后再汇报；若仍在等待结果，请等后台程序完成。'
+            : 'Active background job(s) are blocking your final report. Stop leftover servers/commands via job_kill first, or wait for finite jobs to finish before reporting.')
+          : error.reason === 'native_subagents_running'
+            ? (language === 'zh'
+              ? '你启动的私有子智能体仍在运行，请等待其完成后再向上级提交最终汇报。'
+              : 'Your private subagent(s) are still running. Wait for them to finish before sending your final report.')
+            : 'Do not retry a final report while child delegations remain open. Wait for child results to arrive automatically; only use final: false if your supervisor explicitly requested an interim milestone, or question for blockers.'
+        return {
+          accepted: false,
+          status: 'not_sent',
+          reason: error.reason,
+          ...(error.details?.length && { blockingJobs: [...error.details] }),
+          guidance,
+        }
       }
       if (receipt.status === 'not_sent') return receipt
       const accepted = receipt.status === 'confirmed'
       const notice = args.intent === 'notice' && accepted
       const down = (args.intent === undefined || args.intent === 'assign' || args.intent === 'handoff')
         && children.some(child => child.seatId === toSeatId)
+      let groupBriefTip: string | undefined
+      if (down && accepted && seatId !== leaderSeatId) {
+        const [allBriefs, charter] = await Promise.all([
+          briefs.list(runId).catch(() => []),
+          briefs.readCharter(runId).catch(() => null),
+        ])
+        const own = allBriefs.find(b => !b.archived && b.ownerSeatId === seatId)
+        if (!own || !hasBriefContent(own)) {
+          if (!nudgedEmptyGroupBrief) {
+            nudgedEmptyGroupBrief = true
+            groupBriefTip = language === 'zh'
+              ? '提示：你尚未填写本组简报。直属下属看不到团队总纲，若本组有共同焦点、统一口径、红线或共用文件路径，建议用 update_scoped_brief 落盘。'
+              : 'Tip: Your group brief is still empty. Direct reports cannot see the team charter—record shared focus, decisions, rules, or reference paths via update_scoped_brief.'
+          }
+        } else if (
+          charter &&
+          charter.revision > lastStaleBriefCharterRev &&
+          Date.parse(charter.updatedAt) > Date.parse(own.updatedAt)
+        ) {
+          lastStaleBriefCharterRev = charter.revision
+          groupBriefTip = language === 'zh'
+            ? `提示：团队总纲已更新至第 ${charter.revision} 版，而你的小组简报仍停留在更早时间；若其中包含已过期的旧版本约束，建议用 update_scoped_brief 按小节更新或清理。`
+            : `Tip: The team charter is now at revision ${charter.revision} while your group brief predates it. If older group rules are now stale, refresh or prune affected sections via update_scoped_brief.`
+        }
+      }
       return { deliveryId: exec.callId, status: receipt.status, accepted,
         ...(notice && { parked: true, recipientWoken: false,
           deliveryEffect: 'queued_for_running_turn' }),
@@ -642,6 +779,7 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
         ...(receipt.scopeConflicts && { scopeConflicts: receipt.scopeConflicts }),
         ...(receipt.externalScopeConflict && { externalScopeConflict: true }),
         ...(receipt.ownershipTransferState && { ownershipTransferState: receipt.ownershipTransferState }),
+        ...(groupBriefTip && { groupBriefTip }),
         ...(down && loadTail(await readLoad(self))) }
     })
   tool('list_agents', language === 'zh'
@@ -675,6 +813,35 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
         throw new Error('TURN_OR_GENERATION_CHANGED')
       current.live.cancel({ kind: 'parent' }, { keepInbox: true })
       return { accepted: true }
+    })
+  tool('close_delegation', language === 'zh'
+    ? '主动结单或取消某个直属下属名下的未结委派，不会唤醒空闲下属。适用于：核实工作已在用户私聊/线上落地、或任务已作废无需再等回报的场景；若其他直属的缓冲汇报正等待该下属放行，结单后会自动送达。'
+    : 'Close or cancel open delegation(s) for a direct report without waking an idle seat. Use when the work is already verified complete (e.g., via direct user chat) or no longer needed; any sibling staged reports unblocked by closing will be flushed automatically.',
+    async (args, { seats, self }) => {
+      const { children } = projectNeighborhood(seats, seatId)
+      if (!children.length) return unavailable('close_delegation requires a current direct report.')
+      if (!services.delegations?.closeBySupervisor) return unavailable()
+      const targetId = resolveAddress(args.agent, children)
+      const target = seats.find(s => s.seatId === targetId)!
+      const result = await services.delegations.closeBySupervisor(rootBinding(self), targetId, {
+        reason: args.reason,
+        ...(args.delegationId !== undefined && { delegationId: args.delegationId }),
+        ...(args.note !== undefined && { note: args.note }),
+      })
+      services.onTasksChanged?.()
+      const recipientRunning = scope.agents.get(target.currentSessionId as SessionId)?.status === 'running'
+      return {
+        closedCount: result.closedIds.length,
+        closedIds: result.closedIds,
+        flushedStagedReports: result.flushedStagedReports,
+        recipientRunning,
+        ...(recipientRunning && args.reason === 'cancelled' && {
+          guidance: language === 'zh'
+            ? '委派已取消；该下属当前仍在运行，如需立即中止其本轮执行，请配合 list_agents + interrupt_agent。'
+            : 'Delegation cancelled; this direct report is still running. Use list_agents + interrupt_agent if you also want to stop its active turn.',
+        }),
+        ...loadTail(await readLoad(self)),
+      }
     })
   tool('wait_agent', language === 'zh'
     ? '仅等待自己启动的原生私有子代理完成工作；联邦直属下属的结果会由宿主在回合结束后自动唤醒送达，请直接结束本轮。'
@@ -758,26 +925,89 @@ export function installFederatedTools(agent: Agent, runId: string, seatId: strin
     ? '用 ownScopes 登记本席自领范围。省略保留，传 [] 或清空简报释放。仅协调回执中重叠的范围。'
     : ' Register your own scope in ownScopes. Omit to retain, use [] or clear the brief to release. Coordinate only overlaps in the receipt.'),
     async ({ ownScopes, ...args }, { seats, leaderSeatId, self }) => {
+      if (seatId === leaderSeatId)
+        throw new Error('LEADER_USES_CHARTER: Team lead maintains the team charter via update_team_charter instead of update_scoped_brief.')
       if (!projectNeighborhood(seats, seatId).children.length)
         throw new Error('BRIEF_TARGET_MUST_HAVE_REPORTS: update_scoped_brief requires a current direct report.')
       if (ownScopes !== undefined && !services.updateOwnScopes) return unavailable()
+      const sectionPatch = extractSectionPatch(args as Record<string, unknown>)
+      const rulesPatch = extractStandingRulesPatch(args as Record<string, unknown>)
+      if (!sectionPatch && !rulesPatch && args.text === undefined)
+        throw new Error('Provide text, section patch fields (setSections/removeSections), or standing rules fields (standingRules/addRules/removeRules).')
       const saved = await briefs.writeSupervisorBrief({
-        ...args, runId, ownerSeatId: seatId, updatedByRole: seatId === leaderSeatId ? 'leader' : 'supervisor',
+        runId,
+        ownerSeatId: seatId,
+        updatedByRole: 'supervisor',
+        expectedHash: args.expectedHash,
+        expectedBindingRevision: args.expectedBindingRevision,
+        ...(sectionPatch ? { sectionPatch } : args.text !== undefined ? { text: args.text } : {}),
+        ...(rulesPatch ? { rulesPatch } : {}),
       })
-      const ownership = await services.updateOwnScopes?.(rootBinding(self), agent.session.seq, saved, ownScopes)
+      nudgedEmptyGroupBrief = hasBriefContent(saved)
+      const ownership = await services.updateOwnScopes?.(
+        rootBinding(self),
+        agent.session.seq,
+        { briefId: saved.briefId, bindingRevision: saved.bindingRevision, text: hasBriefContent(saved) ? (saved.text || saved.standingRules || '') : '' },
+        ownScopes,
+      )
       services.onBriefChanged?.()
-      return { briefId: saved.briefId, hash: saved.hash, bindingRevision: saved.bindingRevision, ...ownership, ...loadTail(await readLoad(self)) }
+      return {
+        briefId: saved.briefId,
+        hash: saved.hash,
+        bindingRevision: saved.bindingRevision,
+        ...ownership,
+        ...loadTail(await readLoad(self)),
+      }
     })
 
-  tool('update_team_charter', charterWritingGuide[language],
-    async (args, { seats, leaderSeatId }) => {
+  tool('update_team_charter', charterWritingGuide[language] + (language === 'zh'
+    ? ' 若总队长亲自编辑文件，可用 ownScopes 登记本席自领范围（省略保留，传 [] 释放）。'
+    : ' If the team lead edits files directly, register them in ownScopes (omit to retain, pass [] to release).'),
+    async ({ ownScopes, ...args }, { seats, leaderSeatId, self }) => {
       if (leaderSeatId !== seatId || !projectNeighborhood(seats, seatId).children.length) return unavailable()
-      const expectedHash = args.expectedHash === undefined ? (await briefs.readCharter(runId))?.hash ?? null : args.expectedHash
+      if (ownScopes !== undefined && !services.updateOwnScopes) return unavailable()
+      const sectionPatch = extractSectionPatch(args as Record<string, unknown>)
+      const rulesPatch = extractStandingRulesPatch(args as Record<string, unknown>)
+      const current = await briefs.readCharter(runId)
+      if (!sectionPatch && !rulesPatch && args.text === undefined) {
+        if (ownScopes === undefined || !current)
+          throw new Error('Provide text, section patch fields (setSections/removeSections), or standing rules fields (standingRules/addRules/removeRules).')
+        const ownership = await services.updateOwnScopes?.(
+          rootBinding(self),
+          agent.session.seq,
+          { briefId: `charter:${runId}`, bindingRevision: 0, text: current.text || current.standingRules || '' },
+          ownScopes,
+        )
+        return {
+          hash: current.hash,
+          revision: current.revision,
+          ...ownership,
+          ...loadTail(await readLoad(self)),
+        }
+      }
+      const expectedHash = args.expectedHash === undefined ? current?.hash ?? null : args.expectedHash
       const saved = await briefs.saveCharter({
-        runId, text: args.text, expectedHash, updatedBy: 'leader', updatedBySeatId: seatId, updatedByRole: 'leader',
+        runId,
+        expectedHash,
+        updatedBy: 'leader',
+        updatedBySeatId: seatId,
+        updatedByRole: 'leader',
+        ...(sectionPatch ? { sectionPatch } : args.text !== undefined ? { text: args.text } : {}),
+        ...(rulesPatch ? { rulesPatch } : {}),
       })
+      const ownership = await services.updateOwnScopes?.(
+        rootBinding(self),
+        agent.session.seq,
+        { briefId: `charter:${runId}`, bindingRevision: 0, text: saved ? (saved.text || saved.standingRules || '') : '' },
+        ownScopes,
+      )
       services.onBriefChanged?.()
-      return { hash: saved!.hash, revision: saved!.revision }
+      return {
+        hash: saved?.hash ?? null,
+        revision: saved?.revision ?? (current ? current.revision + 1 : 0),
+        ...ownership,
+        ...loadTail(await readLoad(self)),
+      }
     })
 
   tool('team_schedule_list', 'List schedules owned by this seat, including their IDs and edit revisions.',

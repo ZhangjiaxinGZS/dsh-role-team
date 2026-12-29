@@ -34,9 +34,9 @@ it('isolates the charter from group briefs, limits writes, and preserves its CAS
   const runId = 'run-1'
   const write = (text: string, expectedHash: string | null, updatedBy: 'user' | 'leader' = 'user') =>
     store.saveCharter({ runId, text, expectedHash, updatedBy })
-  await expect(write('我'.repeat(501), null)).rejects.toThrow('500')
+  await expect(write('我'.repeat(901), null)).rejects.toThrow('900')
   await expect(write('  ', null, 'leader')).rejects.toThrow('blank')
-  const charter = (await write('我'.repeat(500), null))!
+  const charter = (await write('我'.repeat(900), null))!
   const group = await written('local', 'chief', 'one '.repeat(800))
   expect(await new ScopedBriefStore(root).readCharter(runId)).toEqual(charter)
   expect(await store.readCharter('another-team')).toBeNull()

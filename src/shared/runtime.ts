@@ -11,6 +11,8 @@ import {
   revision,
   conversationLocale,
   modelChoice,
+  modelSource,
+  modelPreset,
   permissionPresetId,
   leaderPolicy,
   snapshotSchema,
@@ -111,6 +113,20 @@ export const runtimeMethods = {
     z.strictObject({ name: indexRecords.team_seats.shape.displayName.nullable(), fromParent: z.boolean().optional() }).nullable(),
   ],
   renameTeam: [run.extend({ title }), indexRecords.team_runs],
+  forkTeam: [
+    run.extend({
+      title: title.optional(),
+      workspaceCwd: workspaceCwd.optional(),
+    }),
+    z.strictObject({
+      runId: id,
+      rootSessionId: id,
+      title: z.string(),
+      workspaceCwd: z.string(),
+      forkedSeatCount: z.int().nonnegative(),
+      freshSeatCount: z.int().nonnegative(),
+    }),
+  ],
   interruptTeam: [
     run,
     z.strictObject({
@@ -150,9 +166,34 @@ export const runtimeMethods = {
     ),
   ],
   selectSeatModel: [
-    seat.extend({ generation: revision, selection: modelChoice }),
+    seat.extend({ generation: revision, selection: modelChoice, source: modelSource.optional() }),
     indexRecords.team_seats,
   ],
+  roleDefaultFollowers: [
+    z.strictObject({}),
+    z.array(z.strictObject({
+      runId: id,
+      teamTitle: z.string(),
+      seatId: id,
+      displayName: z.string(),
+      roleId: fileId,
+      generation: revision,
+      modelSource: modelSource,
+      selection: modelChoice.optional(),
+      editable: z.boolean(),
+    })),
+  ],
+  listModelPresets: [z.strictObject({}), z.array(modelPreset)],
+  saveModelPreset: [
+    z.strictObject({
+      id: id.optional(),
+      name: z.string().trim().min(1).max(80),
+      defaultModel: modelChoice.optional(),
+      roleModels: z.record(fileId, modelChoice),
+    }),
+    modelPreset,
+  ],
+  deleteModelPreset: [z.strictObject({ id }), z.boolean()],
   resetSeat: [
     seat.extend({ generation: revision, handoff: z.string().max(8000) }),
     indexRecords.team_seats,

@@ -4,6 +4,31 @@ All notable changes to `dsh-role-team` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-29
+
+Stable `0.7.x` release adding full **DeepSeek Harness `0.4.0-rc.1`** dual compatibility (`^0.3.0-0 || ^0.4.0-0`), the visual **Model & Reasoning Effort Routing Canvas**, **Reading Scroll Lock & Width-Reflow Anchor Conservation**, unified **Charter / Group Brief handover**, and multi-agent **resilience & stall-recovery** hardening.
+
+### Added
+- **DeepSeek Harness `0.4.0-rc.1` dual compatibility (`^0.3.0-0 || ^0.4.0-0`)**:
+  - Updated `engines.dsh` and peer dependency ranges (`@deepseek-ai/cordis ~4.2.0 || ~4.3.0`, `@deepseek-ai/schemastery ~3.20.0 || ~3.21.0`, `@deepseek-ai/dsh-* ^0.3.0-0 || ^0.4.0-0`) to run seamlessly across both `0.3.x` and `0.4.x`.
+  - Migrated sidebar session search to `0.4.0-rc.1`'s streaming `AsyncIterable<SessionSearchFrame>` with cross-batch deduplication (retaining `0.3.x` fallback) and mirrored the new `sidebar.workspaces.header.action` slot.
+  - Migrated overflow compaction & retry hooks to `0.4.0-rc.1`'s unified `'agent/request-finish'` event (including `max-tokens` lowered-cap `beforeResend` deferred compaction).
+  - Migrated workspace directory lookup to `workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)` with `0.3.x` fallback.
+  - Added compatibility for `0.4.0-rc.1` side-margin `WidthHandle` wheel forwarding and chat-column width reflows.
+- **Visual Model & Reasoning Effort Routing Canvas (`ModelRoutingModal`)**:
+  - Accessible from each active team's `⋯` menu in the team list; displays a clean dot-grid canvas with color-coded Bezier connections between model/reasoning-effort nodes and org-tree department groups.
+  - Supports single-click multi-select, marquee selection, whole-department group drag-and-drop, compact single-line reasoning effort dropdowns (handling long 7+ effort lists cleanly in both light and dark themes), `role-default` vs. `override` inheritance tracking (`modelSource`), global role-default follower sync (`roleDefaultFollowers`), and saved team model presets (`listModelPresets`, `saveModelPreset`, `deleteModelPreset`).
+- **Reading Scroll Lock & Width-Reflow Anchor Conservation (`ReadingScrollLock`)**:
+  - Stops incoming streaming tokens and teammate reports from pulling the viewport away while reading; keeps own-sent replies anchored at the top of the new answer instead of chasing the tail.
+  - Suppresses the floating "new content below" / "generating" pill while already reading the very last turn—showing it only when reading earlier messages (2nd/3rd/4th+ from last) with newer content below the visible area (accounting for sticky composer occlusion).
+  - Preserves exact visual anchor position across seat switches and when opening/closing the right preview sidebar or adjusting column width, and keeps native HTML/changed-files/plan/subagent cards clickable to open the right preview pane.
+- **Team collaboration resilience & brief handover**:
+  - Added host-level background stall & quiescence resilience (`background-watchdog.ts`), standing-rule & living-delegation enforcement, fork/sidebar state synchronization, and one-board-per-manager Charter & Scoped Brief clarity with seamless leader handover.
+
+### Fixed & Improved
+- Made member rows clickable across the full row width in the org/member list, aligned single-column member panes with DSH's native main conversation width axis on narrow laptop screens, and decluttered the BriefPanel header.
+- Hardened straggler-guard timing test timeouts for loaded CI runners and expanded automated verification to **44 test suites / 1,338 passing tests**.
+
 ## [0.7.0] - 2026-12-23
 
 First stable `0.7.x` release, graduating the federated multi-root multi-agent runtime, pure-async host kernel (`stagedReports`, `pendingSchedules`, `QuestionCoalescer`, `interruptEpoch`), live `ctx.jobs` & private subagent activity awareness, anti-split-brain arbitrary-layer intervention, localized locks, and DSH Go / mobile workbench from `0.7.0-rc.1`–`0.7.0-rc.2`.
