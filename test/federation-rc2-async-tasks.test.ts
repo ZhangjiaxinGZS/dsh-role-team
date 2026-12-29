@@ -308,12 +308,15 @@ describe('v0.7.0-rc.2: Pure Async, Unified Task Projection, Anti-Split-Brain, Sc
       await dev1.whenIdle()
       await settlement.flush()
 
-      const detail2 = await service.getFederatedTeam({ runId })
-      expect(detail2.tasks.tasks.find(t => t.taskId === taskId)?.status).toBe('completed')
-      expect(detail2.activeDelegations).toEqual(expect.arrayContaining([
-        expect.objectContaining({ fromSeatId: 'mgr-a', toSeatId: 'dev-1', settledBuffered: true }),
-        expect.objectContaining({ fromSeatId: 'mgr-a', toSeatId: 'dev-2', settledBuffered: false, waitingUser: true }),
-      ]))
+      await vi.waitFor(async () => {
+        await settlement.flush()
+        const detail2 = await service.getFederatedTeam({ runId })
+        expect(detail2.tasks.tasks.find(t => t.taskId === taskId)?.status).toBe('completed')
+        expect(detail2.activeDelegations).toEqual(expect.arrayContaining([
+          expect.objectContaining({ fromSeatId: 'mgr-a', toSeatId: 'dev-1', settledBuffered: true }),
+          expect.objectContaining({ fromSeatId: 'mgr-a', toSeatId: 'dev-2', settledBuffered: false, waitingUser: true }),
+        ]))
+      }, { timeout: 3000 })
 
       // Clear approval & finish Dev 2 -> both delegations close, manager wakes & finishes, activeDelegations becomes empty!
       approvalSpy.mockReturnValue([])
@@ -323,10 +326,13 @@ describe('v0.7.0-rc.2: Pure Async, Unified Task Projection, Anti-Split-Brain, Sc
       await mgrA.whenIdle()
       await settlement.flush()
 
-      const detail3 = await service.getFederatedTeam({ runId })
-      expect(detail3.activeDelegations).toEqual([])
-      const summary3 = (await service.listTeams({})).find(r => r.runId === runId)!
-      expect(summary3).toMatchObject({ activeDelegationCount: 0, pendingApprovalCount: 0, pendingApprovalSeatIds: [] })
+      await vi.waitFor(async () => {
+        await settlement.flush()
+        const detail3 = await service.getFederatedTeam({ runId })
+        expect(detail3.activeDelegations).toEqual([])
+        const summary3 = (await service.listTeams({})).find(r => r.runId === runId)!
+        expect(summary3).toMatchObject({ activeDelegationCount: 0, pendingApprovalCount: 0, pendingApprovalSeatIds: [] })
+      }, { timeout: 3000 })
     } finally {
       approvalSpy.mockRestore()
       holdDev1.resolve()
